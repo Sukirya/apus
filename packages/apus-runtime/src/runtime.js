@@ -632,6 +632,14 @@ if (typeof globalThis.fetch !== "function") {
   };
 }
 
+export function copyText(text) {
+  if (typeof globalThis.__apus_copy_text === "function") {
+    globalThis.__apus_copy_text(String(text));
+    return true;
+  }
+  return false;
+}
+
 export function streamSSE(url, opts = {}) {
   if (typeof globalThis.__apus_http_start !== "function") {
     if (opts.onError) opts.onError(new Error("native HTTP bridge unavailable"));

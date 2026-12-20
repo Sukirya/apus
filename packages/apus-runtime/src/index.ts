@@ -1,5 +1,6 @@
 export {
   batch,
+  copyText,
   createRoot,
   effect,
   flushOps,

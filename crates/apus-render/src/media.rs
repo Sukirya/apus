@@ -458,6 +458,9 @@ pub fn rasterize_svg(svg: &str, target_w: u32, target_h: u32) -> Option<DecodedI
     let w = target_w.max(1);
     let h = target_h.max(1);
     let (mut vx, mut vy, mut vw, mut vh) = (0.0f32, 0.0f32, w as f32, h as f32);
+    let mut inherited_fill: Option<String> = None;
+    let mut inherited_stroke: Option<String> = None;
+    let mut inherited_stroke_width: Option<f32> = None;
 
     let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
     let mut pos = 0usize;
@@ -491,6 +494,9 @@ pub fn rasterize_svg(svg: &str, target_w: u32, target_h: u32) -> Option<DecodedI
                     vh = sh;
                 }
             }
+            inherited_fill = attr_val(attr_str, "fill");
+            inherited_stroke = attr_val(attr_str, "stroke");
+            inherited_stroke_width = attr_f32(attr_str, "stroke-width");
             continue;
         }
 
@@ -498,12 +504,17 @@ pub fn rasterize_svg(svg: &str, target_w: u32, target_h: u32) -> Option<DecodedI
         let sy = h as f32 / vh.max(0.001);
         let s_avg = (sx + sy) * 0.5;
         let opacity = attr_f32(attr_str, "opacity").unwrap_or(1.0).clamp(0.0, 1.0);
-        let fill = match attr_val(attr_str, "fill") {
+        let fill = match attr_val(attr_str, "fill").or_else(|| inherited_fill.clone()) {
             Some(v) => parse_svg_color(&v, opacity),
             None => Some([0, 0, 0, (255.0 * opacity).round() as u8]),
         };
-        let stroke = attr_val(attr_str, "stroke").and_then(|v| parse_svg_color(&v, opacity));
-        let stroke_w = attr_f32(attr_str, "stroke-width").unwrap_or(1.0) * s_avg;
+        let stroke = attr_val(attr_str, "stroke")
+            .or_else(|| inherited_stroke.clone())
+            .and_then(|v| parse_svg_color(&v, opacity));
+        let stroke_w = attr_f32(attr_str, "stroke-width")
+            .or(inherited_stroke_width)
+            .unwrap_or(1.0)
+            * s_avg;
         let map_pt = |x: f32, y: f32| -> (f32, f32) { ((x - vx) * sx, (y - vy) * sy) };
 
         match tag {

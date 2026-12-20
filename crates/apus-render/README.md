@@ -4,6 +4,7 @@
 
 - Owns the CPU-first 2D software rasterizer (`SoftwareRenderer`), PNG encoder, and GPU display-list lowering (`lower_display_list`).
 - Never depends on `apus-style`, `apus-layout`, or `apus-platform`; consumes `DisplayList` (`DrawCmd`) only.
+- SVG rasterization inherits root `<svg>` `fill`, `stroke`, and `stroke-width` presentation attributes onto child shapes, matching browser behavior for line icons.
 
 ## Architecture decision (CPU-first)
 

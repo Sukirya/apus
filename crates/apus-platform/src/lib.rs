@@ -52,6 +52,8 @@ pub enum Key {
     InsertNewline,
     Left,
     Right,
+    Up,
+    Down,
     Home,
     End,
     Escape,

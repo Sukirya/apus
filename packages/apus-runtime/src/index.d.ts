@@ -78,5 +78,6 @@ export interface StreamHandle {
   close(): void;
 }
 
+export declare function copyText(text: string): boolean;
 export declare function streamSSE(url: string, opts?: StreamSSEOptions): StreamHandle;
 export declare function mount(rootFn: () => number): () => void;

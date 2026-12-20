@@ -28,6 +28,15 @@ Runs the full structural gate (arch, deps, cargo test, clippy -D warnings) and e
 node apus/scripts/check.mjs --smoke
 ```
 
+Scripted interaction flags for `render-js`: `--click x,y`, `--drag x1,y1,x2,y2` (press → move → release), `--wheel x,y,dy`, `--type <text>`, `--key <enter|newline|backspace|delete|left|right|up|down|home|end|escape>`, `--wait <ms>`.
+
+```bash
+# Chat interactions: caret placement, Enter send + SSE/demo stream, drag text selection, draggable scrollbar, multiline input
+cargo run --manifest-path apus/Cargo.toml -p apus-cli -- render-js apus/target/verify/smoke/chat.js --width 1180 --height 780 --click 500,715 --type "你好" --key enter --wait 900 --out apus/target/verify/chat-interaction/send.png --stats
+cargo run --manifest-path apus/Cargo.toml -p apus-cli -- render-js apus/target/verify/smoke/chat.js --width 1180 --height 780 --drag 360,276,480,276 --out apus/target/verify/chat-interaction/select.png --stats
+cargo run --manifest-path apus/Cargo.toml -p apus-cli -- render-js apus/target/verify/smoke/chat.js --width 900 --height 420 --drag 894,80,894,190 --out apus/target/verify/chat-interaction/scrollbar.png --stats
+```
+
 To drive a custom TSX fixture into an isolated evidence folder:
 
 ```bash

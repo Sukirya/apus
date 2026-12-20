@@ -23,7 +23,7 @@ apus — Apus CLI
 
 USAGE:
     apus run-js <app.js> [--backend software|vulkan] [--width <px>] [--height <px>] [--stats]
-    apus render-js <app.js> [--backend software|vulkan] [--width <px>] [--height <px>] [--scale <f>] [--click <x,y>]... [--wheel <x,y,dy>]... [--type <text>]... [--key <name>]... [--wait <ms>]... [--out <out.png>] [--stats]
+    apus render-js <app.js> [--backend software|vulkan] [--width <px>] [--height <px>] [--scale <f>] [--click <x,y>]... [--drag <x1,y1,x2,y2>]... [--wheel <x,y,dy>]... [--type <text>]... [--key <name>]... [--wait <ms>]... [--out <out.png>] [--stats]
     apus bench <app.js> [--backend software|vulkan] [--width <px>] [--height <px>] [--frames <n>]
 ";
 
@@ -54,6 +54,7 @@ enum Subcommand {
 
 enum ScriptAction {
     Click(f32, f32),
+    Drag(f32, f32, f32, f32),
     Wheel(f32, f32, f32),
     Type(String),
     Key(KeyAction),
@@ -119,6 +120,19 @@ fn parse_args() -> Result<CliArgs, String> {
                 let (xs, ys) = raw.split_once(',').ok_or_else(|| format!("invalid --click `{raw}`"))?;
                 args.actions.push(ScriptAction::Click(parse_f32(xs)?, parse_f32(ys)?));
             }
+            "--drag" => {
+                let raw = it.next().ok_or("--drag needs x1,y1,x2,y2")?;
+                let p: Vec<&str> = raw.split(',').collect();
+                if p.len() != 4 {
+                    return Err(format!("invalid --drag `{raw}` (expected x1,y1,x2,y2)"));
+                }
+                args.actions.push(ScriptAction::Drag(
+                    parse_f32(p[0])?,
+                    parse_f32(p[1])?,
+                    parse_f32(p[2])?,
+                    parse_f32(p[3])?,
+                ));
+            }
             "--wheel" => {
                 let raw = it.next().ok_or("--wheel needs x,y,dy")?;
                 let p: Vec<&str> = raw.split(',').collect();
@@ -140,6 +154,8 @@ fn parse_args() -> Result<CliArgs, String> {
                     "delete" => KeyAction::Delete,
                     "left" => KeyAction::Left,
                     "right" => KeyAction::Right,
+                    "up" => KeyAction::Up,
+                    "down" => KeyAction::Down,
                     "home" => KeyAction::Home,
                     "end" => KeyAction::End,
                     "escape" | "esc" => KeyAction::Escape,
@@ -418,6 +434,9 @@ fn run_js_window(args: &CliArgs) -> Result<(), String> {
                     }
                     Err(err) => eprintln!("js handler error: {err}"),
                 }
+                if let Some(text) = engine.take_copied_text() {
+                    wh.set_clipboard_text(&text);
+                }
             }
             if redraw || tree.focused() != focus_before || tree.is_dirty() {
                 wh.request_redraw();
@@ -475,6 +494,8 @@ fn run_js_window(args: &CliArgs) -> Result<(), String> {
                 Key::InsertNewline => ("key", tree.dispatch_key(KeyAction::InsertNewline)),
                 Key::Left => ("key", tree.dispatch_key(KeyAction::Left)),
                 Key::Right => ("key", tree.dispatch_key(KeyAction::Right)),
+                Key::Up => ("key", tree.dispatch_key(KeyAction::Up)),
+                Key::Down => ("key", tree.dispatch_key(KeyAction::Down)),
                 Key::Home => ("key", tree.dispatch_key(KeyAction::Home)),
                 Key::End => ("key", tree.dispatch_key(KeyAction::End)),
                 Key::Escape => ("key", tree.dispatch_key(KeyAction::Escape)),
@@ -502,6 +523,9 @@ fn run_js_window(args: &CliArgs) -> Result<(), String> {
         WindowEvent::PointerButton { .. } => ControlFlow::Continue,
         WindowEvent::CloseRequested => ControlFlow::Exit,
         };
+        if let Some(text) = engine.take_copied_text() {
+            wh.set_clipboard_text(&text);
+        }
         wh.set_animation_active(tree.has_active_animations());
         wh.schedule_wakeup(
             engine
@@ -530,6 +554,9 @@ fn handle_input_dispatch(
             if let Err(err) = engine.dispatch_handler_arg(handler, Some(&value), tree) {
                 eprintln!("js {label} handler error: {err}");
             }
+            if let Some(text) = engine.take_copied_text() {
+                wh.set_clipboard_text(&text);
+            }
             wh.request_redraw();
         }
     }
@@ -552,6 +579,15 @@ fn run_render_js(args: &CliArgs) -> Result<(), String> {
                 if tree.focused() != focus_before || tree.is_dirty() {
                     tree.layout(lw, lh);
                 }
+                actions_run += 1;
+            }
+            ScriptAction::Drag(x1, y1, x2, y2) => {
+                if let Some((_node, handler)) = tree.dispatch_click(*x1, *y1) {
+                    engine.dispatch_handler(handler, &mut tree).map_err(|e| e.to_string())?;
+                }
+                tree.dispatch_pointer_move(*x2, *y2);
+                tree.dispatch_pointer_up();
+                tree.layout(lw, lh);
                 actions_run += 1;
             }
             ScriptAction::Wheel(wx, wy, dy) => {

@@ -95,6 +95,7 @@ pub struct JsEngine {
     last_bridge_error: Rc<RefCell<Option<String>>>,
     timers: Rc<RefCell<Vec<TimerEntry>>>,
     net: Rc<RefCell<NetBridge>>,
+    copied_text: Rc<RefCell<Option<String>>>,
 }
 
 impl JsEngine {
@@ -107,6 +108,7 @@ impl JsEngine {
         let pending_ops: Rc<RefCell<Vec<TreeOp>>> = Rc::new(RefCell::new(Vec::new()));
         let last_bridge_error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
         let timers: Rc<RefCell<Vec<TimerEntry>>> = Rc::new(RefCell::new(Vec::new()));
+        let copied_text: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
         let (tx, rx) = mpsc::channel();
         let net: Rc<RefCell<NetBridge>> = Rc::new(RefCell::new(NetBridge {
             tx,
@@ -122,6 +124,7 @@ impl JsEngine {
         let timers_clear = Rc::clone(&timers);
         let net_start = Rc::clone(&net);
         let net_abort = Rc::clone(&net);
+        let copied_ref = Rc::clone(&copied_text);
         context
             .with(|ctx| -> rquickjs::Result<()> {
                 let globals = ctx.globals();
@@ -199,6 +202,11 @@ impl JsEngine {
                 })?;
                 globals.set("__apus_http_abort", http_abort)?;
 
+                let copy_text = Function::new(ctx.clone(), move |text: String| {
+                    *copied_ref.borrow_mut() = Some(text);
+                })?;
+                globals.set("__apus_copy_text", copy_text)?;
+
                 let console = Object::new(ctx.clone())?;
                 console.set(
                     "log",
@@ -232,11 +240,16 @@ impl JsEngine {
             last_bridge_error,
             timers,
             net,
+            copied_text,
         })
     }
 
     pub fn set_waker(&mut self, wake: WakeFn) {
         self.net.borrow_mut().wake = Some(wake);
+    }
+
+    pub fn take_copied_text(&self) -> Option<String> {
+        self.copied_text.borrow_mut().take()
     }
 
     pub fn has_pending_net(&self) -> bool {
@@ -828,5 +841,19 @@ mod tests {
             tree.node_text(NodeId(2)),
             Some("[token:Apus][message:SSE]:done")
         );
+    }
+
+    #[test]
+    fn quickjs_copy_text_bridge_exposes_requested_text() {
+        let mut engine = JsEngine::new().expect("create JsEngine");
+        let mut tree = UiTree::new();
+        let script = r#"
+            import { copyText, mount, text, view } from "@apus/runtime";
+            mount(() => view({}, text(copyText("const x = 1;") ? "copied" : "missing")));
+        "#;
+        engine.eval_module("copy.js", script, &mut tree).unwrap();
+        assert_eq!(tree.node_text(NodeId(1)), Some("copied"));
+        assert_eq!(engine.take_copied_text().as_deref(), Some("const x = 1;"));
+        assert_eq!(engine.take_copied_text(), None);
     }
 }

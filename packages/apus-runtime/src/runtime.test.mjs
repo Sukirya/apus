@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { batch, createRoot, effect, For, memo, mount, onCleanup, Show, signal, text, view } from "./runtime.js";
+import { batch, copyText, createRoot, effect, For, memo, mount, onCleanup, Show, signal, text, view } from "./runtime.js";
 
 {
   const a = signal(1);
@@ -147,6 +147,15 @@ import { batch, createRoot, effect, For, memo, mount, onCleanup, Show, signal, t
   dispose();
   assert.deepEqual(cleaned.sort(), ["a", "b", "c"]);
   delete globalThis.__apus_commit;
+}
+
+{
+  const copied = [];
+  globalThis.__apus_copy_text = (value) => copied.push(value);
+  assert.equal(copyText("hello"), true);
+  assert.deepEqual(copied, ["hello"]);
+  delete globalThis.__apus_copy_text;
+  assert.equal(copyText("missing"), false);
 }
 
 console.log("[ok] @apus/runtime reactivity & host batch tests passed");

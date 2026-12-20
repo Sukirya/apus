@@ -24,8 +24,8 @@ use windows_sys::Win32::UI::Input::Ime::{
     ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR, GCS_RESULTSTR,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN,
-    VK_RIGHT, VK_SHIFT,
+    GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END,
+    VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
@@ -33,10 +33,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     RegisterClassExW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW, IDC_HAND,
     IDC_IBEAM, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_APP, WM_CHAR,
-    WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_TIMER,
-    WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_IME_COMPOSITION,
+    WM_IME_ENDCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::{
@@ -790,6 +790,14 @@ unsafe extern "system" fn wnd_proc(
                 _ => unreachable!(),
             };
             let (x, y) = pointer_coords(lparam, state.handle.scale.get());
+            // SAFETY: `hwnd` is live; capture keeps drag moves and release delivered outside the client area.
+            unsafe {
+                if btn_state == ButtonState::Pressed {
+                    SetCapture(hwnd);
+                } else {
+                    ReleaseCapture();
+                }
+            }
             dispatch_event(
                 state,
                 WindowEvent::PointerButton {
@@ -799,6 +807,20 @@ unsafe extern "system" fn wnd_proc(
                     y,
                 },
             );
+            0
+        }
+        WM_CAPTURECHANGED => {
+            if lparam as HWND != hwnd {
+                dispatch_event(
+                    state,
+                    WindowEvent::PointerButton {
+                        button: PointerButton::Primary,
+                        state: ButtonState::Released,
+                        x: 0.0,
+                        y: 0.0,
+                    },
+                );
+            }
             0
         }
         WM_MOUSEWHEEL => {
@@ -850,6 +872,8 @@ unsafe extern "system" fn wnd_proc(
                     VK_RETURN => Some(Key::Enter),
                     VK_LEFT => Some(Key::Left),
                     VK_RIGHT => Some(Key::Right),
+                    VK_UP => Some(Key::Up),
+                    VK_DOWN => Some(Key::Down),
                     VK_HOME => Some(Key::Home),
                     VK_END => Some(Key::End),
                     VK_ESCAPE => Some(Key::Escape),

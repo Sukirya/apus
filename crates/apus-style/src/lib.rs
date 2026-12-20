@@ -238,6 +238,44 @@ impl Edges {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BorderEdge {
+    pub width: f32,
+    pub color: Option<Color>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Borders {
+    pub top: BorderEdge,
+    pub right: BorderEdge,
+    pub bottom: BorderEdge,
+    pub left: BorderEdge,
+}
+
+impl Borders {
+    pub fn uniform(width: f32, color: Option<Color>) -> Self {
+        let edge = BorderEdge { width, color };
+        Self {
+            top: edge,
+            right: edge,
+            bottom: edge,
+            left: edge,
+        }
+    }
+
+    pub fn set_all(&mut self, edge: BorderEdge) {
+        *self = Self::uniform(edge.width, edge.color);
+    }
+
+    pub fn uniform_edge(&self) -> Option<BorderEdge> {
+        let edge = self.top;
+        if edge.width <= 0.0 || edge.color.is_none() {
+            return None;
+        }
+        (self.right == edge && self.bottom == edge && self.left == edge).then_some(edge)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Style {
     pub display: Display,
@@ -259,8 +297,7 @@ pub struct Style {
     pub background_gradient: Option<LinearGradient>,
     pub color: Option<Color>,
     pub border_radius: f32,
-    pub border_width: f32,
-    pub border_color: Option<Color>,
+    pub borders: Borders,
     pub box_shadow: Option<BoxShadow>,
     pub opacity: f32,
     pub cursor: Cursor,
@@ -310,8 +347,7 @@ impl Default for Style {
             background_gradient: None,
             color: None,
             border_radius: 0.0,
-            border_width: 0.0,
-            border_color: None,
+            borders: Borders::default(),
             box_shadow: None,
             opacity: 1.0,
             cursor: Cursor::Auto,
@@ -473,26 +509,33 @@ impl Style {
             }
             "color" => self.color = Some(parse_color(property, value)?),
             "border-radius" => self.border_radius = parse_px(property, value)?,
-            "border-width" => self.border_width = parse_px(property, value)?.max(0.0),
-            "border-color" => self.border_color = Some(parse_color(property, value)?),
-            "border" => {
-                let parts: Vec<&str> = value.split_whitespace().collect();
-                match parts.as_slice() {
-                    ["none"] | ["0"] => {
-                        self.border_width = 0.0;
-                        self.border_color = None;
-                    }
-                    [w, "solid", c] => {
-                        self.border_width = parse_px(property, w)?.max(0.0);
-                        self.border_color = Some(parse_color(property, c)?);
-                    }
-                    [w, c] => {
-                        self.border_width = parse_px(property, w)?.max(0.0);
-                        self.border_color = Some(parse_color(property, c)?);
-                    }
-                    _ => return Err(err(property, format!("invalid border `{value}`"))),
+            "border-width" => {
+                let width = parse_px(property, value)?.max(0.0);
+                for edge in [
+                    &mut self.borders.top,
+                    &mut self.borders.right,
+                    &mut self.borders.bottom,
+                    &mut self.borders.left,
+                ] {
+                    edge.width = width;
                 }
             }
+            "border-color" => {
+                let color = parse_color(property, value)?;
+                for edge in [
+                    &mut self.borders.top,
+                    &mut self.borders.right,
+                    &mut self.borders.bottom,
+                    &mut self.borders.left,
+                ] {
+                    edge.color = Some(color);
+                }
+            }
+            "border" => self.borders.set_all(parse_border_edge(property, value)?),
+            "border-top" => self.borders.top = parse_border_edge(property, value)?,
+            "border-right" => self.borders.right = parse_border_edge(property, value)?,
+            "border-bottom" => self.borders.bottom = parse_border_edge(property, value)?,
+            "border-left" => self.borders.left = parse_border_edge(property, value)?,
             "box-shadow" => {
                 if value == "none" {
                     self.box_shadow = None;
@@ -594,6 +637,18 @@ impl Style {
 
 fn parse_dim(property: &str, value: &str) -> Result<Dimension, StyleError> {
     Dimension::parse(value).ok_or_else(|| err(property, format!("invalid size `{value}`")))
+}
+
+fn parse_border_edge(property: &str, value: &str) -> Result<BorderEdge, StyleError> {
+    let parts: Vec<&str> = value.split_whitespace().collect();
+    match parts.as_slice() {
+        ["none"] | ["0"] => Ok(BorderEdge::default()),
+        [w, "solid", c] | [w, c] => Ok(BorderEdge {
+            width: parse_px(property, w)?.max(0.0),
+            color: Some(parse_color(property, c)?),
+        }),
+        _ => Err(err(property, format!("invalid border `{value}`"))),
+    }
 }
 
 fn parse_linear_gradient(value: &str) -> Option<LinearGradient> {
@@ -700,8 +755,20 @@ mod tests {
     fn parses_border_gradient_shadow_and_opacity() {
         let mut s = Style::default();
         s.set("border", "2px solid #334155").unwrap();
-        assert_eq!(s.border_width, 2.0);
-        assert_eq!(s.border_color, Color::parse_hex("#334155"));
+        let edge = BorderEdge {
+            width: 2.0,
+            color: Color::parse_hex("#334155"),
+        };
+        assert_eq!(s.borders.uniform_edge(), Some(edge));
+
+        s.set("border-bottom", "1px solid #0f172a").unwrap();
+        assert_eq!(s.borders.bottom.width, 1.0);
+        assert_eq!(s.borders.bottom.color, Color::parse_hex("#0f172a"));
+        assert_eq!(s.borders.top, edge);
+        assert_eq!(s.borders.uniform_edge(), None);
+
+        s.set("border-right", "none").unwrap();
+        assert_eq!(s.borders.right, BorderEdge::default());
 
         s.set("background", "linear-gradient(135deg, #2563eb, #7c3aed)")
             .unwrap();
