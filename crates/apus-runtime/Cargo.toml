@@ -1,0 +1,11 @@
+[package]
+name = "apus-runtime"
+version.workspace = true
+edition.workspace = true
+description = "Apus runtime: retained tree, reactive update entry, frame scheduling, events, composition"
+
+[dependencies]
+apus-gpu = { path = "../apus-gpu" }
+apus-layout = { path = "../apus-layout" }
+apus-render = { path = "../apus-render" }
+apus-style = { path = "../apus-style" }

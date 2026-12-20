@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "width": 400,
+  "height": 300,
+  "root": {
+    "id": "root",
+    "type": "view",
+    "props": {},
+    "style": {
+      "padding": "24px",
+      "gap": "16px",
+      "align-items": "center"
+    },
+    "children": [
+      {
+        "id": "card",
+        "type": "view",
+        "props": {},
+        "style": {
+          "padding": "20px",
+          "gap": "10px",
+          "background": "#ffffff",
+          "border-radius": "16px",
+          "width": "320px"
+        },
+        "children": [
+          {
+            "id": "title",
+            "type": "text",
+            "props": {},
+            "style": {
+              "font-size": "24px",
+              "color": "#111827"
+            },
+            "children": [],
+            "text": "Apus Chat"
+          },
+          {
+            "id": "message",
+            "type": "text",
+            "props": {},
+            "style": {
+              "font-size": "16px",
+              "color": "#374151"
+            },
+            "children": [],
+            "text": "Hello from the headless software renderer!"
+          }
+        ],
+        "text": null
+      }
+    ],
+    "text": null
+  }
+}

@@ -1,0 +1,322 @@
+#![forbid(unsafe_code)]
+
+use std::cell::RefCell;
+use std::fmt;
+use std::rc::Rc;
+
+use apus_runtime::{EventKind, HandlerId, NodeId, NodeKind, RuntimeError, TreeOp, UiTree};
+use rquickjs::loader::{Loader, Resolver};
+use rquickjs::{Array, CatchResultExt, Context, Ctx, Function, Module, Object, Runtime};
+
+const APUS_RUNTIME_JS: &str = include_str!("../../../packages/apus-runtime/src/runtime.js");
+
+#[derive(Debug)]
+pub enum JsError {
+    Init(String),
+    Eval(String),
+    HostBridge(String),
+    Runtime(RuntimeError),
+}
+
+impl fmt::Display for JsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            JsError::Init(msg) => write!(f, "js init failed: {msg}"),
+            JsError::Eval(msg) => write!(f, "js eval failed: {msg}"),
+            JsError::HostBridge(msg) => write!(f, "js host bridge error: {msg}"),
+            JsError::Runtime(err) => write!(f, "runtime error: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for JsError {}
+
+impl From<RuntimeError> for JsError {
+    fn from(err: RuntimeError) -> Self {
+        JsError::Runtime(err)
+    }
+}
+
+struct BuiltinResolver;
+
+impl Resolver for BuiltinResolver {
+    fn resolve<'js>(
+        &mut self,
+        _ctx: &Ctx<'js>,
+        _base: &str,
+        name: &str,
+    ) -> rquickjs::Result<String> {
+        if name == "@apus/runtime" {
+            Ok(name.to_string())
+        } else {
+            Err(rquickjs::Error::new_resolving(_base, name))
+        }
+    }
+}
+
+struct BuiltinLoader;
+
+impl Loader for BuiltinLoader {
+    fn load<'js>(&mut self, ctx: &Ctx<'js>, name: &str) -> rquickjs::Result<Module<'js>> {
+        if name == "@apus/runtime" {
+            Module::declare(ctx.clone(), name, APUS_RUNTIME_JS)
+        } else {
+            Err(rquickjs::Error::new_loading(name))
+        }
+    }
+}
+
+pub struct JsEngine {
+    _runtime: Runtime,
+    context: Context,
+    pending_ops: Rc<RefCell<Vec<TreeOp>>>,
+    last_bridge_error: Rc<RefCell<Option<String>>>,
+}
+
+impl JsEngine {
+    pub fn new() -> Result<Self, JsError> {
+        let runtime = Runtime::new().map_err(|e| JsError::Init(e.to_string()))?;
+        runtime.set_loader(BuiltinResolver, BuiltinLoader);
+        let context = Context::full(&runtime).map_err(|e| JsError::Init(e.to_string()))?;
+
+        let pending_ops: Rc<RefCell<Vec<TreeOp>>> = Rc::new(RefCell::new(Vec::new()));
+        let last_bridge_error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+
+        let ops_ref = Rc::clone(&pending_ops);
+        let err_ref = Rc::clone(&last_bridge_error);
+        context
+            .with(|ctx| -> rquickjs::Result<()> {
+                let commit_fn = Function::new(ctx.clone(), move |arr: Array<'_>| {
+                    match parse_ops_array(&arr) {
+                        Ok(parsed) => ops_ref.borrow_mut().extend(parsed),
+                        Err(msg) => *err_ref.borrow_mut() = Some(msg),
+                    }
+                })?;
+                ctx.globals().set("__apus_commit", commit_fn)?;
+                Ok(())
+            })
+            .map_err(|e| JsError::Init(e.to_string()))?;
+
+        Ok(Self {
+            _runtime: runtime,
+            context,
+            pending_ops,
+            last_bridge_error,
+        })
+    }
+
+    pub fn eval_module(
+        &mut self,
+        name: &str,
+        source: &str,
+        tree: &mut UiTree,
+    ) -> Result<bool, JsError> {
+        self.last_bridge_error.borrow_mut().take();
+        self.context.with(|ctx| -> Result<(), JsError> {
+            let module = Module::declare(ctx.clone(), name, source)
+                .catch(&ctx)
+                .map_err(|e| JsError::Eval(e.to_string()))?;
+            let (_mod, promise) = module
+                .eval()
+                .catch(&ctx)
+                .map_err(|e| JsError::Eval(e.to_string()))?;
+            promise
+                .finish::<()>()
+                .catch(&ctx)
+                .map_err(|e| JsError::Eval(e.to_string()))?;
+            Ok(())
+        })?;
+        self.flush_to_tree(tree)
+    }
+
+    pub fn dispatch_handler(
+        &mut self,
+        handler: HandlerId,
+        tree: &mut UiTree,
+    ) -> Result<bool, JsError> {
+        self.last_bridge_error.borrow_mut().take();
+        self.context.with(|ctx| -> Result<(), JsError> {
+            let dispatch: Function<'_> = ctx
+                .globals()
+                .get("__apus_dispatch")
+                .map_err(|e| JsError::Eval(format!("missing __apus_dispatch: {e}")))?;
+            dispatch
+                .call::<_, ()>((handler.0,))
+                .catch(&ctx)
+                .map_err(|e| JsError::Eval(e.to_string()))?;
+            Ok(())
+        })?;
+        self.flush_to_tree(tree)
+    }
+
+    fn flush_to_tree(&mut self, tree: &mut UiTree) -> Result<bool, JsError> {
+        if let Some(msg) = self.last_bridge_error.borrow_mut().take() {
+            self.pending_ops.borrow_mut().clear();
+            return Err(JsError::HostBridge(msg));
+        }
+        let ops: Vec<TreeOp> = self.pending_ops.borrow_mut().drain(..).collect();
+        if ops.is_empty() {
+            return Ok(false);
+        }
+        Ok(tree.apply_batch(&ops)?)
+    }
+}
+
+fn parse_ops_array(arr: &Array<'_>) -> Result<Vec<TreeOp>, String> {
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr.iter::<Object<'_>>() {
+        let obj = item.map_err(|e| format!("expected op object: {e}"))?;
+        let kind: String = obj
+            .get("op")
+            .map_err(|e| format!("missing `op` field: {e}"))?;
+        let op = match kind.as_str() {
+            "create" => {
+                let id: u32 = obj.get("id").map_err(|e| format!("create.id: {e}"))?;
+                let node_kind: String =
+                    obj.get("kind").map_err(|e| format!("create.kind: {e}"))?;
+                let kind = match node_kind.as_str() {
+                    "view" => NodeKind::View,
+                    "text" => NodeKind::Text,
+                    other => return Err(format!("unknown node kind `{other}`")),
+                };
+                TreeOp::Create {
+                    id: NodeId(id),
+                    kind,
+                }
+            }
+            "setRoot" => {
+                let id: u32 = obj.get("id").map_err(|e| format!("setRoot.id: {e}"))?;
+                TreeOp::SetRoot { id: NodeId(id) }
+            }
+            "appendChild" => {
+                let parent: u32 = obj
+                    .get("parent")
+                    .map_err(|e| format!("appendChild.parent: {e}"))?;
+                let child: u32 = obj
+                    .get("child")
+                    .map_err(|e| format!("appendChild.child: {e}"))?;
+                TreeOp::AppendChild {
+                    parent: NodeId(parent),
+                    child: NodeId(child),
+                }
+            }
+            "insertChild" => {
+                let parent: u32 = obj
+                    .get("parent")
+                    .map_err(|e| format!("insertChild.parent: {e}"))?;
+                let child: u32 = obj
+                    .get("child")
+                    .map_err(|e| format!("insertChild.child: {e}"))?;
+                let index: usize = obj
+                    .get("index")
+                    .map_err(|e| format!("insertChild.index: {e}"))?;
+                TreeOp::InsertChild {
+                    parent: NodeId(parent),
+                    child: NodeId(child),
+                    index,
+                }
+            }
+            "remove" => {
+                let id: u32 = obj.get("id").map_err(|e| format!("remove.id: {e}"))?;
+                TreeOp::Remove { id: NodeId(id) }
+            }
+            "setStyle" => {
+                let id: u32 = obj.get("id").map_err(|e| format!("setStyle.id: {e}"))?;
+                let key: String = obj.get("key").map_err(|e| format!("setStyle.key: {e}"))?;
+                let value: String = obj
+                    .get("value")
+                    .map_err(|e| format!("setStyle.value: {e}"))?;
+                TreeOp::SetStyle {
+                    id: NodeId(id),
+                    key,
+                    value,
+                }
+            }
+            "setText" => {
+                let id: u32 = obj.get("id").map_err(|e| format!("setText.id: {e}"))?;
+                let text: String = obj
+                    .get("text")
+                    .map_err(|e| format!("setText.text: {e}"))?;
+                TreeOp::SetText {
+                    id: NodeId(id),
+                    text,
+                }
+            }
+            "setEvent" => {
+                let id: u32 = obj.get("id").map_err(|e| format!("setEvent.id: {e}"))?;
+                let event: String = obj
+                    .get("event")
+                    .map_err(|e| format!("setEvent.event: {e}"))?;
+                let event = match event.as_str() {
+                    "click" => EventKind::Click,
+                    other => return Err(format!("unknown event `{other}`")),
+                };
+                let handler: Option<u32> = obj
+                    .get("handler")
+                    .map_err(|e| format!("setEvent.handler: {e}"))?;
+                TreeOp::SetEvent {
+                    id: NodeId(id),
+                    event,
+                    handler: handler.map(HandlerId),
+                }
+            }
+            other => return Err(format!("unknown op `{other}`")),
+        };
+        out.push(op);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quickjs_reactive_counter_updates_rust_ui_tree_on_click() {
+        let mut engine = JsEngine::new().expect("create JsEngine");
+        let mut tree = UiTree::new();
+
+        let script = r#"
+            import { signal, memo, mount, view, text } from "@apus/runtime";
+
+            const count = signal(0);
+            const doubled = memo(() => count() * 2);
+
+            mount(() =>
+                view(
+                    { style: "padding: 20px; gap: 12px" },
+                    text(() => `Count: ${count()} (x2 = ${doubled()})`, {
+                        style: "font-size: 20px",
+                    }),
+                    view(
+                        {
+                            style: "width: 120px; height: 40px; background: #3b82f6",
+                            onClick: () => count.update((n) => n + 1),
+                        },
+                        text("Increment")
+                    )
+                )
+            );
+        "#;
+
+        assert!(engine.eval_module("counter.js", script, &mut tree).unwrap());
+        tree.layout(400.0, 300.0).unwrap();
+
+        let label_id = NodeId(1);
+        let btn_id = NodeId(3);
+        assert_eq!(tree.node_text(label_id), Some("Count: 0 (x2 = 0)"));
+
+        let btn_rect = tree.node_rect(btn_id).expect("button layout rect");
+        assert_eq!(btn_rect.w, 120.0);
+        assert_eq!(btn_rect.h, 40.0);
+
+        let (_btn, handler) = tree
+            .dispatch_click(btn_rect.x + btn_rect.w / 2.0, btn_rect.y + btn_rect.h / 2.0)
+            .expect("click inside Increment button");
+        assert!(engine.dispatch_handler(handler, &mut tree).unwrap());
+        assert_eq!(tree.node_text(label_id), Some("Count: 1 (x2 = 2)"));
+
+        assert!(engine.dispatch_handler(handler, &mut tree).unwrap());
+        assert_eq!(tree.node_text(label_id), Some("Count: 2 (x2 = 4)"));
+    }
+}

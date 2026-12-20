@@ -1,0 +1,11 @@
+[package]
+name = "apus-gpu"
+version.workspace = true
+edition.workspace = true
+description = "Apus GPU abstraction layer (HAL) and backends"
+
+[dependencies]
+ash = { version = "0.38", default-features = false, features = ["loaded"] }
+
+[build-dependencies]
+naga = { version = "24", default-features = false, features = ["wgsl-in", "spv-out"] }

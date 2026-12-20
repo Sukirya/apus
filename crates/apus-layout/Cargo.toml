@@ -1,0 +1,9 @@
+[package]
+name = "apus-layout"
+version.workspace = true
+edition.workspace = true
+description = "Apus layout engine (Flexbox subset + absolute positioning)"
+
+[dependencies]
+apus-style = { path = "../apus-style" }
+apus-text = { path = "../apus-text" }

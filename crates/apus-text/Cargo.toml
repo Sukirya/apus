@@ -1,0 +1,7 @@
+[package]
+name = "apus-text"
+version.workspace = true
+edition.workspace = true
+description = "Apus text metrics, shaping, and line breaking"
+
+[dependencies]

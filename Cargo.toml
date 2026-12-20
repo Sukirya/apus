@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/apus-gpu",
+    "crates/apus-text",
+    "crates/apus-ir",
+    "crates/apus-style",
+    "crates/apus-layout",
+    "crates/apus-render",
+    "crates/apus-anim",
+    "crates/apus-runtime",
+    "crates/apus-js",
+    "crates/apus-platform",
+    "crates/apus-cli",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2021"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

@@ -1,0 +1,7 @@
+[package]
+name = "apus-style"
+version.workspace = true
+edition.workspace = true
+description = "Apus style value types and CSS-subset parsing/computation"
+
+[dependencies]

@@ -1,0 +1,9 @@
+[package]
+name = "apus-render"
+version.workspace = true
+edition.workspace = true
+description = "Apus 2D renderer: display list to GPU or software raster"
+
+[dependencies]
+apus-gpu = { path = "../apus-gpu" }
+apus-text = { path = "../apus-text" }

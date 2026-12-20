@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install compiler dependencies
+        run: npm --prefix packages/apus-compiler ci
+
+      - name: Run arch, deps, Rust tests, clippy, JS tests, and smoke pipeline
+        run: node scripts/check.mjs --smoke
+
+      - name: Verify TSX -> QuickJS-NG -> software render vertical slice
+        run: |
+          node packages/apus-compiler/src/cli.mjs examples/counter.tsx target/verify/ci/counter.js
+          cargo run --quiet -p apus-cli -- render-js target/verify/ci/counter.js --backend software --width 760 --height 460 --click 230,215 --click 430,215 --wheel 200,350,110 --out target/verify/ci/counter.png --stats

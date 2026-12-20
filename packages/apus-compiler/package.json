@@ -1,0 +1,15 @@
+{
+  "name": "@apus/compiler",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Apus TSX compiler powered by the TypeScript Compiler API.",
+  "type": "module",
+  "main": "src/compiler.mjs",
+  "dependencies": {
+    "typescript": "^5.8.0"
+  },
+  "scripts": {
+    "test": "node src/compiler.test.mjs",
+    "spike:hello-chat": "node src/spike.mjs ../../examples/hello-chat.tsx ../../examples/hello-chat.ir.json"
+  }
+}
