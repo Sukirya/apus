@@ -25,17 +25,8 @@ impl Animator {
         !self.tracks.is_empty()
     }
 
-    pub fn animate_scalar(
-        &mut self,
-        node: u32,
-        prop: AnimProp,
-        from: f32,
-        to: f32,
-        duration_ms: f32,
-        easing: Easing,
-    ) {
-        self.tracks
-            .insert((node, prop), Track::Scalar(Tween::new(from, to, duration_ms, easing)));
+    pub fn animate_scalar(&mut self, node: u32, prop: AnimProp, from: f32, to: f32, duration_ms: f32, easing: Easing) {
+        self.tracks.insert((node, prop), Track::Scalar(Tween::new(from, to, duration_ms, easing)));
     }
 
     pub fn animate_color(
@@ -47,10 +38,7 @@ impl Animator {
         duration_ms: f32,
         easing: Easing,
     ) {
-        self.tracks.insert(
-            (node, prop),
-            Track::Color(ColorTween::new(from, to, duration_ms, easing)),
-        );
+        self.tracks.insert((node, prop), Track::Color(ColorTween::new(from, to, duration_ms, easing)));
     }
 
     pub fn scalar(&self, node: u32, prop: AnimProp) -> Option<f32> {
@@ -161,14 +149,7 @@ pub struct Tween {
 
 impl Tween {
     pub fn new(from: f32, to: f32, duration_ms: f32, easing: Easing) -> Self {
-        Self {
-            from,
-            to,
-            duration_ms: duration_ms.max(0.0),
-            delay_ms: 0.0,
-            elapsed_ms: 0.0,
-            easing,
-        }
+        Self { from, to, duration_ms: duration_ms.max(0.0), delay_ms: 0.0, elapsed_ms: 0.0, easing }
     }
 
     pub fn progress(&self) -> f32 {
@@ -205,21 +186,11 @@ pub struct ColorTween {
 
 impl ColorTween {
     pub fn new(from: [u8; 4], to: [u8; 4], duration_ms: f32, easing: Easing) -> Self {
-        Self {
-            from,
-            to,
-            duration_ms: duration_ms.max(0.0),
-            elapsed_ms: 0.0,
-            easing,
-        }
+        Self { from, to, duration_ms: duration_ms.max(0.0), elapsed_ms: 0.0, easing }
     }
 
     pub fn value(&self) -> [u8; 4] {
-        let t = if self.duration_ms <= 0.0 {
-            1.0
-        } else {
-            (self.elapsed_ms / self.duration_ms).clamp(0.0, 1.0)
-        };
+        let t = if self.duration_ms <= 0.0 { 1.0 } else { (self.elapsed_ms / self.duration_ms).clamp(0.0, 1.0) };
         lerp_color(self.from, self.to, self.easing.sample(t))
     }
 

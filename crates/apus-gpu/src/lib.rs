@@ -103,40 +103,13 @@ pub struct TextRun {
 pub enum DrawCmd {
     Clear(Color),
     PushClip(Rect),
+    PushClipRounded { rect: Rect, radius: f32 },
     PopClip,
-    FillRect {
-        rect: Rect,
-        color: Color,
-        radius: f32,
-    },
-    FillGradientRect {
-        rect: Rect,
-        start_color: Color,
-        end_color: Color,
-        angle_deg: f32,
-        radius: f32,
-    },
-    StrokeRect {
-        rect: Rect,
-        color: Color,
-        width: f32,
-        radius: f32,
-    },
-    BoxShadow {
-        rect: Rect,
-        offset_x: f32,
-        offset_y: f32,
-        blur: f32,
-        color: Color,
-        radius: f32,
-    },
-    Image {
-        rect: Rect,
-        src: std::sync::Arc<str>,
-        radius: f32,
-        object_fit: ObjectFit,
-        opacity: f32,
-    },
+    FillRect { rect: Rect, color: Color, radius: f32 },
+    FillGradientRect { rect: Rect, start_color: Color, end_color: Color, angle_deg: f32, radius: f32 },
+    StrokeRect { rect: Rect, color: Color, width: f32, radius: f32 },
+    BoxShadow { rect: Rect, offset_x: f32, offset_y: f32, blur: f32, color: Color, radius: f32 },
+    Image { rect: Rect, src: std::sync::Arc<str>, radius: f32, object_fit: ObjectFit, opacity: f32 },
     Text(TextRun),
 }
 
@@ -187,12 +160,7 @@ impl GpuQuad {
 }
 
 pub fn color_to_f32(c: Color) -> [f32; 4] {
-    [
-        c[0] as f32 / 255.0,
-        c[1] as f32 / 255.0,
-        c[2] as f32 / 255.0,
-        c[3] as f32 / 255.0,
-    ]
+    [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, c[3] as f32 / 255.0]
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -219,9 +187,5 @@ pub trait Renderer {
 
     fn create_surface(&mut self, desc: SurfaceDesc) -> Result<Self::Surface, Self::Error>;
 
-    fn submit(
-        &mut self,
-        surface: &mut Self::Surface,
-        commands: &[DrawCmd],
-    ) -> Result<(), Self::Error>;
+    fn submit(&mut self, surface: &mut Self::Surface, commands: &[DrawCmd]) -> Result<(), Self::Error>;
 }

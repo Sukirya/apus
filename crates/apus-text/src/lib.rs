@@ -6,8 +6,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use cosmic_text::{
-    Align, Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent,
-    Weight, Wrap,
+    Align, Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent, Weight, Wrap,
 };
 
 const MAX_MEASURE_CACHE: usize = 4096;
@@ -263,41 +262,31 @@ impl TextEngine {
 
     fn rasterize(&mut self, cache_key: CacheKey) -> Option<&CachedBitmap> {
         if !self.bitmap_cache.contains_key(&cache_key) {
-            let entry = self
-                .swash_cache
-                .get_image_uncached(&mut self.font_system, cache_key)
-                .and_then(|img| {
-                    let w = img.placement.width;
-                    let h = img.placement.height;
-                    if w == 0 || h == 0 {
-                        return None;
+            let entry = self.swash_cache.get_image_uncached(&mut self.font_system, cache_key).and_then(|img| {
+                let w = img.placement.width;
+                let h = img.placement.height;
+                if w == 0 || h == 0 {
+                    return None;
+                }
+                let pixels: Arc<[u8]> = match img.content {
+                    SwashContent::Mask => Arc::from(img.data),
+                    SwashContent::Color => {
+                        let alpha: Vec<u8> = img.data.as_chunks::<4>().0.iter().map(|c| c[3]).collect();
+                        Arc::from(alpha)
                     }
-                    let pixels: Arc<[u8]> = match img.content {
-                        SwashContent::Mask => Arc::from(img.data),
-                        SwashContent::Color => {
-                            let alpha: Vec<u8> =
-                                img.data.as_chunks::<4>().0.iter().map(|c| c[3]).collect();
-                            Arc::from(alpha)
-                        }
-                        SwashContent::SubpixelMask => {
-                            let alpha: Vec<u8> = img
-                                .data
-                                .as_chunks::<4>()
-                                .0
-                                .iter()
-                                .map(|c| ((c[0] as u16 + c[1] as u16 + c[2] as u16) / 3) as u8)
-                                .collect();
-                            Arc::from(alpha)
-                        }
-                    };
-                    Some(CachedBitmap {
-                        left: img.placement.left,
-                        top: img.placement.top,
-                        width: w,
-                        height: h,
-                        pixels,
-                    })
-                });
+                    SwashContent::SubpixelMask => {
+                        let alpha: Vec<u8> = img
+                            .data
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|c| ((c[0] as u16 + c[1] as u16 + c[2] as u16) / 3) as u8)
+                            .collect();
+                        Arc::from(alpha)
+                    }
+                };
+                Some(CachedBitmap { left: img.placement.left, top: img.placement.top, width: w, height: h, pixels })
+            });
             self.bitmap_cache.insert(cache_key, entry);
         }
         self.bitmap_cache.get(&cache_key).and_then(|o| o.as_ref())
@@ -355,12 +344,7 @@ pub fn measure_text(text: &str, font_size: f32, max_width: Option<f32>) -> (f32,
     measure_text_styled(text, font_size, max_width, FontStyle::default())
 }
 
-pub fn measure_text_styled(
-    text: &str,
-    font_size: f32,
-    max_width: Option<f32>,
-    style: FontStyle,
-) -> (f32, f32) {
+pub fn measure_text_styled(text: &str, font_size: f32, max_width: Option<f32>, style: FontStyle) -> (f32, f32) {
     let fs = font_size.max(6.0);
     let lh = line_height(fs);
     if text.is_empty() {
@@ -372,11 +356,7 @@ pub fn measure_text_styled(
         style,
     };
     with_engine(|eng| {
-        if let Some(hit) = eng
-            .measure_cache
-            .get(&bucket_key)
-            .and_then(|bucket| bucket.get(text))
-        {
+        if let Some(hit) = eng.measure_cache.get(&bucket_key).and_then(|bucket| bucket.get(text)) {
             return *hit;
         }
         eng.ensure_fonts(style, text);
@@ -392,21 +372,13 @@ pub fn measure_text_styled(
             eng.measure_cache.clear();
             eng.measure_count = 0;
         }
-        eng.measure_cache
-            .entry(bucket_key)
-            .or_default()
-            .insert(text.to_string(), out);
+        eng.measure_cache.entry(bucket_key).or_default().insert(text.to_string(), out);
         eng.measure_count += 1;
         out
     })
 }
 
-pub fn shape_text(
-    text: &str,
-    font_size: f32,
-    max_width: Option<f32>,
-    align: TextAlign,
-) -> Arc<ShapedText> {
+pub fn shape_text(text: &str, font_size: f32, max_width: Option<f32>, align: TextAlign) -> Arc<ShapedText> {
     shape_text_styled(text, font_size, max_width, align, 1.0, FontStyle::default())
 }
 
@@ -432,12 +404,7 @@ pub fn shape_text_styled(
     let lh = line_height(fs);
     let scale = scale.clamp(0.5, 4.0);
     if text.is_empty() {
-        return Arc::new(ShapedText {
-            width: 0.0,
-            height: lh,
-            line_count: 1,
-            glyphs: Vec::new(),
-        });
+        return Arc::new(ShapedText { width: 0.0, height: lh, line_count: 1, glyphs: Vec::new() });
     }
 
     let bucket_key = ShapeBucketKey {
@@ -449,11 +416,7 @@ pub fn shape_text_styled(
     };
 
     with_engine(|eng| {
-        if let Some(hit) = eng
-            .shape_cache
-            .get(&bucket_key)
-            .and_then(|bucket| bucket.get(text))
-        {
+        if let Some(hit) = eng.shape_cache.get(&bucket_key).and_then(|bucket| bucket.get(text)) {
             return Arc::clone(hit);
         }
 
@@ -475,12 +438,7 @@ pub fn shape_text_styled(
                     glyph_id: physical.cache_key.glyph_id,
                     font_size_bits: physical.cache_key.font_size_bits,
                 };
-                raw_glyphs.push((
-                    physical.cache_key,
-                    key,
-                    physical.x as f32,
-                    physical.y as f32,
-                ));
+                raw_glyphs.push((physical.cache_key, key, physical.x as f32, physical.y as f32));
             }
         }
 
@@ -508,23 +466,14 @@ pub fn shape_text_styled(
             eng.shape_cache.clear();
             eng.shape_count = 0;
         }
-        eng.shape_cache
-            .entry(bucket_key)
-            .or_default()
-            .insert(text.to_string(), Arc::clone(&shaped));
+        eng.shape_cache.entry(bucket_key).or_default().insert(text.to_string(), Arc::clone(&shaped));
         eng.shape_count += 1;
         shaped
     })
 }
 
 pub fn text_layout(text: &str, font_size: f32, max_width: Option<f32>) -> Arc<TextLayout> {
-    text_layout_styled(
-        text,
-        font_size,
-        max_width,
-        TextAlign::Start,
-        FontStyle::default(),
-    )
+    text_layout_styled(text, font_size, max_width, TextAlign::Start, FontStyle::default())
 }
 
 pub fn text_layout_styled(
@@ -544,11 +493,7 @@ pub fn text_layout_styled(
     };
 
     with_engine(|eng| {
-        if let Some(hit) = eng
-            .layout_cache
-            .get(&bucket_key)
-            .and_then(|bucket| bucket.get(text))
-        {
+        if let Some(hit) = eng.layout_cache.get(&bucket_key).and_then(|bucket| bucket.get(text)) {
             return Arc::clone(hit);
         }
 
@@ -558,13 +503,7 @@ pub fn text_layout_styled(
                 width: 0.0,
                 height: lh,
                 line_height: lh,
-                lines: vec![TextLine {
-                    start: 0,
-                    end: 0,
-                    top: 0.0,
-                    width: 0.0,
-                    stops: vec![(0, 0.0)],
-                }],
+                lines: vec![TextLine { start: 0, end: 0, top: 0.0, width: 0.0, stops: vec![(0, 0.0)] }],
             }
         } else {
             let buffer = layout_buffer(&mut eng.font_system, text, fs, max_width, align, style);
@@ -582,11 +521,7 @@ pub fn text_layout_styled(
                 let line_text = logical.get(run.line_i).copied().unwrap_or("");
                 let first_rel = run.glyphs.first().map_or(0, |g| g.start);
                 let last_rel = run.glyphs.last().map_or(line_text.len(), |g| g.end);
-                let start = if run.line_i < logical.len() && run.glyphs.is_empty() {
-                    ls
-                } else {
-                    ls + first_rel
-                };
+                let start = if run.line_i < logical.len() && run.glyphs.is_empty() { ls } else { ls + first_rel };
                 let end = ls + last_rel;
                 let mut stops: Vec<(usize, f32)> = Vec::with_capacity(run.glyphs.len() * 2 + 2);
                 stops.push((start, 0.0));
@@ -598,22 +533,10 @@ pub fn text_layout_styled(
                 stops.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
                 stops.dedup_by(|a, b| a.0 == b.0);
                 width = width.max(run.line_w);
-                lines.push(TextLine {
-                    start,
-                    end,
-                    top: lines.len() as f32 * lh,
-                    width: run.line_w,
-                    stops,
-                });
+                lines.push(TextLine { start, end, top: lines.len() as f32 * lh, width: run.line_w, stops });
             }
             if lines.is_empty() {
-                lines.push(TextLine {
-                    start: 0,
-                    end: 0,
-                    top: 0.0,
-                    width: 0.0,
-                    stops: vec![(0, 0.0)],
-                });
+                lines.push(TextLine { start: 0, end: 0, top: 0.0, width: 0.0, stops: vec![(0, 0.0)] });
             }
             if text.ends_with('\n') {
                 let ls = text.len();
@@ -626,22 +549,14 @@ pub fn text_layout_styled(
                 });
             }
             let height = lines.len() as f32 * lh;
-            TextLayout {
-                width,
-                height,
-                line_height: lh,
-                lines,
-            }
+            TextLayout { width, height, line_height: lh, lines }
         };
         let layout = Arc::new(layout);
         if eng.layout_count >= MAX_SHAPE_CACHE {
             eng.layout_cache.clear();
             eng.layout_count = 0;
         }
-        eng.layout_cache
-            .entry(bucket_key)
-            .or_default()
-            .insert(text.to_string(), Arc::clone(&layout));
+        eng.layout_cache.entry(bucket_key).or_default().insert(text.to_string(), Arc::clone(&layout));
         eng.layout_count += 1;
         layout
     })
@@ -659,10 +574,7 @@ mod tests {
 
         let shaped = shape_text("Apus UI", 16.0, None, TextAlign::Start);
         assert!(shaped.glyphs.len() >= 5);
-        assert!(shaped
-            .glyphs
-            .iter()
-            .any(|g| g.pixels.iter().any(|&a| a > 0 && a < 255)));
+        assert!(shaped.glyphs.iter().any(|g| g.pixels.iter().any(|&a| a > 0 && a < 255)));
 
         let hidpi = shape_text_scaled("Apus UI", 16.0, None, TextAlign::Start, 2.0);
         assert!(hidpi.glyphs[0].height > shaped.glyphs[0].height);
@@ -674,14 +586,8 @@ mod tests {
         let (unwrapped_w, unwrapped_h) = measure_text(sample, 16.0, None);
         let (wrapped_w, wrapped_h) = measure_text(sample, 16.0, Some(120.0));
         assert!(unwrapped_w > 150.0);
-        assert!(
-            wrapped_w <= 125.0,
-            "wrapped width {wrapped_w} exceeded constraint"
-        );
-        assert!(
-            wrapped_h > unwrapped_h,
-            "expected CJK text to wrap onto multiple lines"
-        );
+        assert!(wrapped_w <= 125.0, "wrapped width {wrapped_w} exceeded constraint");
+        assert!(wrapped_h > unwrapped_h, "expected CJK text to wrap onto multiple lines");
 
         let shaped = shape_text(sample, 16.0, Some(120.0), TextAlign::Start);
         assert!(shaped.line_count >= 2);

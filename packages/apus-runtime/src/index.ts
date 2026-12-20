@@ -1,8 +1,11 @@
 export {
+  AbortController,
+  AbortSignal,
   batch,
   copyText,
   createRoot,
   effect,
+  fetch,
   flushOps,
   For,
   input,
@@ -11,6 +14,8 @@ export {
   onCleanup,
   Show,
   signal,
+  streamSSE,
   text,
   view,
+  WebSocket,
 } from "./runtime.js";

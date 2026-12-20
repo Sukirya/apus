@@ -83,13 +83,23 @@ function evaluateMemo(m) {
   return m.value;
 }
 
-function runEffect(eff) {
-  if (eff.disposed) return;
-  if (eff.cleanup) {
-    const fn = eff.cleanup;
-    eff.cleanup = null;
+function runCleanup(eff) {
+  if (!eff.cleanup) return;
+  const fn = eff.cleanup;
+  eff.cleanup = null;
+  fn();
+}
+
+function runOwned(owned) {
+  for (const fn of owned) {
     fn();
   }
+  owned.length = 0;
+}
+
+function runEffect(eff) {
+  if (eff.disposed) return;
+  runCleanup(eff);
   unsubscribe(eff);
   const prevObserver = currentObserver;
   const prevOwner = currentOwner;
@@ -111,15 +121,8 @@ function disposeEffect(eff) {
   eff.disposed = true;
   pendingEffects.delete(eff);
   unsubscribe(eff);
-  if (eff.cleanup) {
-    const fn = eff.cleanup;
-    eff.cleanup = null;
-    fn();
-  }
-  for (const child of eff.owned) {
-    child();
-  }
-  eff.owned.length = 0;
+  runCleanup(eff);
+  runOwned(eff.owned);
 }
 
 export function signal(initial) {
@@ -202,12 +205,7 @@ export function batch(fn) {
 
 export function createRoot(fn) {
   const owner = { owned: [] };
-  const dispose = () => {
-    for (const d of owner.owned) {
-      d();
-    }
-    owner.owned.length = 0;
-  };
+  const dispose = () => runOwned(owner.owned);
   const prev = currentOwner;
   currentOwner = owner;
   try {
@@ -240,6 +238,19 @@ export function flushOps() {
   }
 }
 
+const UNITLESS_STYLES = new Set(["opacity", "flex-grow", "flex-shrink", "z-index", "font-weight"]);
+const POINTER_EVENTS = [
+  ["click", "onClick"],
+  ["pointerdown", "onPointerDown"],
+  ["keydown", "onKeyDown"],
+];
+const INPUT_EVENTS = [
+  ["input", "onInput"],
+  ["submit", "onSubmit"],
+  ["pointerdown", "onPointerDown"],
+  ["keydown", "onKeyDown"],
+];
+
 function applyStyleProps(id, style) {
   if (!style) return;
   if (typeof style === "string") {
@@ -255,33 +266,31 @@ function applyStyleProps(id, style) {
     return;
   }
   for (const [key, value] of Object.entries(style)) {
-    if (value !== undefined && value !== null) {
-      enqueueOp({ op: "setStyle", id, key, value: String(value) });
-    }
+    if (value === undefined || value === null) continue;
+    const cssValue =
+      typeof value === "number" && !UNITLESS_STYLES.has(key) ? `${value}px` : String(value);
+    enqueueOp({ op: "setStyle", id, key, value: cssValue });
+  }
+}
+
+function bindValue(value, set) {
+  if (typeof value === "function") {
+    effect(() => {
+      set(value());
+      flushOps();
+    });
+  } else {
+    set(value);
   }
 }
 
 function bindStyle(id, style) {
   if (!style) return;
-  if (typeof style === "function") {
-    effect(() => {
-      applyStyleProps(id, style());
-      flushOps();
-    });
-  } else {
-    applyStyleProps(id, style);
-  }
+  bindValue(style, (next) => applyStyleProps(id, next));
 }
 
 function bindText(id, content) {
-  if (typeof content === "function") {
-    effect(() => {
-      enqueueOp({ op: "setText", id, text: String(content()) });
-      flushOps();
-    });
-  } else {
-    enqueueOp({ op: "setText", id, text: String(content) });
-  }
+  bindValue(content, (value) => enqueueOp({ op: "setText", id, text: String(value) }));
 }
 
 function bindEvent(id, event, fn) {
@@ -294,14 +303,34 @@ function bindEvent(id, event, fn) {
   });
 }
 
-export function view(props = {}, ...children) {
+function bindEvents(id, props, events) {
+  for (const [event, prop] of events) {
+    bindEvent(id, event, props?.[prop]);
+  }
+}
+
+function createNode(kind, props) {
+  const id = nextNodeId++;
+  enqueueOp({ op: "create", id, kind });
+  bindStyle(id, props?.style);
+  return id;
+}
+
+function createContainer(props) {
   const id = nextNodeId++;
   enqueueOp({ op: "create", id, kind: "view" });
-  bindStyle(id, props?.style);
+  if (props.style) {
+    applyStyleProps(id, props.style);
+  }
+  return id;
+}
+
+export function view(props = {}, ...children) {
+  const id = createNode("view", props);
   if (props?.autoScroll) {
     enqueueOp({ op: "setAutoScroll", id, enabled: true });
   }
-  bindEvent(id, "click", props?.onClick);
+  bindEvents(id, props, POINTER_EVENTS);
   for (const child of children.flat()) {
     if (typeof child === "number") {
       enqueueOp({ op: "appendChild", parent: id, child });
@@ -311,27 +340,16 @@ export function view(props = {}, ...children) {
 }
 
 export function image(props = {}) {
-  const id = nextNodeId++;
-  enqueueOp({ op: "create", id, kind: "image" });
-  bindStyle(id, props?.style);
-  if (props && props.src !== undefined) {
-    if (typeof props.src === "function") {
-      effect(() => {
-        enqueueOp({ op: "setSrc", id, src: String(props.src()) });
-        flushOps();
-      });
-    } else {
-      enqueueOp({ op: "setSrc", id, src: String(props.src) });
-    }
+  const id = createNode("image", props);
+  if (props?.src !== undefined) {
+    bindValue(props.src, (src) => enqueueOp({ op: "setSrc", id, src: String(src) }));
   }
-  bindEvent(id, "click", props?.onClick);
+  bindEvents(id, props, POINTER_EVENTS);
   return id;
 }
 
 export function text(content, props = {}) {
-  const id = nextNodeId++;
-  enqueueOp({ op: "create", id, kind: "text" });
-  bindStyle(id, props?.style);
+  const id = createNode("text", props);
   bindText(id, content);
   return id;
 }
@@ -343,11 +361,7 @@ function collectNodeIds(value) {
 }
 
 export function Show(props = {}) {
-  const containerId = nextNodeId++;
-  enqueueOp({ op: "create", id: containerId, kind: "view" });
-  if (props.style) {
-    applyStyleProps(containerId, props.style);
-  }
+  const containerId = createContainer(props);
 
   const whenFn = typeof props.when === "function" ? props.when : () => props.when;
   let activeBranch = null;
@@ -399,11 +413,7 @@ export function Show(props = {}) {
 }
 
 export function For(props = {}) {
-  const containerId = nextNodeId++;
-  enqueueOp({ op: "create", id: containerId, kind: "view" });
-  if (props.style) {
-    applyStyleProps(containerId, props.style);
-  }
+  const containerId = createContainer(props);
 
   const eachFn = typeof props.each === "function" ? props.each : () => props.each ?? [];
   const keyFn =
@@ -416,12 +426,8 @@ export function For(props = {}) {
   effect(() => {
     const list = eachFn() ?? [];
     const nextKeys = [];
-    const nextKeySet = new Set();
-    for (let i = 0; i < list.length; i++) {
-      const k = keyFn(list[i], i);
-      nextKeys.push(k);
-      nextKeySet.add(k);
-    }
+    for (let i = 0; i < list.length; i++) nextKeys.push(keyFn(list[i], i));
+    const nextKeySet = new Set(nextKeys);
 
     batch(() => {
       for (const [k, entry] of entries.entries()) {
@@ -475,20 +481,17 @@ export function For(props = {}) {
 }
 
 export function input(props = {}) {
-  const id = nextNodeId++;
-  enqueueOp({ op: "create", id, kind: "input" });
-  bindStyle(id, props?.style);
+  const id = createNode("input", props);
   if (props?.multiline) {
     enqueueOp({ op: "setMultiline", id, multiline: true });
   }
-  if (props && props.placeholder !== undefined) {
+  if (props?.placeholder !== undefined) {
     enqueueOp({ op: "setPlaceholder", id, text: String(props.placeholder) });
   }
-  if (props && props.value !== undefined) {
+  if (props?.value !== undefined) {
     bindText(id, props.value);
   }
-  bindEvent(id, "input", props?.onInput);
-  bindEvent(id, "submit", props?.onSubmit);
+  bindEvents(id, props, INPUT_EVENTS);
   return id;
 }
 
@@ -555,15 +558,100 @@ globalThis.__apus_timer_fire = (id, repeating) => {
   });
 };
 
+function abortError(reason) {
+  const err = new Error("The operation was aborted");
+  err.name = "AbortError";
+  if (reason !== undefined) err.cause = reason;
+  return err;
+}
+
+function abortRejection(signal) {
+  const reason = signal && signal.reason;
+  if (reason && reason.name === "AbortError") return reason;
+  return abortError(reason);
+}
+
+export class AbortSignal {
+  constructor() {
+    this.aborted = false;
+    this.reason = undefined;
+    this.onabort = null;
+    this._listeners = new Set();
+  }
+
+  addEventListener(type, listener) {
+    if (type === "abort" && typeof listener === "function") {
+      this._listeners.add(listener);
+    }
+  }
+
+  removeEventListener(type, listener) {
+    if (type === "abort") {
+      this._listeners.delete(listener);
+    }
+  }
+
+  throwIfAborted() {
+    if (this.aborted) {
+      throw this.reason;
+    }
+  }
+}
+
+export class AbortController {
+  constructor() {
+    this.signal = new AbortSignal();
+  }
+
+  abort(reason) {
+    const signal = this.signal;
+    if (signal.aborted) return;
+    signal.aborted = true;
+    signal.reason = reason !== undefined ? reason : abortError();
+    const event = { type: "abort", target: signal };
+    const listeners = Array.from(signal._listeners);
+    signal._listeners.clear();
+    for (const listener of listeners) {
+      listener(event);
+    }
+    if (typeof signal.onabort === "function") {
+      signal.onabort(event);
+    }
+  }
+}
+
+if (typeof globalThis.AbortController !== "function") {
+  globalThis.AbortController = AbortController;
+}
+
+if (typeof globalThis.AbortSignal !== "function") {
+  globalThis.AbortSignal = AbortSignal;
+}
+
 let nextHttpId = 1;
 const activeHttp = new Map();
 
+function listenAbort(signal, listener) {
+  if (signal && typeof signal.addEventListener === "function") {
+    signal.addEventListener("abort", listener);
+  }
+}
+
+function unlistenAbort(signal, listener) {
+  if (signal && typeof signal.removeEventListener === "function") {
+    signal.removeEventListener("abort", listener);
+  }
+}
+
+function callHandler(owner, name, ...args) {
+  const fn = owner[name];
+  if (typeof fn === "function") fn.apply(owner, args);
+}
+
 function normalizeHeaders(headers) {
   if (!headers) return [];
-  if (Array.isArray(headers)) {
-    return headers.map(([k, v]) => [String(k), String(v)]);
-  }
-  return Object.entries(headers).map(([k, v]) => [String(k), String(v)]);
+  const entries = Array.isArray(headers) ? headers : Object.entries(headers);
+  return entries.map(([k, v]) => [String(k), String(v)]);
 }
 
 function makeResponse(status, headersMap, chunks) {
@@ -592,44 +680,81 @@ globalThis.__apus_http_event = (ev) => {
     if (ev.type === "head") {
       entry.status = ev.status;
       entry.headers = ev.headers || {};
-      if (entry.onHead) entry.onHead(ev.status, entry.headers);
+      callHandler(entry, "onHead", ev.status, entry.headers);
     } else if (ev.type === "chunk") {
       if (entry.onChunk) {
         entry.onChunk(ev.data);
       } else {
         entry.chunks.push(ev.data);
       }
-    } else if (ev.type === "done") {
+    } else if (ev.type === "done" || ev.type === "error") {
       activeHttp.delete(ev.id);
-      if (entry.onDone) entry.onDone();
-      if (entry.resolve) entry.resolve(makeResponse(entry.status, entry.headers, entry.chunks));
-    } else if (ev.type === "error") {
-      activeHttp.delete(ev.id);
-      const err = new Error(ev.message || "network error");
-      if (entry.onError) entry.onError(err);
-      if (entry.reject) entry.reject(err);
+      callHandler(entry, "cleanup");
+      if (ev.type === "done") {
+        callHandler(entry, "onDone");
+        if (entry.resolve) entry.resolve(makeResponse(entry.status, entry.headers, entry.chunks));
+      } else {
+        const err = new Error(ev.message || "network error");
+        callHandler(entry, "onError", err);
+        callHandler(entry, "reject", err);
+      }
     }
   });
 };
 
-if (typeof globalThis.fetch !== "function") {
-  globalThis.fetch = (url, init = {}) => {
-    if (typeof globalThis.__apus_http_start !== "function") {
-      return Promise.reject(new Error("native HTTP bridge unavailable"));
-    }
-    const id = nextHttpId++;
-    return new Promise((resolve, reject) => {
-      activeHttp.set(id, { status: 0, headers: {}, chunks: [], resolve, reject });
+export function fetch(url, init = {}) {
+  if (typeof globalThis.__apus_http_start !== "function") {
+    return Promise.reject(new Error("native HTTP bridge unavailable"));
+  }
+  const signal = init && init.signal;
+  if (signal && signal.aborted) {
+    return Promise.reject(abortRejection(signal));
+  }
+  const id = nextHttpId++;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return false;
+      settled = true;
+      unlistenAbort(signal, onAbort);
+      activeHttp.delete(id);
+      return true;
+    };
+    const settle = (fn) => (value) => {
+      if (finish()) fn(value);
+    };
+    const onAbort = () => {
+      if (!finish()) return;
+      if (typeof globalThis.__apus_http_abort === "function") {
+        globalThis.__apus_http_abort(id);
+      }
+      reject(abortRejection(signal));
+    };
+    listenAbort(signal, onAbort);
+    activeHttp.set(id, {
+      status: 0,
+      headers: {},
+      chunks: [],
+      resolve: settle(resolve),
+      reject: settle(reject),
+    });
+    try {
       globalThis.__apus_http_start({
         id,
-        method: String(init.method || "GET").toUpperCase(),
+        method: String((init && init.method) || "GET").toUpperCase(),
         url: String(url),
-        headers: normalizeHeaders(init.headers),
-        body: init.body != null ? String(init.body) : undefined,
+        headers: normalizeHeaders(init && init.headers),
+        body: init && init.body != null ? String(init.body) : undefined,
         stream: false,
       });
-    });
-  };
+    } catch (err) {
+      settle(reject)(err);
+    }
+  });
+}
+
+if (typeof globalThis.fetch !== "function") {
+  globalThis.fetch = fetch;
 }
 
 export function copyText(text) {
@@ -641,8 +766,15 @@ export function copyText(text) {
 }
 
 export function streamSSE(url, opts = {}) {
-  if (typeof globalThis.__apus_http_start !== "function") {
-    if (opts.onError) opts.onError(new Error("native HTTP bridge unavailable"));
+  const signal = opts.signal;
+  const preflightError =
+    signal && signal.aborted
+      ? abortRejection(signal)
+      : typeof globalThis.__apus_http_start !== "function"
+        ? new Error("native HTTP bridge unavailable")
+        : null;
+  if (preflightError) {
+    if (opts.onError) opts.onError(preflightError);
     return { close() {} };
   }
   const id = nextHttpId++;
@@ -650,6 +782,29 @@ export function streamSSE(url, opts = {}) {
   let eventName = "message";
   let dataLines = [];
   let closed = false;
+  const detachSignal = () => unlistenAbort(signal, onSignalAbort);
+
+  const closeStream = () => {
+    if (closed) return;
+    closed = true;
+    activeHttp.delete(id);
+    detachSignal();
+    if (typeof globalThis.__apus_http_abort === "function") {
+      globalThis.__apus_http_abort(id);
+    }
+  };
+
+  function onSignalAbort() {
+    if (closed) return;
+    const err = abortRejection(signal);
+    closeStream();
+    if (opts.onError) opts.onError(err);
+  }
+
+  const addDataLine = (line) => {
+    const val = line.slice(5);
+    dataLines.push(val.startsWith(" ") ? val.slice(1) : val);
+  };
 
   const flushEvent = () => {
     if (dataLines.length === 0) return;
@@ -666,10 +821,13 @@ export function streamSSE(url, opts = {}) {
     headers.push(["Accept", "text/event-stream"]);
   }
 
+  listenAbort(signal, onSignalAbort);
+
   activeHttp.set(id, {
     status: 0,
     headers: {},
     chunks: [],
+    cleanup: detachSignal,
     onHead: (status, hdrs) => {
       if (opts.onOpen) opts.onOpen({ status, headers: hdrs });
     },
@@ -687,42 +845,121 @@ export function streamSSE(url, opts = {}) {
         } else if (line.startsWith("event:")) {
           eventName = line.slice(6).trim() || "message";
         } else if (line.startsWith("data:")) {
-          const val = line.slice(5);
-          dataLines.push(val.startsWith(" ") ? val.slice(1) : val);
+          addDataLine(line);
         }
       }
     },
     onDone: () => {
+      detachSignal();
       if (buf.startsWith("data:")) {
-        const val = buf.slice(5);
-        dataLines.push(val.startsWith(" ") ? val.slice(1) : val);
+        addDataLine(buf);
       }
       flushEvent();
-      if (!closed && opts.onDone) opts.onDone();
+      closed = true;
+      if (opts.onDone) opts.onDone();
     },
     onError: (err) => {
-      if (!closed && opts.onError) opts.onError(err);
-    },
-  });
-
-  globalThis.__apus_http_start({
-    id,
-    method: String(opts.method || (opts.body != null ? "POST" : "GET")).toUpperCase(),
-    url: String(url),
-    headers,
-    body: opts.body != null ? String(opts.body) : undefined,
-    stream: true,
-  });
-
-  return {
-    close() {
-      if (closed) return;
+      detachSignal();
       closed = true;
-      activeHttp.delete(id);
-      if (typeof globalThis.__apus_http_abort === "function") {
-        globalThis.__apus_http_abort(id);
-      }
+      if (opts.onError) opts.onError(err);
     },
-  };
+  });
+
+  try {
+    globalThis.__apus_http_start({
+      id,
+      method: String(opts.method || (opts.body != null ? "POST" : "GET")).toUpperCase(),
+      url: String(url),
+      headers,
+      body: opts.body != null ? String(opts.body) : undefined,
+      stream: true,
+    });
+  } catch (err) {
+    closed = true;
+    activeHttp.delete(id);
+    detachSignal();
+    if (opts.onError) opts.onError(err);
+    return { close() {} };
+  }
+
+  return { close: closeStream };
+}
+
+let nextWsId = 1;
+const activeWs = new Map();
+
+export class WebSocket {
+  static CONNECTING = 0;
+  static OPEN = 1;
+  static CLOSING = 2;
+  static CLOSED = 3;
+
+  constructor(url) {
+    if (typeof globalThis.__apus_ws_start !== "function") {
+      throw new Error("native WebSocket bridge unavailable");
+    }
+    this.url = String(url);
+    this.readyState = WebSocket.CONNECTING;
+    this.onopen = null;
+    this.onmessage = null;
+    this.onclose = null;
+    this.onerror = null;
+    this._id = nextWsId++;
+    activeWs.set(this._id, this);
+    try {
+      globalThis.__apus_ws_start({ id: this._id, url: this.url });
+    } catch (err) {
+      activeWs.delete(this._id);
+      this.readyState = WebSocket.CLOSED;
+      throw err;
+    }
+  }
+
+  send(data) {
+    if (this.readyState === WebSocket.CONNECTING) {
+      throw new Error("WebSocket is still connecting");
+    }
+    if (this.readyState !== WebSocket.OPEN) return;
+    if (typeof globalThis.__apus_ws_send === "function") {
+      globalThis.__apus_ws_send(this._id, String(data));
+    }
+  }
+
+  close(code = 1000, reason = "") {
+    if (this.readyState >= WebSocket.CLOSING) return;
+    this.readyState = WebSocket.CLOSING;
+    if (typeof globalThis.__apus_ws_close === "function") {
+      globalThis.__apus_ws_close(this._id, code, String(reason ?? ""));
+    }
+  }
+}
+
+globalThis.__apus_ws_event = (ev) => {
+  const ws = activeWs.get(ev.id);
+  if (!ws) return;
+  batch(() => {
+    if (ev.type === "open") {
+      if (ws.readyState !== WebSocket.CONNECTING) return;
+      ws.readyState = WebSocket.OPEN;
+      callHandler(ws, "onopen", { type: "open" });
+    } else if (ev.type === "message") {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      callHandler(ws, "onmessage", { type: "message", data: ev.data });
+    } else if (ev.type === "close" || ev.type === "error") {
+      activeWs.delete(ev.id);
+      if (ws.readyState === WebSocket.CLOSED) return;
+      ws.readyState = WebSocket.CLOSED;
+      if (ev.type === "close") {
+        callHandler(ws, "onclose", { type: "close", code: ev.code ?? 1000, reason: ev.reason ?? "" });
+      } else {
+        callHandler(ws, "onerror", { type: "error", message: ev.message || "WebSocket error" });
+        callHandler(ws, "onclose", { type: "close", code: 1006, reason: "" });
+      }
+    }
+  });
+};
+
+if (typeof globalThis.WebSocket !== "function") {
+  globalThis.WebSocket = WebSocket;
 }
 

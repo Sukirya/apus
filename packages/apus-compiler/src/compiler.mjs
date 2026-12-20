@@ -1,6 +1,41 @@
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
 const INTRINSICS = new Set(["view", "text", "input", "image", "img"]);
+const STYLE_PROPERTIES = new Set(
+  JSON.parse(readFileSync(new URL("./style-properties.json", import.meta.url), "utf8"))
+);
+
+const RUNTIME_TYPES = fileURLToPath(
+  new URL("../../apus-runtime/src/index.d.ts", import.meta.url)
+);
+const JSX_SHIM_PATH = resolve(dirname(fileURLToPath(import.meta.url)), "__apus_jsx.d.ts");
+const JSX_SHIM_SOURCE = `
+declare namespace JSX {
+  type Element = number;
+  interface ElementChildrenAttribute { children: {}; }
+  interface IntrinsicElements {
+    view: import("@apus/runtime").ViewProps & { children?: unknown };
+    text: import("@apus/runtime").TextProps & { children?: unknown };
+    input: import("@apus/runtime").InputProps & { children?: unknown };
+    image: import("@apus/runtime").ImageProps & { children?: unknown };
+    img: import("@apus/runtime").ImageProps & { children?: unknown };
+  }
+}
+`;
+
+const TYPE_CHECK_OPTIONS = {
+  target: ts.ScriptTarget.ES2022,
+  module: ts.ModuleKind.ESNext,
+  moduleResolution: ts.ModuleResolutionKind.Bundler,
+  jsx: ts.JsxEmit.Preserve,
+  noEmit: true,
+  skipLibCheck: true,
+  strict: true,
+  types: [],
+};
 
 function isStaticExpr(expr) {
   return (
@@ -125,12 +160,15 @@ function buildPropsObject(factory, attributes, visit, tag) {
 function createApusTransformer(options) {
   return (context) => {
     const { factory } = context;
+    const runtimeCall = (name, args) =>
+      factory.createCallExpression(
+        factory.createIdentifier(`__apus_${name}`),
+        undefined,
+        args
+      );
 
     return (sourceFile) => {
-      let usedView = false;
-      let usedText = false;
-      let usedInput = false;
-      let usedImage = false;
+      const used = new Set();
       let defaultExportName = null;
 
       function transformChildren(children, visit) {
@@ -139,16 +177,14 @@ function createApusTransformer(options) {
           if (ts.isJsxText(child)) {
             const cleaned = normalizeJsxText(child.getText());
             if (cleaned.length > 0) {
-              usedText = true;
-              out.push(
-                factory.createCallExpression(
-                  factory.createIdentifier("__apus_text"),
-                  undefined,
-                  [factory.createStringLiteral(cleaned)]
-                )
-              );
+              used.add("text");
+              out.push(runtimeCall("text", [factory.createStringLiteral(cleaned)]));
             }
-          } else if (ts.isJsxElement(child) || ts.isJsxSelfClosingElement(child) || ts.isJsxFragment(child)) {
+          } else if (
+            ts.isJsxElement(child) ||
+            ts.isJsxSelfClosingElement(child) ||
+            ts.isJsxFragment(child)
+          ) {
             out.push(visit(child));
           } else if (ts.isJsxExpression(child) && child.expression) {
             out.push(visit(child.expression));
@@ -161,60 +197,32 @@ function createApusTransformer(options) {
         const tag = tagNameNode.getText();
 
         if (tag === "text") {
-          usedText = true;
-          const contentExpr = buildTextContentExpr(factory, children, visit);
-          const args = [contentExpr];
+          used.add("text");
+          const args = [buildTextContentExpr(factory, children, visit)];
           if (attributes.properties.length > 0) {
             args.push(buildPropsObject(factory, attributes, visit, tag));
           }
-          return factory.createCallExpression(
-            factory.createIdentifier("__apus_text"),
-            undefined,
-            args
-          );
+          return runtimeCall("text", args);
         }
 
-        if (tag === "input") {
-          usedInput = true;
-          const propsObj = buildPropsObject(factory, attributes, visit, tag);
-          return factory.createCallExpression(
-            factory.createIdentifier("__apus_input"),
-            undefined,
-            [propsObj]
-          );
-        }
-
-        if (tag === "image" || tag === "img") {
-          usedImage = true;
-          const propsObj = buildPropsObject(factory, attributes, visit, tag);
-          return factory.createCallExpression(
-            factory.createIdentifier("__apus_image"),
-            undefined,
-            [propsObj]
-          );
+        if (tag === "input" || tag === "image" || tag === "img") {
+          const kind = tag === "input" ? "input" : "image";
+          used.add(kind);
+          return runtimeCall(kind, [buildPropsObject(factory, attributes, visit, tag)]);
         }
 
         if (tag === "view") {
-          usedView = true;
+          used.add("view");
           const propsObj = buildPropsObject(factory, attributes, visit, tag);
-          const childExprs = transformChildren(children, visit);
-          return factory.createCallExpression(
-            factory.createIdentifier("__apus_view"),
-            undefined,
-            [propsObj, ...childExprs]
-          );
+          return runtimeCall("view", [propsObj, ...transformChildren(children, visit)]);
         }
 
         const propsObj = buildPropsObject(factory, attributes, visit, tag);
         const childExprs = transformChildren(children, visit);
         let childrenValue = null;
         if (childExprs.length > 0) {
-          if (tag === "Show") {
-            const arr = factory.createArrayLiteralExpression(childExprs, false);
-            childrenValue = wrapGetter(factory, arr);
-          } else {
-            childrenValue = factory.createArrayLiteralExpression(childExprs, false);
-          }
+          const arr = factory.createArrayLiteralExpression(childExprs, false);
+          childrenValue = tag === "Show" ? wrapGetter(factory, arr) : arr;
         }
         const callProps = childrenValue
           ? factory.createObjectLiteralExpression(
@@ -270,43 +278,15 @@ function createApusTransformer(options) {
       }
 
       const shouldMount = options.autoMount && defaultExportName !== null;
-      const specifiers = [];
-      if (usedView) {
-        specifiers.push(
+      const specifiers = ["view", "text", "input", "image"]
+        .filter((name) => used.has(name))
+        .map((name) =>
           factory.createImportSpecifier(
             false,
-            factory.createIdentifier("view"),
-            factory.createIdentifier("__apus_view")
+            factory.createIdentifier(name),
+            factory.createIdentifier(`__apus_${name}`)
           )
         );
-      }
-      if (usedText) {
-        specifiers.push(
-          factory.createImportSpecifier(
-            false,
-            factory.createIdentifier("text"),
-            factory.createIdentifier("__apus_text")
-          )
-        );
-      }
-      if (usedInput) {
-        specifiers.push(
-          factory.createImportSpecifier(
-            false,
-            factory.createIdentifier("input"),
-            factory.createIdentifier("__apus_input")
-          )
-        );
-      }
-      if (usedImage) {
-        specifiers.push(
-          factory.createImportSpecifier(
-            false,
-            factory.createIdentifier("image"),
-            factory.createIdentifier("__apus_image")
-          )
-        );
-      }
       if (shouldMount) {
         specifiers.push(
           factory.createImportSpecifier(
@@ -345,6 +325,182 @@ function createApusTransformer(options) {
   };
 }
 
+const ENVIRONMENT_DIAGNOSTIC_CODES = new Set([2317, 2318, 2319, 2320, 6053]);
+
+function toDiagnostic(diagnostic) {
+  const message = ts.flattenDiagnosticMessageText(diagnostic.messageText, "\n");
+  if (diagnostic.file && typeof diagnostic.start === "number") {
+    const pos = diagnostic.file.getLineAndCharacterOfPosition(diagnostic.start);
+    return {
+      code: diagnostic.code,
+      message,
+      line: pos.line + 1,
+      column: pos.character + 1,
+    };
+  }
+  return { code: diagnostic.code, message, line: 0, column: 0 };
+}
+
+function compareCodes(a, b) {
+  if (typeof a === "number" && typeof b === "number") return a - b;
+  const sa = String(a);
+  const sb = String(b);
+  return sa < sb ? -1 : sa > sb ? 1 : 0;
+}
+
+function dedupeDiagnostics(diagnostics) {
+  const unique = new Map();
+  for (const d of diagnostics) {
+    const key = `${d.line}:${d.column}:${d.code}:${d.message}`;
+    if (!unique.has(key)) unique.set(key, d);
+  }
+  return [...unique.values()].sort(
+    (a, b) => a.line - b.line || a.column - b.column || compareCodes(a.code, b.code)
+  );
+}
+
+function positionAt(sourceFile, node) {
+  const pos = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
+  return { line: pos.line + 1, column: pos.character + 1 };
+}
+
+function validateStyleAttribute(sourceFile, attr, diagnostics) {
+  const report = (key, node) => {
+    diagnostics.push({
+      code: "APUS_STYLE_UNKNOWN",
+      message: `unknown style property \`${key}\``,
+      ...positionAt(sourceFile, node),
+    });
+  };
+  const initializer = attr.initializer;
+  if (!initializer) return;
+  if (ts.isStringLiteral(initializer)) {
+    for (const part of initializer.text.split(";")) {
+      const colon = part.indexOf(":");
+      if (colon === -1) continue;
+      const key = part.slice(0, colon).trim();
+      if (key && !STYLE_PROPERTIES.has(key)) {
+        report(key, attr);
+      }
+    }
+    return;
+  }
+  if (
+    !ts.isJsxExpression(initializer) ||
+    !initializer.expression ||
+    !ts.isObjectLiteralExpression(initializer.expression)
+  ) {
+    return;
+  }
+  for (const property of initializer.expression.properties) {
+    if (!ts.isPropertyAssignment(property) && !ts.isShorthandPropertyAssignment(property)) {
+      continue;
+    }
+    const nameNode = property.name;
+    if (!nameNode || ts.isComputedPropertyName(nameNode)) continue;
+    const key =
+      ts.isIdentifier(nameNode) ||
+      ts.isStringLiteralLike(nameNode) ||
+      ts.isNumericLiteral(nameNode)
+        ? nameNode.text
+        : null;
+    if (key === null || STYLE_PROPERTIES.has(key)) continue;
+    report(key, nameNode);
+  }
+}
+
+function validateStyles(source, filename) {
+  const sourceFile = ts.createSourceFile(
+    filename,
+    source,
+    ts.ScriptTarget.ES2022,
+    true,
+    ts.ScriptKind.TSX
+  );
+  const diagnostics = [];
+  const visit = (node) => {
+    if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+      for (const attr of node.attributes.properties) {
+        if (ts.isJsxAttribute(attr) && attr.name.getText(sourceFile) === "style") {
+          validateStyleAttribute(sourceFile, attr, diagnostics);
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  return diagnostics;
+}
+
+function samePath(a, b) {
+  const ra = resolve(a);
+  const rb = resolve(b);
+  return ts.sys.useCaseSensitiveFileNames ? ra === rb : ra.toLowerCase() === rb.toLowerCase();
+}
+
+function typeCheck(source, filename) {
+  const sourcePath = resolve(filename);
+  const options = TYPE_CHECK_OPTIONS;
+  const host = ts.createCompilerHost(options);
+  const defaultGetSourceFile = host.getSourceFile.bind(host);
+  const defaultFileExists = host.fileExists.bind(host);
+  const defaultReadFile = host.readFile.bind(host);
+  const virtualSource = (fileName) => {
+    if (samePath(fileName, sourcePath)) {
+      return { text: source, kind: ts.ScriptKind.TSX };
+    }
+    if (samePath(fileName, JSX_SHIM_PATH)) {
+      return { text: JSX_SHIM_SOURCE, kind: ts.ScriptKind.TS };
+    }
+    return null;
+  };
+
+  host.fileExists = (fileName) => virtualSource(fileName) !== null || defaultFileExists(fileName);
+  host.readFile = (fileName) => {
+    const virtual = virtualSource(fileName);
+    return virtual ? virtual.text : defaultReadFile(fileName);
+  };
+  host.getSourceFile = (fileName, languageVersion, onError, shouldCreateNewSourceFile) => {
+    const virtual = virtualSource(fileName);
+    if (virtual) {
+      return ts.createSourceFile(fileName, virtual.text, languageVersion, true, virtual.kind);
+    }
+    return defaultGetSourceFile(fileName, languageVersion, onError, shouldCreateNewSourceFile);
+  };
+  host.resolveModuleNames = (moduleNames, containingFile) =>
+    moduleNames.map((name) => {
+      if (name === "@apus/runtime") {
+        return {
+          resolvedFileName: RUNTIME_TYPES,
+          extension: ts.Extension.Dts,
+          isExternalLibraryImport: false,
+        };
+      }
+      return ts.resolveModuleName(name, containingFile, options, host).resolvedModule;
+    });
+
+  const program = ts.createProgram({
+    rootNames: [sourcePath, JSX_SHIM_PATH],
+    options,
+    host,
+  });
+  const sourceFile = program.getSourceFile(sourcePath);
+  const raw = [
+    ...program.getOptionsDiagnostics(),
+    ...program.getGlobalDiagnostics(),
+    ...(sourceFile ? program.getSyntacticDiagnostics(sourceFile) : []),
+    ...(sourceFile ? program.getSemanticDiagnostics(sourceFile) : []),
+  ];
+
+  return raw
+    .filter((diagnostic) => {
+      if (sourceFile && diagnostic.file === sourceFile) return true;
+      if (ENVIRONMENT_DIAGNOSTIC_CODES.has(diagnostic.code)) return false;
+      return diagnostic.file == null;
+    })
+    .map(toDiagnostic);
+}
+
 export function compileTsx(source, { filename = "app.tsx", autoMount = true } = {}) {
   const result = ts.transpileModule(source, {
     fileName: filename,
@@ -353,28 +509,29 @@ export function compileTsx(source, { filename = "app.tsx", autoMount = true } = 
       target: ts.ScriptTarget.ES2022,
       module: ts.ModuleKind.ESNext,
       jsx: ts.JsxEmit.Preserve,
+      sourceMap: true,
     },
     transformers: {
       before: [createApusTransformer({ autoMount })],
     },
   });
 
-  const diagnostics = (result.diagnostics ?? []).map((d) => {
-    const message = ts.flattenDiagnosticMessageText(d.messageText, "\n");
-    if (d.file && typeof d.start === "number") {
-      const pos = d.file.getLineAndCharacterOfPosition(d.start);
-      return {
-        code: d.code,
-        message,
-        line: pos.line + 1,
-        column: pos.character + 1,
-      };
-    }
-    return { code: d.code, message, line: 0, column: 0 };
-  });
+  const styleDiagnostics = validateStyles(source, filename);
+  const stylePositions = new Set(
+    styleDiagnostics.map((d) => `${d.line}:${d.column}`)
+  );
+  const typeDiagnostics = typeCheck(source, filename).filter(
+    (d) => !(d.code === 2353 && stylePositions.has(`${d.line}:${d.column}`))
+  );
+  const diagnostics = dedupeDiagnostics([
+    ...typeDiagnostics,
+    ...styleDiagnostics,
+    ...(result.diagnostics ?? []).map(toDiagnostic),
+  ]);
 
   return {
     code: result.outputText,
+    map: result.sourceMapText ?? null,
     diagnostics,
   };
 }

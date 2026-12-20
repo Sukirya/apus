@@ -5,17 +5,25 @@ use std::sync::Once;
 
 use apus_gpu::{PhysicalSize, RawWindowHandle, ScaleFactor, Win32WindowHandle};
 use windows_sys::Win32::Foundation::{
-    GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    GetLastError, ERROR_SUCCESS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetDC, InvalidateRect, ReleaseDC, ScreenToClient, StretchDIBits,
-    UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, PAINTSTRUCT, SRCCOPY,
+    BeginPaint, EndPaint, GetDC, InvalidateRect, ReleaseDC, ScreenToClient, StretchDIBits, UpdateWindow, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, PAINTSTRUCT, SRCCOPY,
+};
+use windows_sys::Win32::System::Com::{
+    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
+    OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
 use windows_sys::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForWindow, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -24,25 +32,23 @@ use windows_sys::Win32::UI::Input::Ime::{
     ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR, GCS_RESULTSTR,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END,
-    VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
+    GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
+    VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetWindowLongPtrW, KillTimer, LoadCursorW, PeekMessageW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW, IDC_HAND,
-    IDC_IBEAM, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_APP, WM_CHAR,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_IME_COMPOSITION,
-    WM_IME_ENDCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW, GetWindowLongPtrW,
+    IsZoomed, KillTimer, LoadCursorW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
+    SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CS_HREDRAW,
+    CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, HTCAPTION, IDC_ARROW, IDC_HAND, IDC_IBEAM, MSG, PM_REMOVE,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_APP,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCLBUTTONDOWN, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+    WS_OVERLAPPEDWINDOW,
 };
 
-use crate::{
-    ButtonState, ControlFlow, CursorKind, Key, PlatformError, PointerButton, WindowConfig,
-    WindowEvent,
-};
+use crate::{ButtonState, ControlFlow, CursorKind, Key, PlatformError, PointerButton, WindowConfig, WindowEvent};
 
 const CF_UNICODETEXT: u32 = 13;
 const ANIM_TIMER_ID: usize = 1;
@@ -74,22 +80,131 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn query_client_size(hwnd: HWND) -> PhysicalSize {
-    let mut rect = RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
+fn shell_execute(
+    hwnd: HWND,
+    verb: Option<&str>,
+    file: &str,
+    params: Option<&str>,
+    op: &'static str,
+) -> Result<(), PlatformError> {
+    let verb = verb.map(to_wide);
+    let file = to_wide(file);
+    let params = params.map(to_wide);
+    // SAFETY: All pointers are null-terminated UTF-16 buffers live for the call; `ShellExecuteW`
+    // returns a value > 32 on success.
+    let result = unsafe {
+        ShellExecuteW(
+            hwnd,
+            verb.as_ref().map_or(null(), |v| v.as_ptr()),
+            file.as_ptr(),
+            params.as_ref().map_or(null(), |p| p.as_ptr()),
+            null(),
+            SW_SHOWNORMAL,
+        )
     };
+    if result as isize <= 32 {
+        return Err(PlatformError::OsError { op, code: result as usize as u32 });
+    }
+    Ok(())
+}
+
+struct ComScope {
+    uninitialize: bool,
+}
+
+impl ComScope {
+    fn new() -> Self {
+        // SAFETY: `CoInitializeEx` accepts a null reserved pointer; S_FALSE means this thread was
+        // already initialized and still requires a matching `CoUninitialize`.
+        let hr = unsafe { CoInitializeEx(null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32) };
+        Self { uninitialize: hr >= 0 }
+    }
+}
+
+impl Drop for ComScope {
+    fn drop(&mut self) {
+        if self.uninitialize {
+            // SAFETY: Balances the successful `CoInitializeEx` in `ComScope::new`.
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+fn file_dialog(owner: HWND, title: &str, default_name: &str, save: bool) -> Option<String> {
+    let _com = ComScope::new();
+    let mut buffer = vec![0u16; 32 * 1024];
+    let initial: Vec<u16> = default_name.encode_utf16().collect();
+    let copy_len = initial.len().min(buffer.len() - 1);
+    buffer[..copy_len].copy_from_slice(&initial[..copy_len]);
+    let title = to_wide(title);
+    // SAFETY: `OPENFILENAMEW` is a plain C struct whose all-zero state is valid before fields are
+    // assigned below.
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = owner;
+    ofn.lpstrFile = buffer.as_mut_ptr();
+    ofn.nMaxFile = buffer.len() as u32;
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.Flags = OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST;
+    ofn.Flags |= if save { OFN_OVERWRITEPROMPT } else { OFN_FILEMUSTEXIST };
+    // SAFETY: `ofn` is fully initialized; every pointer field references a local buffer that
+    // outlives the synchronous modal call.
+    let ok = unsafe {
+        if save {
+            GetSaveFileNameW(&mut ofn)
+        } else {
+            GetOpenFileNameW(&mut ofn)
+        }
+    };
+    if ok == 0 {
+        return None;
+    }
+    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    String::from_utf16(&buffer[..len]).ok()
+}
+
+pub fn system_theme_is_dark() -> bool {
+    let value = registry_dword(
+        HKEY_CURRENT_USER,
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+        "AppsUseLightTheme",
+    );
+    value == Some(0)
+}
+
+fn registry_dword(root: HKEY, subkey: &str, value: &str) -> Option<u32> {
+    let subkey = to_wide(subkey);
+    let value = to_wide(value);
+    let mut data: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: `subkey`/`value` are null-terminated UTF-16; `data`/`size` describe a writable u32.
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            &mut data as *mut u32 as *mut core::ffi::c_void,
+            &mut size,
+        )
+    };
+    if status != ERROR_SUCCESS || size != std::mem::size_of::<u32>() as u32 {
+        return None;
+    }
+    Some(data)
+}
+
+fn query_client_size(hwnd: HWND) -> PhysicalSize {
+    let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     // SAFETY: `hwnd` is a valid window handle and `rect` is writable.
     let ok = unsafe { GetClientRect(hwnd, &mut rect) };
     if ok == 0 {
         return PhysicalSize::default();
     }
-    PhysicalSize {
-        width: (rect.right - rect.left).max(0) as u32,
-        height: (rect.bottom - rect.top).max(0) as u32,
-    }
+    PhysicalSize { width: (rect.right - rect.left).max(0) as u32, height: (rect.bottom - rect.top).max(0) as u32 }
 }
 
 fn query_scale_factor(hwnd: HWND) -> ScaleFactor {
@@ -140,10 +255,7 @@ pub struct WindowHandle {
 
 impl WindowHandle {
     pub fn raw_handle(&self) -> RawWindowHandle {
-        RawWindowHandle::Win32(Win32WindowHandle {
-            hinstance: self.hinstance,
-            hwnd: self.hwnd,
-        })
+        RawWindowHandle::Win32(Win32WindowHandle { hinstance: self.hinstance, hwnd: self.hwnd })
     }
 
     pub fn physical_size(&self) -> PhysicalSize {
@@ -161,11 +273,87 @@ impl WindowHandle {
         }
     }
 
+    /// Requests closure through the `CloseRequested` event; return `ControlFlow::Exit` from the
+    /// event handler to end the message loop.
     pub fn close(&self) {
-        // SAFETY: `PostQuitMessage` posts `WM_QUIT` to the current thread's message queue.
+        // SAFETY: `self.hwnd` is live for the lifetime of this handle.
         unsafe {
-            PostQuitMessage(0);
+            PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
         }
+    }
+
+    pub fn minimize(&self) {
+        // SAFETY: `self.hwnd` is a live window owned by this thread.
+        unsafe {
+            ShowWindow(self.hwnd, SW_MINIMIZE);
+        }
+    }
+
+    pub fn maximize(&self) {
+        // SAFETY: `self.hwnd` is a live window owned by this thread.
+        unsafe {
+            ShowWindow(self.hwnd, SW_MAXIMIZE);
+        }
+    }
+
+    pub fn restore(&self) {
+        // SAFETY: `self.hwnd` is a live window owned by this thread.
+        unsafe {
+            ShowWindow(self.hwnd, SW_RESTORE);
+        }
+    }
+
+    pub fn toggle_maximize(&self) {
+        if self.is_maximized() {
+            self.restore();
+        } else {
+            self.maximize();
+        }
+    }
+
+    pub fn is_maximized(&self) -> bool {
+        // SAFETY: `IsZoomed` queries a live window handle.
+        unsafe { IsZoomed(self.hwnd) != 0 }
+    }
+
+    pub fn set_title(&self, title: &str) {
+        let wide = to_wide(title);
+        // SAFETY: `self.hwnd` is live and `wide` is null-terminated UTF-16.
+        unsafe {
+            SetWindowTextW(self.hwnd, wide.as_ptr());
+        }
+    }
+
+    /// Enters the system move loop for custom title bars; call from a pointer-down handler on the
+    /// drag region.
+    pub fn start_drag(&self) {
+        // SAFETY: `ReleaseCapture` releases this thread's capture; `WM_NCLBUTTONDOWN` with
+        // `HTCAPTION` enters the system move loop for `self.hwnd`.
+        unsafe {
+            ReleaseCapture();
+            SendMessageW(self.hwnd, WM_NCLBUTTONDOWN, HTCAPTION as WPARAM, 0);
+        }
+    }
+
+    /// Shows a modal open-file dialog; returns `None` on cancel.
+    pub fn open_file_dialog(&self, title: &str) -> Option<String> {
+        file_dialog(self.hwnd, title, "", false)
+    }
+
+    /// Shows a modal save-file dialog; returns `None` on cancel.
+    pub fn save_file_dialog(&self, title: &str, default_name: &str) -> Option<String> {
+        file_dialog(self.hwnd, title, default_name, true)
+    }
+
+    /// Opens an external URL in the system's registered handler.
+    pub fn open_external_url(&self, url: &str) -> Result<(), PlatformError> {
+        shell_execute(self.hwnd, Some("open"), url, None, "ShellExecuteW")
+    }
+
+    /// Reveals `path` in the system file manager, selecting it when present.
+    pub fn reveal_in_folder(&self, path: &str) -> Result<(), PlatformError> {
+        let params = format!("/select,\"{}\"", path.replace('"', ""));
+        shell_execute(self.hwnd, Some("open"), "explorer.exe", Some(&params), "ShellExecuteW")
     }
 
     pub fn set_client_size(&self, logical_width: u32, logical_height: u32) {
@@ -200,13 +388,7 @@ impl WindowHandle {
         self.present_bgra_rect(width, height, bgra, (0, 0, width as i32, height as i32));
     }
 
-    pub fn present_bgra_rect(
-        &self,
-        width: u32,
-        height: u32,
-        bgra: &[u8],
-        dirty: (i32, i32, i32, i32),
-    ) {
+    pub fn present_bgra_rect(&self, width: u32, height: u32, bgra: &[u8], dirty: (i32, i32, i32, i32)) {
         let expected = (width as usize) * (height as usize) * 4;
         if width == 0 || height == 0 || bgra.len() < expected {
             return;
@@ -524,9 +706,55 @@ impl Window {
     }
 
     pub fn set_client_size(&self, logical_width: u32, logical_height: u32) {
-        self.state
-            .handle
-            .set_client_size(logical_width, logical_height);
+        self.state.handle.set_client_size(logical_width, logical_height);
+    }
+
+    pub fn close(&self) {
+        self.state.handle.close();
+    }
+
+    pub fn minimize(&self) {
+        self.state.handle.minimize();
+    }
+
+    pub fn maximize(&self) {
+        self.state.handle.maximize();
+    }
+
+    pub fn restore(&self) {
+        self.state.handle.restore();
+    }
+
+    pub fn toggle_maximize(&self) {
+        self.state.handle.toggle_maximize();
+    }
+
+    pub fn is_maximized(&self) -> bool {
+        self.state.handle.is_maximized()
+    }
+
+    pub fn set_title(&self, title: &str) {
+        self.state.handle.set_title(title);
+    }
+
+    pub fn start_drag(&self) {
+        self.state.handle.start_drag();
+    }
+
+    pub fn open_file_dialog(&self, title: &str) -> Option<String> {
+        self.state.handle.open_file_dialog(title)
+    }
+
+    pub fn save_file_dialog(&self, title: &str, default_name: &str) -> Option<String> {
+        self.state.handle.save_file_dialog(title, default_name)
+    }
+
+    pub fn open_external_url(&self, url: &str) -> Result<(), PlatformError> {
+        self.state.handle.open_external_url(url)
+    }
+
+    pub fn reveal_in_folder(&self, path: &str) -> Result<(), PlatformError> {
+        self.state.handle.reveal_in_folder(path)
     }
 
     pub fn run<F>(mut self, mut handler: F)
@@ -573,11 +801,7 @@ impl Window {
     where
         F: FnMut(&WindowHandle, WindowEvent) -> ControlFlow,
     {
-        unsafe fn trampoline<F>(
-            data: *mut (),
-            handle: &WindowHandle,
-            event: WindowEvent,
-        ) -> ControlFlow
+        unsafe fn trampoline<F>(data: *mut (), handle: &WindowHandle, event: WindowEvent) -> ControlFlow
         where
             F: FnMut(&WindowHandle, WindowEvent) -> ControlFlow,
         {
@@ -586,10 +810,7 @@ impl Window {
             f(handle, event)
         }
 
-        let prev_ptr = self
-            .state
-            .callback
-            .replace(Some(handler as *mut F as *mut ()));
+        let prev_ptr = self.state.callback.replace(Some(handler as *mut F as *mut ()));
         let prev_fn = self.state.callback_invoke.replace(Some(trampoline::<F>));
         let result = body();
         self.state.callback.replace(prev_ptr);
@@ -663,12 +884,7 @@ fn read_ime_string(hwnd: HWND, index: u32) -> Option<String> {
         let mut buf = vec![0u16; u16_len];
         // SAFETY: `buf` has `byte_len` bytes of writable space.
         let written = unsafe {
-            ImmGetCompositionStringW(
-                himc,
-                index,
-                buf.as_mut_ptr() as *mut core::ffi::c_void,
-                byte_len as u32,
-            )
+            ImmGetCompositionStringW(himc, index, buf.as_mut_ptr() as *mut core::ffi::c_void, byte_len as u32)
         };
         if written > 0 {
             Some(String::from_utf16_lossy(&buf[..(written as usize) / 2]))
@@ -683,12 +899,7 @@ fn read_ime_string(hwnd: HWND, index: u32) -> Option<String> {
     result
 }
 
-unsafe extern "system" fn wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // SAFETY: `GWLP_USERDATA` is either 0 or a live `*const WindowState` cleared in `Window::drop`.
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WindowState;
     if ptr.is_null() {
@@ -727,10 +938,7 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_SIZE => {
-            let physical = PhysicalSize {
-                width: (lparam & 0xFFFF) as u32,
-                height: ((lparam >> 16) & 0xFFFF) as u32,
-            };
+            let physical = PhysicalSize { width: (lparam & 0xFFFF) as u32, height: ((lparam >> 16) & 0xFFFF) as u32 };
             let scale = state.handle.scale.get();
             state.handle.physical.set(physical);
             dispatch_event(state, WindowEvent::Resized { physical, scale });
@@ -778,8 +986,7 @@ unsafe extern "system" fn wnd_proc(
             dispatch_event(state, WindowEvent::PointerMoved { x, y });
             0
         }
-        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
-        | WM_MBUTTONUP => {
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP => {
             let (button, btn_state) = match msg {
                 WM_LBUTTONDOWN => (PointerButton::Primary, ButtonState::Pressed),
                 WM_LBUTTONUP => (PointerButton::Primary, ButtonState::Released),
@@ -798,15 +1005,7 @@ unsafe extern "system" fn wnd_proc(
                     ReleaseCapture();
                 }
             }
-            dispatch_event(
-                state,
-                WindowEvent::PointerButton {
-                    button,
-                    state: btn_state,
-                    x,
-                    y,
-                },
-            );
+            dispatch_event(state, WindowEvent::PointerButton { button, state: btn_state, x, y });
             0
         }
         WM_CAPTURECHANGED => {
@@ -824,10 +1023,7 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_MOUSEWHEEL => {
-            let mut pt = POINT {
-                x: (lparam & 0xFFFF) as i16 as i32,
-                y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
-            };
+            let mut pt = POINT { x: (lparam & 0xFFFF) as i16 as i32, y: ((lparam >> 16) & 0xFFFF) as i16 as i32 };
             // SAFETY: `hwnd` is live and `pt` is writable.
             unsafe { ScreenToClient(hwnd, &mut pt) };
             let scale = state.handle.scale.get().as_f32().max(0.01);
@@ -835,11 +1031,7 @@ unsafe extern "system" fn wnd_proc(
             let delta_y = -(raw_delta / 120.0) * 36.0;
             dispatch_event(
                 state,
-                WindowEvent::PointerWheel {
-                    x: pt.x as f32 / scale,
-                    y: pt.y as f32 / scale,
-                    delta_y,
-                },
+                WindowEvent::PointerWheel { x: pt.x as f32 / scale, y: pt.y as f32 / scale, delta_y },
             );
             0
         }
@@ -862,6 +1054,9 @@ unsafe extern "system" fn wnd_proc(
                     0x43 => Some(Key::Copy),
                     0x58 => Some(Key::Cut),
                     0x56 => Some(Key::Paste),
+                    0x5A if shift => Some(Key::Redo),
+                    0x5A => Some(Key::Undo),
+                    0x59 => Some(Key::Redo),
                     _ => None,
                 }
             } else {
@@ -877,6 +1072,8 @@ unsafe extern "system" fn wnd_proc(
                     VK_HOME => Some(Key::Home),
                     VK_END => Some(Key::End),
                     VK_ESCAPE => Some(Key::Escape),
+                    VK_TAB if shift => Some(Key::ShiftTab),
+                    VK_TAB => Some(Key::Tab),
                     _ => None,
                 }
             };
@@ -900,38 +1097,20 @@ unsafe extern "system" fn wnd_proc(
             let flags = lparam as u32;
             if (flags & GCS_RESULTSTR) != 0 {
                 if let Some(text) = read_ime_string(hwnd, GCS_RESULTSTR) {
-                    dispatch_event(
-                        state,
-                        WindowEvent::ImeComposition {
-                            text,
-                            committed: true,
-                        },
-                    );
+                    dispatch_event(state, WindowEvent::ImeComposition { text, committed: true });
                 }
                 return 0;
             }
             if (flags & GCS_COMPSTR) != 0 {
                 let text = read_ime_string(hwnd, GCS_COMPSTR).unwrap_or_default();
-                dispatch_event(
-                    state,
-                    WindowEvent::ImeComposition {
-                        text,
-                        committed: false,
-                    },
-                );
+                dispatch_event(state, WindowEvent::ImeComposition { text, committed: false });
                 return 0;
             }
             // SAFETY: Forwarding other IME composition flags to `DefWindowProcW`.
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_IME_ENDCOMPOSITION => {
-            dispatch_event(
-                state,
-                WindowEvent::ImeComposition {
-                    text: String::new(),
-                    committed: false,
-                },
-            );
+            dispatch_event(state, WindowEvent::ImeComposition { text: String::new(), committed: false });
             // SAFETY: Forwarding `WM_IME_ENDCOMPOSITION` to `DefWindowProcW`.
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
@@ -956,28 +1135,22 @@ mod tests {
 
     #[test]
     fn win32_window_renders_vulkan_resizes_and_idles_with_zero_frames() {
-        let mut window = Window::create(WindowConfig {
-            title: "apus-platform-test".into(),
-            width: 320,
-            height: 240,
-            visible: true,
-        })
-        .expect("create Win32 window");
+        let mut window =
+            Window::create(WindowConfig { title: "apus-platform-test".into(), width: 320, height: 240, visible: true })
+                .expect("create Win32 window");
 
         let mut vk = match VulkanContext::new(true) {
             Ok(c) => c,
-            Err(
-                apus_gpu::vulkan::VulkanError::Loader(_)
-                | apus_gpu::vulkan::VulkanError::NoSuitableDevice,
-            ) if std::env::var("APUS_REQUIRE_GPU").is_err() => {
+            Err(apus_gpu::vulkan::VulkanError::Loader(_) | apus_gpu::vulkan::VulkanError::NoSuitableDevice)
+                if std::env::var("APUS_REQUIRE_GPU").is_err() =>
+            {
                 eprintln!("skipping Win32 Vulkan window test: no Vulkan 1.3+ device available");
                 return;
             }
             Err(err) => panic!("Vulkan 1.3+ with Win32 surface required: {err}"),
         };
-        let mut target = vk
-            .create_window_target(window.raw_handle(), window.physical_size())
-            .expect("create Vulkan WindowTarget");
+        let mut target =
+            vk.create_window_target(window.raw_handle(), window.physical_size()).expect("create Vulkan WindowTarget");
 
         let redraws = Cell::new(0u32);
         let resizes = Cell::new(0u32);
@@ -985,8 +1158,7 @@ mod tests {
 
         let mut handle_event = |wh: &WindowHandle, ev: WindowEvent| -> ControlFlow {
             match ev {
-                WindowEvent::Resized { physical, .. }
-                | WindowEvent::ScaleFactorChanged { physical, .. } => {
+                WindowEvent::Resized { physical, .. } | WindowEvent::ScaleFactorChanged { physical, .. } => {
                     resizes.set(resizes.get() + 1);
                     target.resize(physical);
                 }
@@ -994,16 +1166,8 @@ mod tests {
                     redraws.set(redraws.get() + 1);
                     let scale = wh.scale_factor();
                     let phys = wh.physical_size();
-                    let quads = [GpuQuad::solid_rect(
-                        Rect {
-                            x: 16.0,
-                            y: 16.0,
-                            w: 120.0,
-                            h: 64.0,
-                        },
-                        [59, 130, 246, 255],
-                        8.0,
-                    )];
+                    let quads =
+                        [GpuQuad::solid_rect(Rect { x: 16.0, y: 16.0, w: 120.0, h: 64.0 }, [59, 130, 246, 255], 8.0)];
                     let outcome = vk
                         .render_window(
                             &mut target,
@@ -1040,11 +1204,7 @@ mod tests {
         let after_initial = redraws.get();
         std::thread::sleep(Duration::from_millis(100));
         window.pump_pending(&mut handle_event);
-        assert_eq!(
-            redraws.get(),
-            after_initial,
-            "idle window must not emit extra redraws"
-        );
+        assert_eq!(redraws.get(), after_initial, "idle window must not emit extra redraws");
 
         resize_requested.set(true);
         window.request_redraw();
@@ -1056,22 +1216,14 @@ mod tests {
         let after_resize = redraws.get();
         std::thread::sleep(Duration::from_millis(100));
         window.pump_pending(&mut handle_event);
-        assert_eq!(
-            redraws.get(),
-            after_resize,
-            "idle window after resize must not emit extra redraws"
-        );
+        assert_eq!(redraws.get(), after_resize, "idle window after resize must not emit extra redraws");
     }
 
     #[test]
     fn win32_window_software_present_wakeup_and_idle_zero_frames() {
-        let mut window = Window::create(WindowConfig {
-            title: "apus-software-test".into(),
-            width: 240,
-            height: 180,
-            visible: true,
-        })
-        .expect("create Win32 window");
+        let mut window =
+            Window::create(WindowConfig { title: "apus-software-test".into(), width: 240, height: 180, visible: true })
+                .expect("create Win32 window");
 
         let redraws = Cell::new(0u32);
         let timer_ticks = Cell::new(0u32);
@@ -1081,7 +1233,7 @@ mod tests {
                     let phys = wh.physical_size();
                     if phys.width > 0 && phys.height > 0 {
                         let px = vec![0x22u8; (phys.width * phys.height * 4) as usize];
-                        wh.present_rgba(phys.width, phys.height, &px);
+                        wh.present_bgra(phys.width, phys.height, &px);
                     }
                     redraws.set(redraws.get() + 1);
                 }
@@ -1109,5 +1261,63 @@ mod tests {
         window.pump_pending(&mut handle_event);
         assert_eq!(redraws.get(), after_wakeup);
         assert_eq!(redraws.get(), after_initial);
+    }
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowTextW, IsIconic};
+
+    #[test]
+    fn system_theme_is_dark_reads_registry_without_panic() {
+        let first = system_theme_is_dark();
+        let second = system_theme_is_dark();
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn win32_window_controls_update_title_state_and_emit_close_requested() {
+        let mut window =
+            Window::create(WindowConfig { title: "apus-controls-test".into(), width: 200, height: 150, visible: true })
+                .expect("create Win32 window");
+        let handle = &window.state.handle;
+
+        handle.set_title("apus-controls-renamed");
+        let mut title_buf = [0u16; 64];
+        // SAFETY: `handle.hwnd` is live and `title_buf` is writable for its full length.
+        let title_len = unsafe { GetWindowTextW(handle.hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
+        assert_eq!(String::from_utf16_lossy(&title_buf[..title_len as usize]), "apus-controls-renamed");
+
+        assert!(!handle.is_maximized());
+        handle.maximize();
+        assert!(handle.is_maximized());
+        handle.toggle_maximize();
+        assert!(!handle.is_maximized());
+        handle.toggle_maximize();
+        assert!(handle.is_maximized());
+        handle.restore();
+        assert!(!handle.is_maximized());
+
+        handle.minimize();
+        // SAFETY: `handle.hwnd` is live.
+        assert!(unsafe { IsIconic(handle.hwnd) } != 0);
+        handle.restore();
+        // SAFETY: `handle.hwnd` is live.
+        assert!(unsafe { IsIconic(handle.hwnd) } == 0);
+
+        let closed = Cell::new(false);
+        let mut handler = |_wh: &WindowHandle, ev: WindowEvent| -> ControlFlow {
+            if let WindowEvent::CloseRequested = ev {
+                closed.set(true);
+                return ControlFlow::Exit;
+            }
+            ControlFlow::Continue
+        };
+        window.request_redraw();
+        window.pump_pending(&mut handler);
+        window.state.handle.close();
+        window.pump_pending(&mut handler);
+        assert!(closed.get());
     }
 }

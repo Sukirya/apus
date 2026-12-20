@@ -14,9 +14,24 @@ use rquickjs::loader::{Loader, Resolver};
 use rquickjs::{Array, CatchResultExt, Context, Ctx, Function, Module, Object, Runtime};
 
 pub use net::WakeFn;
-use net::{HttpRequest, NetEvent};
+use net::{HttpRequest, NetEvent, WsCommand, WsRequest};
 
 const APUS_RUNTIME_JS: &str = include_str!("../../../packages/apus-runtime/src/runtime.js");
+
+fn init_err(e: impl fmt::Display) -> JsError {
+    JsError::Init(e.to_string())
+}
+
+fn eval_err(e: impl fmt::Display) -> JsError {
+    JsError::Eval(e.to_string())
+}
+
+fn set_fn<'js, P, F>(ctx: &Ctx<'js>, target: &Object<'js>, name: &str, f: F) -> rquickjs::Result<()>
+where
+    F: rquickjs::function::IntoJsFunc<'js, P> + 'js,
+{
+    target.set(name, Function::new(ctx.clone(), f)?)
+}
 
 #[derive(Debug)]
 pub enum JsError {
@@ -48,12 +63,7 @@ impl From<RuntimeError> for JsError {
 struct BuiltinResolver;
 
 impl Resolver for BuiltinResolver {
-    fn resolve<'js>(
-        &mut self,
-        _ctx: &Ctx<'js>,
-        _base: &str,
-        name: &str,
-    ) -> rquickjs::Result<String> {
+    fn resolve<'js>(&mut self, _ctx: &Ctx<'js>, _base: &str, name: &str) -> rquickjs::Result<String> {
         if name == "@apus/runtime" {
             Ok(name.to_string())
         } else {
@@ -81,10 +91,16 @@ struct TimerEntry {
     interval: Option<Duration>,
 }
 
+struct WsConn {
+    cancel: Arc<AtomicBool>,
+    commands: Sender<WsCommand>,
+}
+
 struct NetBridge {
     tx: Sender<NetEvent>,
     rx: Receiver<NetEvent>,
     cancels: HashMap<u32, Arc<AtomicBool>>,
+    ws: HashMap<u32, WsConn>,
     wake: Option<WakeFn>,
 }
 
@@ -100,22 +116,18 @@ pub struct JsEngine {
 
 impl JsEngine {
     pub fn new() -> Result<Self, JsError> {
-        let runtime = Runtime::new().map_err(|e| JsError::Init(e.to_string()))?;
+        let runtime = Runtime::new().map_err(init_err)?;
         runtime.set_gc_threshold(256 * 1024);
         runtime.set_loader(BuiltinResolver, BuiltinLoader);
-        let context = Context::full(&runtime).map_err(|e| JsError::Init(e.to_string()))?;
+        let context = Context::full(&runtime).map_err(init_err)?;
 
         let pending_ops: Rc<RefCell<Vec<TreeOp>>> = Rc::new(RefCell::new(Vec::new()));
         let last_bridge_error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
         let timers: Rc<RefCell<Vec<TimerEntry>>> = Rc::new(RefCell::new(Vec::new()));
         let copied_text: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
         let (tx, rx) = mpsc::channel();
-        let net: Rc<RefCell<NetBridge>> = Rc::new(RefCell::new(NetBridge {
-            tx,
-            rx,
-            cancels: HashMap::new(),
-            wake: None,
-        }));
+        let net: Rc<RefCell<NetBridge>> =
+            Rc::new(RefCell::new(NetBridge { tx, rx, cancels: HashMap::new(), ws: HashMap::new(), wake: None }));
         let epoch = Instant::now();
 
         let ops_ref = Rc::clone(&pending_ops);
@@ -124,42 +136,35 @@ impl JsEngine {
         let timers_clear = Rc::clone(&timers);
         let net_start = Rc::clone(&net);
         let net_abort = Rc::clone(&net);
+        let net_ws_start = Rc::clone(&net);
+        let net_ws_send = Rc::clone(&net);
+        let net_ws_close = Rc::clone(&net);
         let copied_ref = Rc::clone(&copied_text);
         context
             .with(|ctx| -> rquickjs::Result<()> {
                 let globals = ctx.globals();
-                let commit_fn = Function::new(ctx.clone(), move |arr: Array<'_>| {
-                    match parse_ops_array(&arr) {
-                        Ok(parsed) => ops_ref.borrow_mut().extend(parsed),
-                        Err(msg) => *err_ref.borrow_mut() = Some(msg),
-                    }
+                set_fn(&ctx, &globals, "__apus_commit", move |arr: Array<'_>| match parse_ops_array(&arr) {
+                    Ok(parsed) => ops_ref.borrow_mut().extend(parsed),
+                    Err(msg) => *err_ref.borrow_mut() = Some(msg),
                 })?;
-                globals.set("__apus_commit", commit_fn)?;
 
-                let timer_set =
-                    Function::new(ctx.clone(), move |id: u32, delay_ms: f64, repeat: bool| {
-                        let ms = if delay_ms.is_finite() && delay_ms > 0.0 {
-                            delay_ms.min(86_400_000.0)
-                        } else {
-                            0.0
-                        };
-                        let dur = Duration::from_secs_f64(ms * 0.001);
-                        let mut list = timers_set.borrow_mut();
-                        list.retain(|t| t.id != id);
-                        list.push(TimerEntry {
-                            id,
-                            due: Instant::now() + dur,
-                            interval: repeat.then_some(dur.max(Duration::from_millis(1))),
-                        });
-                    })?;
-                globals.set("__apus_timer_set", timer_set)?;
+                set_fn(&ctx, &globals, "__apus_timer_set", move |id: u32, delay_ms: f64, repeat: bool| {
+                    let ms = if delay_ms.is_finite() && delay_ms > 0.0 { delay_ms.min(86_400_000.0) } else { 0.0 };
+                    let dur = Duration::from_secs_f64(ms * 0.001);
+                    let mut list = timers_set.borrow_mut();
+                    list.retain(|t| t.id != id);
+                    list.push(TimerEntry {
+                        id,
+                        due: Instant::now() + dur,
+                        interval: repeat.then_some(dur.max(Duration::from_millis(1))),
+                    });
+                })?;
 
-                let timer_clear = Function::new(ctx.clone(), move |id: u32| {
+                set_fn(&ctx, &globals, "__apus_timer_clear", move |id: u32| {
                     timers_clear.borrow_mut().retain(|t| t.id != id);
                 })?;
-                globals.set("__apus_timer_clear", timer_clear)?;
 
-                let http_start = Function::new(ctx.clone(), move |opts: Object<'_>| {
+                set_fn(&ctx, &globals, "__apus_http_start", move |opts: Object<'_>| {
                     let id: u32 = opts.get("id").unwrap_or(0);
                     let method: String = opts.get("method").unwrap_or_else(|_| "GET".into());
                     let url: String = opts.get("url").unwrap_or_default();
@@ -179,69 +184,71 @@ impl JsEngine {
                         nb.cancels.insert(id, Arc::clone(&cancel));
                         (nb.tx.clone(), nb.wake.clone())
                     };
-                    net::spawn_http(
-                        HttpRequest {
-                            id,
-                            method,
-                            url,
-                            headers,
-                            body,
-                            stream,
-                        },
-                        cancel,
-                        tx,
-                        wake,
-                    );
+                    net::spawn_http(HttpRequest { id, method, url, headers, body, stream }, cancel, tx, wake);
                 })?;
-                globals.set("__apus_http_start", http_start)?;
 
-                let http_abort = Function::new(ctx.clone(), move |id: u32| {
+                set_fn(&ctx, &globals, "__apus_http_abort", move |id: u32| {
                     if let Some(flag) = net_abort.borrow_mut().cancels.remove(&id) {
                         flag.store(true, Ordering::Relaxed);
                     }
                 })?;
-                globals.set("__apus_http_abort", http_abort)?;
 
-                let copy_text = Function::new(ctx.clone(), move |text: String| {
+                set_fn(&ctx, &globals, "__apus_ws_start", move |opts: Object<'_>| {
+                    let id: u32 = opts.get("id").unwrap_or(0);
+                    let url: String = opts.get("url").unwrap_or_default();
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let (cmd_tx, cmd_rx) = mpsc::channel();
+                    let (tx, wake) = {
+                        let mut nb = net_ws_start.borrow_mut();
+                        if let Some(old) = nb.ws.insert(id, WsConn { cancel: Arc::clone(&cancel), commands: cmd_tx }) {
+                            old.cancel.store(true, Ordering::Relaxed);
+                        }
+                        (nb.tx.clone(), nb.wake.clone())
+                    };
+                    net::spawn_ws(WsRequest { id, url }, cancel, cmd_rx, tx, wake);
+                })?;
+
+                set_fn(&ctx, &globals, "__apus_ws_send", move |id: u32, text: String| {
+                    let nb = net_ws_send.borrow();
+                    if let Some(conn) = nb.ws.get(&id) {
+                        let _ = conn.commands.send(WsCommand::Text(text));
+                    }
+                })?;
+
+                set_fn(
+                    &ctx,
+                    &globals,
+                    "__apus_ws_close",
+                    move |id: u32, code: Option<u16>, reason: Option<String>| {
+                        let nb = net_ws_close.borrow();
+                        if let Some(conn) = nb.ws.get(&id) {
+                            let _ = conn.commands.send(WsCommand::Close {
+                                code: code.unwrap_or(1000),
+                                reason: reason.unwrap_or_default(),
+                            });
+                        }
+                    },
+                )?;
+
+                set_fn(&ctx, &globals, "__apus_copy_text", move |text: String| {
                     *copied_ref.borrow_mut() = Some(text);
                 })?;
-                globals.set("__apus_copy_text", copy_text)?;
 
                 let console = Object::new(ctx.clone())?;
-                console.set(
-                    "log",
-                    Function::new(ctx.clone(), |msg: String| println!("[js] {msg}"))?,
-                )?;
-                console.set(
-                    "warn",
-                    Function::new(ctx.clone(), |msg: String| eprintln!("[js warn] {msg}"))?,
-                )?;
-                console.set(
-                    "error",
-                    Function::new(ctx.clone(), |msg: String| eprintln!("[js error] {msg}"))?,
-                )?;
+                set_fn(&ctx, &console, "log", |msg: String| println!("[js] {msg}"))?;
+                set_fn(&ctx, &console, "warn", |msg: String| eprintln!("[js warn] {msg}"))?;
+                set_fn(&ctx, &console, "error", |msg: String| eprintln!("[js error] {msg}"))?;
                 globals.set("console", console)?;
 
                 let perf = Object::new(ctx.clone())?;
-                perf.set(
-                    "now",
-                    Function::new(ctx.clone(), move || epoch.elapsed().as_secs_f64() * 1000.0)?,
-                )?;
+                set_fn(&ctx, &perf, "now", move || epoch.elapsed().as_secs_f64() * 1000.0)?;
                 globals.set("performance", perf)?;
 
                 Ok(())
             })
-            .map_err(|e| JsError::Init(e.to_string()))?;
+            .map_err(init_err)?;
 
-        Ok(Self {
-            runtime,
-            context,
-            pending_ops,
-            last_bridge_error,
-            timers,
-            net,
-            copied_text,
-        })
+        Ok(Self { runtime, context, pending_ops, last_bridge_error, timers, net, copied_text })
     }
 
     pub fn set_waker(&mut self, wake: WakeFn) {
@@ -253,7 +260,8 @@ impl JsEngine {
     }
 
     pub fn has_pending_net(&self) -> bool {
-        !self.net.borrow().cancels.is_empty()
+        let nb = self.net.borrow();
+        !nb.cancels.is_empty() || !nb.ws.is_empty()
     }
 
     fn drain_jobs(&self) -> Result<(), JsError> {
@@ -267,25 +275,12 @@ impl JsEngine {
         Ok(())
     }
 
-    pub fn eval_module(
-        &mut self,
-        name: &str,
-        source: &str,
-        tree: &mut UiTree,
-    ) -> Result<bool, JsError> {
+    pub fn eval_module(&mut self, name: &str, source: &str, tree: &mut UiTree) -> Result<bool, JsError> {
         self.last_bridge_error.borrow_mut().take();
         self.context.with(|ctx| -> Result<(), JsError> {
-            let module = Module::declare(ctx.clone(), name, source)
-                .catch(&ctx)
-                .map_err(|e| JsError::Eval(e.to_string()))?;
-            let (_mod, promise) = module
-                .eval()
-                .catch(&ctx)
-                .map_err(|e| JsError::Eval(e.to_string()))?;
-            promise
-                .finish::<()>()
-                .catch(&ctx)
-                .map_err(|e| JsError::Eval(e.to_string()))?;
+            let module = Module::declare(ctx.clone(), name, source).catch(&ctx).map_err(eval_err)?;
+            let (_mod, promise) = module.eval().catch(&ctx).map_err(eval_err)?;
+            promise.finish::<()>().catch(&ctx).map_err(eval_err)?;
             Ok(())
         })?;
         self.drain_jobs()?;
@@ -293,11 +288,7 @@ impl JsEngine {
         self.flush_to_tree(tree)
     }
 
-    pub fn dispatch_handler(
-        &mut self,
-        handler: HandlerId,
-        tree: &mut UiTree,
-    ) -> Result<bool, JsError> {
+    pub fn dispatch_handler(&mut self, handler: HandlerId, tree: &mut UiTree) -> Result<bool, JsError> {
         self.dispatch_handler_arg(handler, None, tree)
     }
 
@@ -309,16 +300,33 @@ impl JsEngine {
     ) -> Result<bool, JsError> {
         self.last_bridge_error.borrow_mut().take();
         self.context.with(|ctx| -> Result<(), JsError> {
-            let dispatch: Function<'_> = ctx
-                .globals()
-                .get("__apus_dispatch")
-                .map_err(|e| JsError::Eval(format!("missing __apus_dispatch: {e}")))?;
+            let dispatch = global_fn(&ctx, "__apus_dispatch")?;
             match arg {
                 Some(s) => dispatch.call::<_, ()>((handler.0, s)),
                 None => dispatch.call::<_, ()>((handler.0,)),
             }
             .catch(&ctx)
-            .map_err(|e| JsError::Eval(e.to_string()))?;
+            .map_err(eval_err)?;
+            Ok(())
+        })?;
+        self.drain_jobs()?;
+        self.flush_to_tree(tree)
+    }
+
+    pub fn dispatch_handler_pointer(
+        &mut self,
+        handler: HandlerId,
+        x: f32,
+        y: f32,
+        tree: &mut UiTree,
+    ) -> Result<bool, JsError> {
+        self.last_bridge_error.borrow_mut().take();
+        self.context.with(|ctx| -> Result<(), JsError> {
+            let dispatch = global_fn(&ctx, "__apus_dispatch")?;
+            let arg = Object::new(ctx.clone()).map_err(eval_err)?;
+            arg.set("x", x).map_err(eval_err)?;
+            arg.set("y", y).map_err(eval_err)?;
+            dispatch.call::<_, ()>((handler.0, arg)).catch(&ctx).map_err(eval_err)?;
             Ok(())
         })?;
         self.drain_jobs()?;
@@ -327,11 +335,7 @@ impl JsEngine {
 
     pub fn next_timer_delay(&self) -> Option<Duration> {
         let now = Instant::now();
-        self.timers
-            .borrow()
-            .iter()
-            .map(|t| t.due.saturating_duration_since(now))
-            .min()
+        self.timers.borrow().iter().map(|t| t.due.saturating_duration_since(now)).min()
     }
 
     pub fn poll_timers(&mut self, tree: &mut UiTree) -> Result<bool, JsError> {
@@ -364,7 +368,13 @@ impl JsEngine {
                     NetEvent::Done { id } | NetEvent::Error { id, .. } => {
                         nb.cancels.remove(id);
                     }
-                    _ => {}
+                    NetEvent::WsClose { id, .. } | NetEvent::WsError { id, .. } => {
+                        nb.ws.remove(id);
+                    }
+                    NetEvent::Head { .. }
+                    | NetEvent::Chunk { .. }
+                    | NetEvent::WsOpen { .. }
+                    | NetEvent::WsText { .. } => {}
                 }
                 net_events.push(ev);
             }
@@ -375,55 +385,17 @@ impl JsEngine {
         self.last_bridge_error.borrow_mut().take();
         self.context.with(|ctx| -> Result<(), JsError> {
             if !due.is_empty() {
-                let fire: Function<'_> = ctx
-                    .globals()
-                    .get("__apus_timer_fire")
-                    .map_err(|e| JsError::Eval(format!("missing __apus_timer_fire: {e}")))?;
+                let fire = global_fn(&ctx, "__apus_timer_fire")?;
                 for (id, repeating) in due {
-                    fire.call::<_, ()>((id, repeating))
-                        .catch(&ctx)
-                        .map_err(|e| JsError::Eval(e.to_string()))?;
+                    fire.call::<_, ()>((id, repeating)).catch(&ctx).map_err(eval_err)?;
                 }
             }
             if !net_events.is_empty() {
-                let on_http: Function<'_> = ctx
-                    .globals()
-                    .get("__apus_http_event")
-                    .map_err(|e| JsError::Eval(format!("missing __apus_http_event: {e}")))?;
                 for ev in net_events {
-                    let obj = Object::new(ctx.clone())
-                        .map_err(|e| JsError::Eval(e.to_string()))?;
-                    match ev {
-                        NetEvent::Head { id, status, headers } => {
-                            let hdrs = Object::new(ctx.clone())
-                                .map_err(|e| JsError::Eval(e.to_string()))?;
-                            for (k, v) in headers {
-                                let _ = hdrs.set(k, v);
-                            }
-                            let _ = obj.set("type", "head");
-                            let _ = obj.set("id", id);
-                            let _ = obj.set("status", status);
-                            let _ = obj.set("headers", hdrs);
-                        }
-                        NetEvent::Chunk { id, data } => {
-                            let _ = obj.set("type", "chunk");
-                            let _ = obj.set("id", id);
-                            let _ = obj.set("data", data);
-                        }
-                        NetEvent::Done { id } => {
-                            let _ = obj.set("type", "done");
-                            let _ = obj.set("id", id);
-                        }
-                        NetEvent::Error { id, message } => {
-                            let _ = obj.set("type", "error");
-                            let _ = obj.set("id", id);
-                            let _ = obj.set("message", message);
-                        }
-                    }
-                    on_http
-                        .call::<_, ()>((obj,))
-                        .catch(&ctx)
-                        .map_err(|e| JsError::Eval(e.to_string()))?;
+                    let (obj, is_ws) = net_event_object(&ctx, ev)?;
+                    let handler_name = if is_ws { "__apus_ws_event" } else { "__apus_http_event" };
+                    let handler = global_fn(&ctx, handler_name)?;
+                    handler.call::<_, ()>((obj,)).catch(&ctx).map_err(eval_err)?;
                 }
             }
             Ok(())
@@ -445,18 +417,83 @@ impl JsEngine {
     }
 }
 
+fn global_fn<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Function<'js>, JsError> {
+    ctx.globals().get(name).map_err(|e| JsError::Eval(format!("missing {name}: {e}")))
+}
+
+fn get_field<'js, T: rquickjs::FromJs<'js>>(obj: &Object<'js>, op: &str, name: &str) -> Result<T, String> {
+    obj.get(name).map_err(|e| format!("{op}.{name}: {e}"))
+}
+
+fn net_event_object<'js>(ctx: &Ctx<'js>, ev: NetEvent) -> Result<(Object<'js>, bool), JsError> {
+    let object = || Object::new(ctx.clone()).map_err(|e| JsError::Eval(e.to_string()));
+    let obj = object()?;
+    let is_ws = match ev {
+        NetEvent::Head { id, status, headers } => {
+            let hdrs = object()?;
+            for (k, v) in headers {
+                let _ = hdrs.set(k, v);
+            }
+            let _ = obj.set("type", "head");
+            let _ = obj.set("id", id);
+            let _ = obj.set("status", status);
+            let _ = obj.set("headers", hdrs);
+            false
+        }
+        NetEvent::Chunk { id, data } => {
+            let _ = obj.set("type", "chunk");
+            let _ = obj.set("id", id);
+            let _ = obj.set("data", data);
+            false
+        }
+        NetEvent::Done { id } => {
+            let _ = obj.set("type", "done");
+            let _ = obj.set("id", id);
+            false
+        }
+        NetEvent::Error { id, message } => {
+            let _ = obj.set("type", "error");
+            let _ = obj.set("id", id);
+            let _ = obj.set("message", message);
+            false
+        }
+        NetEvent::WsOpen { id } => {
+            let _ = obj.set("type", "open");
+            let _ = obj.set("id", id);
+            true
+        }
+        NetEvent::WsText { id, data } => {
+            let _ = obj.set("type", "message");
+            let _ = obj.set("id", id);
+            let _ = obj.set("data", data);
+            true
+        }
+        NetEvent::WsClose { id, code, reason } => {
+            let _ = obj.set("type", "close");
+            let _ = obj.set("id", id);
+            let _ = obj.set("code", code);
+            let _ = obj.set("reason", reason);
+            true
+        }
+        NetEvent::WsError { id, message } => {
+            let _ = obj.set("type", "error");
+            let _ = obj.set("id", id);
+            let _ = obj.set("message", message);
+            true
+        }
+    };
+    Ok((obj, is_ws))
+}
+
 fn parse_ops_array(arr: &Array<'_>) -> Result<Vec<TreeOp>, String> {
     let mut out = Vec::with_capacity(arr.len());
     for item in arr.iter::<Object<'_>>() {
         let obj = item.map_err(|e| format!("expected op object: {e}"))?;
-        let kind: String = obj
-            .get("op")
-            .map_err(|e| format!("missing `op` field: {e}"))?;
+        let kind: String = obj.get("op").map_err(|e| format!("missing `op` field: {e}"))?;
         let op = match kind.as_str() {
             "create" => {
-                let id: u32 = obj.get("id").map_err(|e| format!("create.id: {e}"))?;
-                let node_kind: String =
-                    obj.get("kind").map_err(|e| format!("create.kind: {e}"))?;
+                let id: u32 = get_field(&obj, "create", "id")?;
+                let node_kind: String = get_field(&obj, "create", "kind")?;
                 let kind = match node_kind.as_str() {
                     "view" => NodeKind::View,
                     "text" => NodeKind::Text,
@@ -464,128 +501,71 @@ fn parse_ops_array(arr: &Array<'_>) -> Result<Vec<TreeOp>, String> {
                     "image" => NodeKind::Image,
                     other => return Err(format!("unknown node kind `{other}`")),
                 };
-                TreeOp::Create {
-                    id: NodeId(id),
-                    kind,
-                }
+                TreeOp::Create { id: NodeId(id), kind }
             }
             "setRoot" => {
-                let id: u32 = obj.get("id").map_err(|e| format!("setRoot.id: {e}"))?;
+                let id: u32 = get_field(&obj, "setRoot", "id")?;
                 TreeOp::SetRoot { id: NodeId(id) }
             }
             "appendChild" => {
-                let parent: u32 = obj
-                    .get("parent")
-                    .map_err(|e| format!("appendChild.parent: {e}"))?;
-                let child: u32 = obj
-                    .get("child")
-                    .map_err(|e| format!("appendChild.child: {e}"))?;
-                TreeOp::AppendChild {
-                    parent: NodeId(parent),
-                    child: NodeId(child),
-                }
+                let parent: u32 = get_field(&obj, "appendChild", "parent")?;
+                let child: u32 = get_field(&obj, "appendChild", "child")?;
+                TreeOp::AppendChild { parent: NodeId(parent), child: NodeId(child) }
             }
             "insertChild" => {
-                let parent: u32 = obj
-                    .get("parent")
-                    .map_err(|e| format!("insertChild.parent: {e}"))?;
-                let child: u32 = obj
-                    .get("child")
-                    .map_err(|e| format!("insertChild.child: {e}"))?;
-                let index: usize = obj
-                    .get("index")
-                    .map_err(|e| format!("insertChild.index: {e}"))?;
-                TreeOp::InsertChild {
-                    parent: NodeId(parent),
-                    child: NodeId(child),
-                    index,
-                }
+                let parent: u32 = get_field(&obj, "insertChild", "parent")?;
+                let child: u32 = get_field(&obj, "insertChild", "child")?;
+                let index: usize = get_field(&obj, "insertChild", "index")?;
+                TreeOp::InsertChild { parent: NodeId(parent), child: NodeId(child), index }
             }
             "remove" => {
-                let id: u32 = obj.get("id").map_err(|e| format!("remove.id: {e}"))?;
+                let id: u32 = get_field(&obj, "remove", "id")?;
                 TreeOp::Remove { id: NodeId(id) }
             }
             "setStyle" => {
-                let id: u32 = obj.get("id").map_err(|e| format!("setStyle.id: {e}"))?;
-                let key: String = obj.get("key").map_err(|e| format!("setStyle.key: {e}"))?;
-                let value: String = obj
-                    .get("value")
-                    .map_err(|e| format!("setStyle.value: {e}"))?;
-                TreeOp::SetStyle {
-                    id: NodeId(id),
-                    key,
-                    value,
-                }
+                let id: u32 = get_field(&obj, "setStyle", "id")?;
+                let key: String = get_field(&obj, "setStyle", "key")?;
+                let value: String = get_field(&obj, "setStyle", "value")?;
+                TreeOp::SetStyle { id: NodeId(id), key, value }
             }
             "setText" => {
-                let id: u32 = obj.get("id").map_err(|e| format!("setText.id: {e}"))?;
-                let text: String = obj
-                    .get("text")
-                    .map_err(|e| format!("setText.text: {e}"))?;
-                TreeOp::SetText {
-                    id: NodeId(id),
-                    text,
-                }
+                let id: u32 = get_field(&obj, "setText", "id")?;
+                let text: String = get_field(&obj, "setText", "text")?;
+                TreeOp::SetText { id: NodeId(id), text }
             }
             "setPlaceholder" => {
-                let id: u32 = obj
-                    .get("id")
-                    .map_err(|e| format!("setPlaceholder.id: {e}"))?;
-                let text: String = obj
-                    .get("text")
-                    .map_err(|e| format!("setPlaceholder.text: {e}"))?;
-                TreeOp::SetPlaceholder {
-                    id: NodeId(id),
-                    text,
-                }
+                let id: u32 = get_field(&obj, "setPlaceholder", "id")?;
+                let text: String = get_field(&obj, "setPlaceholder", "text")?;
+                TreeOp::SetPlaceholder { id: NodeId(id), text }
             }
             "setSrc" => {
-                let id: u32 = obj.get("id").map_err(|e| format!("setSrc.id: {e}"))?;
-                let src: String = obj.get("src").map_err(|e| format!("setSrc.src: {e}"))?;
-                TreeOp::SetSrc {
-                    id: NodeId(id),
-                    src,
-                }
+                let id: u32 = get_field(&obj, "setSrc", "id")?;
+                let src: String = get_field(&obj, "setSrc", "src")?;
+                TreeOp::SetSrc { id: NodeId(id), src }
             }
             "setMultiline" => {
-                let id: u32 = obj.get("id").map_err(|e| format!("setMultiline.id: {e}"))?;
-                let multiline: bool = obj
-                    .get("multiline")
-                    .map_err(|e| format!("setMultiline.multiline: {e}"))?;
-                TreeOp::SetMultiline {
-                    id: NodeId(id),
-                    multiline,
-                }
+                let id: u32 = get_field(&obj, "setMultiline", "id")?;
+                let multiline: bool = get_field(&obj, "setMultiline", "multiline")?;
+                TreeOp::SetMultiline { id: NodeId(id), multiline }
             }
             "setAutoScroll" => {
-                let id: u32 = obj.get("id").map_err(|e| format!("setAutoScroll.id: {e}"))?;
-                let enabled: bool = obj
-                    .get("enabled")
-                    .map_err(|e| format!("setAutoScroll.enabled: {e}"))?;
-                TreeOp::SetAutoScroll {
-                    id: NodeId(id),
-                    enabled,
-                }
+                let id: u32 = get_field(&obj, "setAutoScroll", "id")?;
+                let enabled: bool = get_field(&obj, "setAutoScroll", "enabled")?;
+                TreeOp::SetAutoScroll { id: NodeId(id), enabled }
             }
             "setEvent" => {
-                let id: u32 = obj.get("id").map_err(|e| format!("setEvent.id: {e}"))?;
-                let event: String = obj
-                    .get("event")
-                    .map_err(|e| format!("setEvent.event: {e}"))?;
+                let id: u32 = get_field(&obj, "setEvent", "id")?;
+                let event: String = get_field(&obj, "setEvent", "event")?;
                 let event = match event.as_str() {
                     "click" => EventKind::Click,
                     "input" => EventKind::Input,
                     "submit" => EventKind::Submit,
+                    "pointerdown" => EventKind::PointerDown,
+                    "keydown" => EventKind::KeyDown,
                     other => return Err(format!("unknown event `{other}`")),
                 };
-                let handler: Option<u32> = obj
-                    .get("handler")
-                    .map_err(|e| format!("setEvent.handler: {e}"))?;
-                TreeOp::SetEvent {
-                    id: NodeId(id),
-                    event,
-                    handler: handler.map(HandlerId),
-                }
+                let handler: Option<u32> = get_field(&obj, "setEvent", "handler")?;
+                TreeOp::SetEvent { id: NodeId(id), event, handler: handler.map(HandlerId) }
             }
             other => return Err(format!("unknown op `{other}`")),
         };
@@ -837,10 +817,161 @@ mod tests {
         let _ = server.join();
 
         assert_eq!(tree.node_text(NodeId(1)), Some("hello-apus"));
-        assert_eq!(
-            tree.node_text(NodeId(2)),
-            Some("[token:Apus][message:SSE]:done")
+        assert_eq!(tree.node_text(NodeId(2)), Some("[token:Apus][message:SSE]:done"));
+    }
+
+    #[test]
+    fn quickjs_pointer_down_and_key_down_events_bind_and_dispatch() {
+        let mut engine = JsEngine::new().expect("create JsEngine");
+        let mut tree = UiTree::new();
+        let script = r#"
+            import { input, mount, signal, text, view } from "@apus/runtime";
+
+            const pos = signal("none");
+            const key = signal("none");
+
+            mount(() =>
+                view(
+                    {
+                        style: "width: 200px; height: 80px",
+                        onPointerDown: (e) => pos.set(`${e.x},${e.y}`),
+                        onKeyDown: (k) => key.set(k),
+                    },
+                    input({ style: "width: 120px; height: 30px" }),
+                    text(() => `${pos()}|${key()}`)
+                )
+            );
+        "#;
+        assert!(engine.eval_module("events.js", script, &mut tree).unwrap());
+        tree.layout(300.0, 200.0).unwrap();
+
+        let (node, handler) = tree.dispatch_pointer_down(12.0, 7.0).expect("pointerdown handler");
+        assert_eq!(node, NodeId(3));
+        engine.dispatch_handler_pointer(handler, 12.0, 7.0, &mut tree).unwrap();
+        assert_eq!(tree.node_text(NodeId(2)), Some("12,7|none"));
+        tree.dispatch_pointer_up();
+
+        let input_rect = tree.node_rect(NodeId(1)).unwrap();
+        tree.dispatch_click(input_rect.x + 5.0, input_rect.y + 5.0);
+        tree.dispatch_pointer_up();
+        let kd = tree.dispatch_key_down("undo").expect("keydown handler");
+        assert_eq!(kd.node, NodeId(3));
+        engine.dispatch_handler_arg(kd.handler, Some(&kd.key), &mut tree).unwrap();
+        assert_eq!(tree.node_text(NodeId(2)), Some("12,7|undo"));
+    }
+
+    fn read_client_ws_frame(conn: &mut std::net::TcpStream) -> (u8, Vec<u8>) {
+        use std::io::Read;
+
+        let mut head = [0u8; 2];
+        conn.read_exact(&mut head).expect("read ws header");
+        let opcode = head[0] & 0x0f;
+        assert!(head[1] & 0x80 != 0, "client frame must be masked");
+        let len = match head[1] & 0x7f {
+            126 => {
+                let mut ext = [0u8; 2];
+                conn.read_exact(&mut ext).expect("read ws length");
+                u16::from_be_bytes(ext) as usize
+            }
+            127 => {
+                let mut ext = [0u8; 8];
+                conn.read_exact(&mut ext).expect("read ws length");
+                u64::from_be_bytes(ext) as usize
+            }
+            n => n as usize,
+        };
+        let mut mask = [0u8; 4];
+        conn.read_exact(&mut mask).expect("read ws mask");
+        let mut payload = vec![0u8; len];
+        conn.read_exact(&mut payload).expect("read ws payload");
+        for (i, byte) in payload.iter_mut().enumerate() {
+            *byte ^= mask[i % 4];
+        }
+        (opcode, payload)
+    }
+
+    #[test]
+    fn quickjs_websocket_loopback_sends_receives_ping_and_closes() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept ws");
+            let _ = conn.set_read_timeout(Some(Duration::from_secs(3)));
+            let _ = conn.set_write_timeout(Some(Duration::from_secs(3)));
+            let mut req = Vec::new();
+            let mut chunk = [0u8; 512];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = conn.read(&mut chunk).expect("read handshake");
+                assert!(n > 0, "connection closed before handshake");
+                req.extend_from_slice(&chunk[..n]);
+            }
+            let head = String::from_utf8_lossy(&req);
+            let key = head
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.trim().eq_ignore_ascii_case("sec-websocket-key").then(|| v.trim().to_string())
+                })
+                .expect("Sec-WebSocket-Key header");
+            let response = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                net::ws_accept(&key)
+            );
+            conn.write_all(response.as_bytes()).unwrap();
+
+            let (opcode, payload) = read_client_ws_frame(&mut conn);
+            assert_eq!(opcode, 0x1);
+            assert_eq!(String::from_utf8_lossy(&payload), "hello");
+
+            conn.write_all(&[0x01, 5]).unwrap();
+            conn.write_all(b"echo:").unwrap();
+            conn.write_all(&[0x89, 0x02, b'h', b'b']).unwrap();
+            conn.write_all(&[0x80, 5]).unwrap();
+            conn.write_all(b"hello").unwrap();
+            conn.flush().unwrap();
+
+            let (opcode, payload) = read_client_ws_frame(&mut conn);
+            assert_eq!(opcode, 0xA);
+            assert_eq!(payload, b"hb");
+
+            let (opcode, payload) = read_client_ws_frame(&mut conn);
+            assert_eq!(opcode, 0x8);
+            assert_eq!(u16::from_be_bytes([payload[0], payload[1]]), 1000);
+            let mut reply = vec![0x88, payload.len() as u8];
+            reply.extend_from_slice(&payload);
+            conn.write_all(&reply).unwrap();
+            conn.flush().unwrap();
+        });
+
+        let mut engine = JsEngine::new().expect("create JsEngine");
+        let mut tree = UiTree::new();
+        let script = format!(
+            r#"
+            import {{ mount, signal, text, view, WebSocket }} from "@apus/runtime";
+
+            const status = signal("init");
+            const ws = new WebSocket("ws://127.0.0.1:{port}/chat");
+            ws.onopen = () => {{ status.set("open"); ws.send("hello"); }};
+            ws.onmessage = (ev) => {{ status.set(status() + ":" + ev.data); ws.close(); }};
+            ws.onclose = (ev) => {{ status.set(status() + ":closed:" + ev.code); }};
+            ws.onerror = (ev) => {{ status.set("err:" + ev.message); }};
+            mount(() => view({{}}, text(() => status())));
+            "#
         );
+
+        engine.eval_module("ws.js", &script, &mut tree).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while engine.has_pending_net() && Instant::now() < deadline {
+            let _ = engine.poll_timers(&mut tree).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = engine.poll_timers(&mut tree).unwrap();
+        server.join().unwrap();
+
+        assert_eq!(tree.node_text(NodeId(1)), Some("open:echo:hello:closed:1000"));
     }
 
     #[test]

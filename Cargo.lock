@@ -15,6 +15,7 @@ dependencies = [
  "apus-platform",
  "apus-render",
  "apus-runtime",
+ "apus-style",
 ]
 
 [[package]]

@@ -18,3 +18,4 @@ apus-js = { path = "../apus-js" }
 apus-platform = { path = "../apus-platform" }
 apus-render = { path = "../apus-render" }
 apus-runtime = { path = "../apus-runtime" }
+apus-style = { path = "../apus-style" }

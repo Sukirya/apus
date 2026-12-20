@@ -11,14 +11,12 @@ fn main() {
         panic!("WGSL parse failed:\n{}", err.emit_to_string(&wgsl));
     });
 
-    let info = naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::PUSH_CONSTANT,
-    )
-    .validate(&module)
-    .unwrap_or_else(|err| {
-        panic!("WGSL validation failed:\n{}", err.emit_to_string(&wgsl));
-    });
+    let info =
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::PUSH_CONSTANT)
+            .validate(&module)
+            .unwrap_or_else(|err| {
+                panic!("WGSL validation failed:\n{}", err.emit_to_string(&wgsl));
+            });
 
     let options = naga::back::spv::Options {
         lang_version: (1, 3),
@@ -26,8 +24,7 @@ fn main() {
         ..Default::default()
     };
 
-    let words = naga::back::spv::write_vec(&module, &info, &options, None)
-        .expect("SPIR-V codegen failed");
+    let words = naga::back::spv::write_vec(&module, &info, &options, None).expect("SPIR-V codegen failed");
 
     let mut bytes = Vec::with_capacity(words.len() * 4);
     for w in words {
