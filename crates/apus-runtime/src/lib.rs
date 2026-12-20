@@ -278,6 +278,8 @@ pub struct UiTree {
     active: Option<NodeId>,
     selected_text_node: Option<NodeId>,
     dirty: bool,
+    layout_dirty: bool,
+    last_viewport: Option<(u32, u32)>,
     last_layout: Option<LayoutResult>,
     hit_boxes: Vec<HitBox>,
     max_scroll: BTreeMap<NodeId, f32>,
@@ -291,6 +293,35 @@ fn to_anim_easing(e: TransitionEasing) -> AnimEasing {
         TransitionEasing::EaseOut => AnimEasing::EaseOut,
         TransitionEasing::EaseInOut => AnimEasing::EaseInOut,
     }
+}
+
+fn style_affects_layout(a: &Style, b: &Style) -> bool {
+    a.display != b.display
+        || a.flex_direction != b.flex_direction
+        || a.flex_wrap != b.flex_wrap
+        || a.align_items != b.align_items
+        || a.justify_content != b.justify_content
+        || a.width != b.width
+        || a.height != b.height
+        || a.min_width != b.min_width
+        || a.min_height != b.min_height
+        || a.max_width != b.max_width
+        || a.max_height != b.max_height
+        || a.padding != b.padding
+        || a.margin != b.margin
+        || a.gap != b.gap
+        || a.font_size != b.font_size
+        || a.font_family != b.font_family
+        || a.font_weight != b.font_weight
+        || a.flex_grow != b.flex_grow
+        || a.flex_shrink != b.flex_shrink
+        || a.position != b.position
+        || a.top != b.top
+        || a.left != b.left
+        || a.right != b.right
+        || a.bottom != b.bottom
+        || a.overflow != b.overflow
+        || a.scroll_stick != b.scroll_stick
 }
 
 fn scale_alpha(c: Color, opacity: f32) -> Color {
@@ -461,8 +492,12 @@ impl UiTree {
                 }
             }
             let mut changed = !staged_styles.is_empty();
+            let mut layout_changed = false;
             for (id, style) in staged_styles {
                 let old = self.nodes.get(&id).expect("validated node").style.clone();
+                if style_affects_layout(&old, &style) {
+                    layout_changed = true;
+                }
                 self.trigger_style_transitions(id, &old, &style);
                 self.nodes.get_mut(&id).expect("validated node").style = style;
             }
@@ -471,7 +506,11 @@ impl UiTree {
                     TreeOp::SetStyle { .. } => {}
                     TreeOp::SetText { id, text } => {
                         let node = self.nodes.get_mut(id).expect("validated node");
-                        changed |= node.set_text(text);
+                        let text_changed = node.set_text(text);
+                        changed |= text_changed;
+                        if text_changed && (node.kind == NodeKind::Text || node.multiline) {
+                            layout_changed = true;
+                        }
                     }
                     TreeOp::SetPlaceholder { id, text } => {
                         let node = self.nodes.get_mut(id).expect("validated node");
@@ -483,11 +522,15 @@ impl UiTree {
                     }
                     TreeOp::SetMultiline { id, multiline } => {
                         let node = self.nodes.get_mut(id).expect("validated node");
-                        changed |= node.set_multiline(*multiline);
+                        let mc = node.set_multiline(*multiline);
+                        changed |= mc;
+                        layout_changed |= mc;
                     }
                     TreeOp::SetAutoScroll { id, enabled } => {
                         let node = self.nodes.get_mut(id).expect("validated node");
-                        changed |= node.set_auto_scroll(*enabled);
+                        let ac = node.set_auto_scroll(*enabled);
+                        changed |= ac;
+                        layout_changed |= ac;
                     }
                     TreeOp::SetEvent { id, event, handler } => {
                         let node = self.nodes.get_mut(id).expect("validated node");
@@ -498,6 +541,9 @@ impl UiTree {
             }
             if changed {
                 self.dirty = true;
+            }
+            if layout_changed {
+                self.layout_dirty = true;
             }
             return Ok(changed);
         }
@@ -631,12 +677,18 @@ impl UiTree {
         }
         if changed {
             self.dirty = true;
+            self.layout_dirty = true;
         }
         Ok(changed)
     }
 
     pub fn layout(&mut self, width: f32, height: f32) -> Option<&LayoutResult> {
         let root_id = self.root?;
+        let vp_key = ((width * 4.0).round() as u32, (height * 4.0).round() as u32);
+        if !self.layout_dirty && self.last_viewport == Some(vp_key) && self.last_layout.is_some() {
+            self.dirty = false;
+            return self.last_layout.as_ref();
+        }
         let mut result = apus_layout::layout(&LayoutTree { root: self.to_layout_node(root_id)? }, width, height);
         self.hit_boxes.clear();
         self.max_scroll.clear();
@@ -662,8 +714,14 @@ impl UiTree {
             collect_hit_boxes(&result.root, &mut self.hit_boxes, &mut self.max_scroll);
         }
         self.last_layout = Some(result);
+        self.last_viewport = Some(vp_key);
+        self.layout_dirty = false;
         self.dirty = false;
         self.last_layout.as_ref()
+    }
+
+    pub fn invalidate_layout(&mut self) {
+        self.layout_dirty = true;
     }
 
     pub fn build_display_list(&self, clear: Color) -> Vec<DrawCmd> {
@@ -692,9 +750,11 @@ impl UiTree {
             }
 
             let node_id = Some(NodeId(n.id));
+            let ui_node = node_id.and_then(|id| self.nodes.get(&id));
+            let eff_style = ui_node.map(|u| &u.style).unwrap_or(&n.style);
             let opacity = node_id
                 .and_then(|id| self.animator.scalar(id.0, AnimProp::Opacity))
-                .unwrap_or(n.style.opacity);
+                .unwrap_or(eff_style.opacity);
             if opacity <= 0.0 {
                 continue;
             }
@@ -705,26 +765,24 @@ impl UiTree {
                 h: n.rect.h,
             };
 
-            if let Some(sh) = n.style.box_shadow {
+            if let Some(sh) = eff_style.box_shadow {
                 cmds.push(DrawCmd::BoxShadow {
                     rect,
                     offset_x: sh.offset_x,
                     offset_y: sh.offset_y,
                     blur: sh.blur,
                     color: scale_alpha(sh.color.to_array(), opacity),
-                    radius: n.style.border_radius,
+                    radius: eff_style.border_radius,
                 });
             }
 
-            let ui_node = node_id.and_then(|id| self.nodes.get(&id));
-
             if let Some(u) = ui_node.filter(|u| u.kind == NodeKind::Input) {
                 let focused = node_id.is_some() && self.focused == node_id;
-                emit_input_cmds(&mut cmds, n, u, rect, opacity, focused);
+                emit_input_cmds(&mut cmds, n, eff_style, u, rect, opacity, focused);
                 continue;
             }
             if let Some(u) = ui_node.filter(|u| u.kind == NodeKind::Image) {
-                emit_image_cmds(&mut cmds, n, u, rect, opacity);
+                emit_image_cmds(&mut cmds, eff_style, u, rect, opacity);
                 continue;
             }
 
@@ -736,14 +794,14 @@ impl UiTree {
 
             match n.kind {
                 LayoutKind::View => {
-                    emit_view_cmds(&mut cmds, n, rect, opacity, is_hovered, is_active, anim_bg);
-                    if n.style.overflow == Overflow::Scroll && n.content_height > n.rect.h + 1.0 {
+                    emit_view_cmds(&mut cmds, eff_style, rect, opacity, is_hovered, is_active, anim_bg);
+                    if eff_style.overflow == Overflow::Scroll && n.content_height > n.rect.h + 1.0 {
                         let scroll_y = ui_node.map_or(0.0, |u| u.scroll_y);
                         scrollbars.push((rect, clip, n.content_height, scroll_y, opacity));
                     }
                 }
                 LayoutKind::Text => {
-                    emit_text_cmds(&mut cmds, n, rect, opacity, is_selected_text, anim_color);
+                    emit_text_cmds(&mut cmds, n, eff_style, rect, opacity, is_selected_text, anim_color);
                 }
             }
         }
@@ -912,6 +970,9 @@ impl UiTree {
         let Some(node) = self.nodes.get(&id) else {
             return InputDispatch::RedrawOnly;
         };
+        if node.multiline {
+            self.layout_dirty = true;
+        }
         match node.events.get(&EventKind::Input).copied() {
             Some(handler) => InputDispatch::Callback {
                 node: id,
@@ -1135,6 +1196,7 @@ impl UiTree {
                             }
                         }
                         self.dirty = true;
+                        self.layout_dirty = true;
                         return true;
                     }
                     return false;
@@ -1231,33 +1293,33 @@ fn to_gpu_object_fit(f: StyleObjectFit) -> GpuObjectFit {
 
 fn emit_image_cmds(
     cmds: &mut Vec<DrawCmd>,
-    n: &apus_layout::FlatNode,
+    s: &Style,
     u: &UiNode,
     rect: GpuRect,
     opacity: f32,
 ) {
-    if let Some(bg) = n.style.background {
+    if let Some(bg) = s.background {
         cmds.push(DrawCmd::FillRect {
             rect,
             color: scale_alpha(bg.to_array(), opacity),
-            radius: n.style.border_radius,
+            radius: s.border_radius,
         });
     }
     if let Some(ref src) = u.src {
         cmds.push(DrawCmd::Image {
             rect,
             src: Arc::clone(src),
-            radius: n.style.border_radius,
-            object_fit: to_gpu_object_fit(n.style.object_fit),
+            radius: s.border_radius,
+            object_fit: to_gpu_object_fit(s.object_fit),
             opacity,
         });
     }
     push_border(
         cmds,
         rect,
-        n.style.border_color.map(StyleColor::to_array),
-        n.style.border_width,
-        n.style.border_radius,
+        s.border_color.map(StyleColor::to_array),
+        s.border_width,
+        s.border_radius,
         opacity,
     );
 }
@@ -1278,12 +1340,13 @@ fn push_border(cmds: &mut Vec<DrawCmd>, rect: GpuRect, color: Option<Color>, wid
 fn emit_input_cmds(
     cmds: &mut Vec<DrawCmd>,
     n: &apus_layout::FlatNode,
+    s: &Style,
     u: &UiNode,
     rect: GpuRect,
     opacity: f32,
     focused: bool,
 ) {
-    let bg = n.style.background.map(StyleColor::to_array).unwrap_or(if focused {
+    let bg = s.background.map(StyleColor::to_array).unwrap_or(if focused {
         [30, 41, 59, 255]
     } else {
         [15, 23, 42, 255]
@@ -1291,21 +1354,21 @@ fn emit_input_cmds(
     cmds.push(DrawCmd::FillRect {
         rect,
         color: scale_alpha(bg, opacity),
-        radius: n.style.border_radius,
+        radius: s.border_radius,
     });
     let border_color = if focused {
         Some([56, 189, 248, 255])
     } else {
-        n.style.border_color.map(StyleColor::to_array)
+        s.border_color.map(StyleColor::to_array)
     };
     let border_w = if focused {
-        n.style.border_width.max(1.5)
+        s.border_width.max(1.5)
     } else {
-        n.style.border_width
+        s.border_width
     };
-    push_border(cmds, rect, border_color, border_w, n.style.border_radius, opacity);
+    push_border(cmds, rect, border_color, border_w, s.border_radius, opacity);
 
-    let font_size = n.style.font_size.unwrap_or(14.0);
+    let font_size = s.font_size.unwrap_or(14.0);
     let text_x = n.rect.x + n.style.padding.left;
     let text_y = n.rect.y + n.style.padding.top;
     let inner_w = (n.rect.w - n.style.padding.horizontal()).max(0.0);
@@ -1317,16 +1380,15 @@ fn emit_input_cmds(
         let combined = if comp.is_empty() {
             value.to_string()
         } else {
-            let mut s = String::with_capacity(value.len() + comp.len());
-            s.push_str(&value[..caret]);
-            s.push_str(comp);
-            s.push_str(&value[caret..]);
-            s
+            let mut buf = String::with_capacity(value.len() + comp.len());
+            buf.push_str(&value[..caret]);
+            buf.push_str(comp);
+            buf.push_str(&value[caret..]);
+            buf
         };
         (
             combined,
-            n.style
-                .color
+            s.color
                 .map(StyleColor::to_array)
                 .unwrap_or([248, 250, 252, 255]),
         )
@@ -1340,8 +1402,8 @@ fn emit_input_cmds(
             y: text_y,
             text: Arc::from(display_text),
             font_size,
-            font_family: to_gpu_font_family(n.style.font_family),
-            font_weight: to_gpu_font_weight(n.style.font_weight),
+            font_family: to_gpu_font_family(s.font_family),
+            font_weight: to_gpu_font_weight(s.font_weight),
             color: scale_alpha(color, opacity),
             max_width: Some(inner_w),
             align: GpuTextAlign::Start,
@@ -1400,7 +1462,7 @@ fn emit_input_cmds(
 
 fn emit_view_cmds(
     cmds: &mut Vec<DrawCmd>,
-    n: &apus_layout::FlatNode,
+    s: &Style,
     rect: GpuRect,
     opacity: f32,
     is_hovered: bool,
@@ -1412,37 +1474,37 @@ fn emit_view_cmds(
         cmds.push(DrawCmd::FillRect {
             rect,
             color: scale_alpha(bg, eff_op),
-            radius: n.style.border_radius,
+            radius: s.border_radius,
         });
-    } else if let Some(bg) = n.style.hover_background.filter(|_| is_hovered) {
+    } else if let Some(bg) = s.hover_background.filter(|_| is_hovered) {
         cmds.push(DrawCmd::FillRect {
             rect,
             color: scale_alpha(bg.to_array(), opacity),
-            radius: n.style.border_radius,
+            radius: s.border_radius,
         });
-    } else if let Some(grad) = n.style.background_gradient {
+    } else if let Some(grad) = s.background_gradient {
         let eff_op = if is_active { opacity * 0.85 } else { opacity };
         cmds.push(DrawCmd::FillGradientRect {
             rect,
             start_color: scale_alpha(grad.start.to_array(), eff_op),
             end_color: scale_alpha(grad.end.to_array(), eff_op),
             angle_deg: grad.angle_deg,
-            radius: n.style.border_radius,
+            radius: s.border_radius,
         });
-    } else if let Some(bg) = n.style.background {
+    } else if let Some(bg) = s.background {
         let eff_op = if is_active { opacity * 0.85 } else { opacity };
         cmds.push(DrawCmd::FillRect {
             rect,
             color: scale_alpha(bg.to_array(), eff_op),
-            radius: n.style.border_radius,
+            radius: s.border_radius,
         });
     }
     push_border(
         cmds,
         rect,
-        n.style.border_color.map(StyleColor::to_array),
-        n.style.border_width,
-        n.style.border_radius,
+        s.border_color.map(StyleColor::to_array),
+        s.border_width,
+        s.border_radius,
         opacity,
     );
 }
@@ -1450,6 +1512,7 @@ fn emit_view_cmds(
 fn emit_text_cmds(
     cmds: &mut Vec<DrawCmd>,
     n: &apus_layout::FlatNode,
+    s: &Style,
     rect: GpuRect,
     opacity: f32,
     is_selected_text: bool,
@@ -1463,18 +1526,18 @@ fn emit_text_cmds(
         });
     }
     let color = anim_color
-        .or_else(|| n.style.color.map(StyleColor::to_array))
+        .or_else(|| s.color.map(StyleColor::to_array))
         .unwrap_or([17, 24, 39, 255]);
     cmds.push(DrawCmd::Text(TextRun {
         x: n.rect.x + n.style.padding.left,
         y: n.rect.y + n.style.padding.top,
         text: n.text.clone().unwrap_or_else(|| Arc::from("")),
-        font_size: n.style.font_size.unwrap_or(14.0),
-        font_family: to_gpu_font_family(n.style.font_family),
-        font_weight: to_gpu_font_weight(n.style.font_weight),
+        font_size: s.font_size.unwrap_or(14.0),
+        font_family: to_gpu_font_family(s.font_family),
+        font_weight: to_gpu_font_weight(s.font_weight),
         color: scale_alpha(color, opacity),
         max_width: Some((n.rect.w - n.style.padding.horizontal()).max(0.0)),
-        align: match n.style.text_align {
+        align: match s.text_align {
             apus_style::TextAlign::Start => GpuTextAlign::Start,
             apus_style::TextAlign::Center => GpuTextAlign::Center,
             apus_style::TextAlign::End => GpuTextAlign::End,
@@ -1688,5 +1751,33 @@ mod tests {
         });
         let thumb = thumb.expect("expected scrollbar thumb FillRect");
         assert!(thumb.x > 190.0 && thumb.h >= 20.0 && thumb.h < 100.0);
+    }
+
+    #[test]
+    fn paint_only_style_change_skips_relayout_and_updates_display_list() {
+        let mut tree = UiTree::new();
+        tree.apply_batch(&[
+            create(1, NodeKind::View),
+            style(1, "background", "#112233"),
+            TreeOp::SetRoot { id: NodeId(1) },
+        ])
+        .unwrap();
+
+        tree.layout(200.0, 100.0).unwrap();
+        assert!(!tree.layout_dirty);
+
+        tree.apply_batch(&[style(1, "background", "#445566")]).unwrap();
+        assert!(tree.is_dirty());
+        assert!(!tree.layout_dirty);
+
+        tree.layout(200.0, 100.0).unwrap();
+        let cmds = tree.build_display_list([0, 0, 0, 255]);
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            DrawCmd::FillRect { color: [0x44, 0x55, 0x66, 255], .. }
+        )));
+
+        tree.apply_batch(&[style(1, "padding", "12px")]).unwrap();
+        assert!(tree.layout_dirty);
     }
 }

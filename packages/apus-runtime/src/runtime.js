@@ -554,3 +554,167 @@ globalThis.__apus_timer_fire = (id, repeating) => {
     fn();
   });
 };
+
+let nextHttpId = 1;
+const activeHttp = new Map();
+
+function normalizeHeaders(headers) {
+  if (!headers) return [];
+  if (Array.isArray(headers)) {
+    return headers.map(([k, v]) => [String(k), String(v)]);
+  }
+  return Object.entries(headers).map(([k, v]) => [String(k), String(v)]);
+}
+
+function makeResponse(status, headersMap, chunks) {
+  const full = chunks.join("");
+  const headers = {
+    get(name) {
+      return headersMap[String(name).toLowerCase()] ?? null;
+    },
+    entries() {
+      return Object.entries(headersMap);
+    },
+  };
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    headers,
+    text: () => Promise.resolve(full),
+    json: () => Promise.resolve().then(() => JSON.parse(full)),
+  };
+}
+
+globalThis.__apus_http_event = (ev) => {
+  const entry = activeHttp.get(ev.id);
+  if (!entry) return;
+  batch(() => {
+    if (ev.type === "head") {
+      entry.status = ev.status;
+      entry.headers = ev.headers || {};
+      if (entry.onHead) entry.onHead(ev.status, entry.headers);
+    } else if (ev.type === "chunk") {
+      if (entry.onChunk) {
+        entry.onChunk(ev.data);
+      } else {
+        entry.chunks.push(ev.data);
+      }
+    } else if (ev.type === "done") {
+      activeHttp.delete(ev.id);
+      if (entry.onDone) entry.onDone();
+      if (entry.resolve) entry.resolve(makeResponse(entry.status, entry.headers, entry.chunks));
+    } else if (ev.type === "error") {
+      activeHttp.delete(ev.id);
+      const err = new Error(ev.message || "network error");
+      if (entry.onError) entry.onError(err);
+      if (entry.reject) entry.reject(err);
+    }
+  });
+};
+
+if (typeof globalThis.fetch !== "function") {
+  globalThis.fetch = (url, init = {}) => {
+    if (typeof globalThis.__apus_http_start !== "function") {
+      return Promise.reject(new Error("native HTTP bridge unavailable"));
+    }
+    const id = nextHttpId++;
+    return new Promise((resolve, reject) => {
+      activeHttp.set(id, { status: 0, headers: {}, chunks: [], resolve, reject });
+      globalThis.__apus_http_start({
+        id,
+        method: String(init.method || "GET").toUpperCase(),
+        url: String(url),
+        headers: normalizeHeaders(init.headers),
+        body: init.body != null ? String(init.body) : undefined,
+        stream: false,
+      });
+    });
+  };
+}
+
+export function streamSSE(url, opts = {}) {
+  if (typeof globalThis.__apus_http_start !== "function") {
+    if (opts.onError) opts.onError(new Error("native HTTP bridge unavailable"));
+    return { close() {} };
+  }
+  const id = nextHttpId++;
+  let buf = "";
+  let eventName = "message";
+  let dataLines = [];
+  let closed = false;
+
+  const flushEvent = () => {
+    if (dataLines.length === 0) return;
+    const data = dataLines.join("\n");
+    const ev = eventName;
+    eventName = "message";
+    dataLines = [];
+    if (opts.onEvent) opts.onEvent({ event: ev, data });
+    if (opts.onData) opts.onData(data);
+  };
+
+  const headers = normalizeHeaders(opts.headers);
+  if (!headers.some(([k]) => k.toLowerCase() === "accept")) {
+    headers.push(["Accept", "text/event-stream"]);
+  }
+
+  activeHttp.set(id, {
+    status: 0,
+    headers: {},
+    chunks: [],
+    onHead: (status, hdrs) => {
+      if (opts.onOpen) opts.onOpen({ status, headers: hdrs });
+    },
+    onChunk: (chunk) => {
+      if (closed) return;
+      buf += chunk.replace(/\r\n/g, "\n");
+      let nl;
+      while ((nl = buf.indexOf("\n")) !== -1) {
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        if (line === "") {
+          flushEvent();
+        } else if (line.startsWith(":")) {
+          continue;
+        } else if (line.startsWith("event:")) {
+          eventName = line.slice(6).trim() || "message";
+        } else if (line.startsWith("data:")) {
+          const val = line.slice(5);
+          dataLines.push(val.startsWith(" ") ? val.slice(1) : val);
+        }
+      }
+    },
+    onDone: () => {
+      if (buf.startsWith("data:")) {
+        const val = buf.slice(5);
+        dataLines.push(val.startsWith(" ") ? val.slice(1) : val);
+      }
+      flushEvent();
+      if (!closed && opts.onDone) opts.onDone();
+    },
+    onError: (err) => {
+      if (!closed && opts.onError) opts.onError(err);
+    },
+  });
+
+  globalThis.__apus_http_start({
+    id,
+    method: String(opts.method || (opts.body != null ? "POST" : "GET")).toUpperCase(),
+    url: String(url),
+    headers,
+    body: opts.body != null ? String(opts.body) : undefined,
+    stream: true,
+  });
+
+  return {
+    close() {
+      if (closed) return;
+      closed = true;
+      activeHttp.delete(id);
+      if (typeof globalThis.__apus_http_abort === "function") {
+        globalThis.__apus_http_abort(id);
+      }
+    },
+  };
+}
+

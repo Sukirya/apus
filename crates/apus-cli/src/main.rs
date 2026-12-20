@@ -1,10 +1,11 @@
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "vulkan")]
 use apus_gpu::vulkan::{OffscreenTarget, VulkanContext, WindowTarget};
-use apus_gpu::{DrawCmd, PhysicalSize, Renderer, SurfaceDesc};
+use apus_gpu::{DrawCmd, PhysicalSize, Rect as GpuRect, Renderer, SurfaceDesc};
 use apus_js::JsEngine;
 use apus_platform::{
     ButtonState, ControlFlow, CursorKind, Key, PointerButton, Window, WindowConfig, WindowEvent,
@@ -12,7 +13,9 @@ use apus_platform::{
 };
 #[cfg(feature = "vulkan")]
 use apus_render::lower_display_list;
-use apus_render::{encode_png, Framebuffer, SoftwareRenderer};
+use apus_render::{
+    diff_display_list, encode_png, DirtyRegion, Framebuffer, PixelFormat, SoftwareRenderer,
+};
 use apus_runtime::{CursorStyle, InputDispatch, KeyAction, UiTree};
 
 const USAGE: &str = "\
@@ -265,6 +268,7 @@ enum WindowRenderer {
     Software {
         renderer: SoftwareRenderer,
         fb: Option<Framebuffer>,
+        last_cmds: Vec<DrawCmd>,
     },
 }
 
@@ -274,6 +278,8 @@ fn run_js_window(args: &CliArgs) -> Result<(), String> {
     let init_h = args.height.unwrap_or(320.0).round() as u32;
     let window = Window::create(WindowConfig::new(format!("Apus — {}", args.path), init_w, init_h))
         .map_err(|e| e.to_string())?;
+    let waker = window.waker();
+    engine.set_waker(Arc::new(move || waker.wake()));
 
     let mut win_renderer = match args.backend {
         #[cfg(feature = "vulkan")]
@@ -295,9 +301,13 @@ fn run_js_window(args: &CliArgs) -> Result<(), String> {
         Backend::Vulkan => return Err("vulkan backend disabled (rebuild with `--features vulkan`)".into()),
         Backend::Software => {
             if args.stats {
-                println!("backend: software (Win32 GDI DIB, zero GPU driver)");
+                println!("backend: software (native BGRA Win32 DIB + dirty rect, zero GPU driver)");
             }
-            WindowRenderer::Software { renderer: SoftwareRenderer, fb: None }
+            WindowRenderer::Software {
+                renderer: SoftwareRenderer,
+                fb: None,
+                last_cmds: Vec::new(),
+            }
         }
     };
 
@@ -306,9 +316,10 @@ fn run_js_window(args: &CliArgs) -> Result<(), String> {
     window.run(|wh, event| {
         let flow = match event {
             WindowEvent::Resized { physical, .. } | WindowEvent::ScaleFactorChanged { physical, .. } => {
-                #[cfg(feature = "vulkan")]
-                if let WindowRenderer::Vulkan { ref mut target, .. } = win_renderer {
-                    target.resize(physical);
+                match win_renderer {
+                    #[cfg(feature = "vulkan")]
+                    WindowRenderer::Vulkan { ref mut target, .. } => target.resize(physical),
+                    WindowRenderer::Software { ref mut last_cmds, .. } => last_cmds.clear(),
                 }
                 let _ = physical;
                 ControlFlow::Continue
@@ -333,21 +344,53 @@ fn run_js_window(args: &CliArgs) -> Result<(), String> {
                         }
                         ("quads", scene.quads.len())
                     }
-                    WindowRenderer::Software { ref mut renderer, ref mut fb } => {
+                    WindowRenderer::Software { ref mut renderer, ref mut fb, ref mut last_cmds } => {
                         let (sw, sh, dpi) = (phys.width.max(1), phys.height.max(1), scale.as_f32());
-                        let surface = match fb {
-                            Some(b) if b.width == sw && b.height == sh && (b.scale - dpi).abs() < 0.001 => b,
-                            slot => match renderer.create_surface(SurfaceDesc { width: sw, height: sh, scale: dpi }) {
-                                Ok(new_fb) => slot.insert(new_fb),
-                                Err(_) => return ControlFlow::Continue,
-                            },
+                        let (surface, resized) = match fb {
+                            Some(b) if b.width == sw && b.height == sh && (b.scale - dpi).abs() < 0.001 => (b, false),
+                            slot => (slot.insert(Framebuffer::with_format(sw, sh, dpi, PixelFormat::Bgra)), true),
                         };
-                        if let Err(err) = renderer.submit(surface, &cmds) {
-                            eprintln!("render error: {err}");
-                            return ControlFlow::Exit;
+                        let viewport = GpuRect { x: 0.0, y: 0.0, w: lw, h: lh };
+                        let dirty = if resized || last_cmds.is_empty() {
+                            DirtyRegion::Full
+                        } else {
+                            diff_display_list(last_cmds, &cmds, viewport)
+                        };
+                        match dirty {
+                            DirtyRegion::None => {
+                                wh.present_bgra(surface.width, surface.height, &surface.pixels);
+                            }
+                            DirtyRegion::Full => {
+                                if let Err(err) = renderer.submit_clipped(surface, &cmds, None) {
+                                    eprintln!("render error: {err}");
+                                    return ControlFlow::Exit;
+                                }
+                                wh.present_bgra(surface.width, surface.height, &surface.pixels);
+                            }
+                            DirtyRegion::Rect(r) => {
+                                if let Err(err) = renderer.submit_clipped(surface, &cmds, Some(r)) {
+                                    eprintln!("render error: {err}");
+                                    return ControlFlow::Exit;
+                                }
+                                let px = (r.x * dpi).floor().max(0.0) as i32;
+                                let py = (r.y * dpi).floor().max(0.0) as i32;
+                                let pr = (r.right() * dpi).ceil().min(sw as f32) as i32;
+                                let pb = (r.bottom() * dpi).ceil().min(sh as f32) as i32;
+                                wh.present_bgra_rect(
+                                    surface.width,
+                                    surface.height,
+                                    &surface.pixels,
+                                    (px, py, (pr - px).max(0), (pb - py).max(0)),
+                                );
+                            }
                         }
-                        wh.present_rgba(surface.width, surface.height, &surface.pixels);
-                        ("cmds", cmds.len())
+                        *last_cmds = cmds;
+                        let tag = match dirty {
+                            DirtyRegion::None => "cmds (cached)",
+                            DirtyRegion::Rect(_) => "cmds (dirty)",
+                            DirtyRegion::Full => "cmds",
+                        };
+                        (tag, last_cmds.len())
                     }
                 };
                 frame_count += 1;
@@ -628,6 +671,7 @@ fn run_bench(args: &CliArgs) -> Result<(), String> {
     let mut last_hash = 0u64;
 
     for i in 0..args.frames {
+        tree.invalidate_layout();
         let t0 = Instant::now();
         tree.layout(lw, lh);
         let t1 = Instant::now();

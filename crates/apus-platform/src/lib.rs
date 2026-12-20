@@ -125,7 +125,16 @@ impl fmt::Display for PlatformError {
 impl std::error::Error for PlatformError {}
 
 #[cfg(windows)]
-pub use win32::{Window, WindowHandle};
+pub use win32::{Window, WindowHandle, WindowWaker};
+
+#[cfg(not(windows))]
+#[derive(Clone)]
+pub struct WindowWaker;
+
+#[cfg(not(windows))]
+impl WindowWaker {
+    pub fn wake(&self) {}
+}
 
 #[cfg(not(windows))]
 pub struct WindowHandle;
@@ -144,7 +153,20 @@ impl WindowHandle {
 
     pub fn close(&self) {}
 
-    pub fn present_rgba(&self, _width: u32, _height: u32, _rgba: &[u8]) {}
+    pub fn present_bgra(&self, _width: u32, _height: u32, _bgra: &[u8]) {}
+
+    pub fn present_bgra_rect(
+        &self,
+        _width: u32,
+        _height: u32,
+        _bgra: &[u8],
+        _dirty: (i32, i32, i32, i32),
+    ) {
+    }
+
+    pub fn waker(&self) -> WindowWaker {
+        WindowWaker
+    }
 
     pub fn set_cursor(&self, _cursor: CursorKind) {}
 
@@ -181,6 +203,10 @@ impl Window {
     }
 
     pub fn request_redraw(&self) {}
+
+    pub fn waker(&self) -> WindowWaker {
+        WindowWaker
+    }
 
     pub fn run<F>(self, _handler: F)
     where

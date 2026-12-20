@@ -5,7 +5,7 @@
     "cosmic-text": "Pure-Rust text shaping, CJK line breaking, font fallback, and anti-aliased glyph rasterization for apus-text.",
     "naga": "Pure-Rust build-time WGSL-to-SPIR-V compiler in apus-gpu build.rs.",
     "rquickjs": "Embedded QuickJS-NG JavaScript engine for apus-js.",
-    "windows-sys": "Minimal Win32 FFI bindings for apus-platform windowing, DPI, and input."
+    "windows-sys": "Minimal Win32 FFI bindings for apus-platform windowing/DPI/input and apus-js WinHTTP TLS client."
   },
   "cargoDev": {},
   "npm": {

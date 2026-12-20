@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use apus_style::{
@@ -112,6 +113,8 @@ fn font_size(style: &Style) -> f32 {
     style.font_size.unwrap_or(DEFAULT_FONT_SIZE)
 }
 
+type MeasureCache = HashMap<(usize, u32), (f32, f32)>;
+
 pub fn layout(tree: &LayoutTree, viewport_w: f32, viewport_h: f32) -> LayoutResult {
     let root_style = &tree.root.style;
     let w = root_style
@@ -124,7 +127,8 @@ pub fn layout(tree: &LayoutTree, viewport_w: f32, viewport_h: f32) -> LayoutResu
         .and_then(|d| d.px())
         .unwrap_or(viewport_h)
         .max(0.0);
-    let root = arrange(&tree.root, 0.0, 0.0, w, h, None);
+    let mut cache = MeasureCache::new();
+    let root = arrange(&tree.root, 0.0, 0.0, w, h, None, &mut cache);
     let flat = LayoutResult::flatten(&root);
     LayoutResult { root, flat }
 }
@@ -148,16 +152,20 @@ fn clamp_axis(val: f32, min: Option<Dimension>, max: Option<Dimension>, parent: 
     v.max(0.0)
 }
 
-fn measure(node: &LayoutNode, avail_w: f32) -> (f32, f32) {
+fn measure(node: &LayoutNode, avail_w: f32, cache: &mut MeasureCache) -> (f32, f32) {
     let style = &node.style;
     if style.display == Display::None {
         return (0.0, 0.0);
+    }
+    let key = (node as *const LayoutNode as usize, (avail_w.max(0.0) * 4.0).round() as u32);
+    if let Some(&hit) = cache.get(&key) {
+        return hit;
     }
     let pad = style.padding;
     let max_w_cap = resolve_dim(style.max_width, avail_w)
         .map(|m| m.min(avail_w))
         .unwrap_or(avail_w);
-    match node.kind {
+    let result = match node.kind {
         LayoutKind::Text => {
             let text = node.text.as_deref().unwrap_or("");
             let fs = font_size(style);
@@ -213,7 +221,7 @@ fn measure(node: &LayoutNode, avail_w: f32) -> (f32, f32) {
                 .filter(|c| c.style.display != Display::None && c.style.position != Position::Absolute)
                 .map(|c| {
                     let avail = (inner_avail - c.style.margin.horizontal()).max(0.0);
-                    (c, measure(c, avail))
+                    (c, measure(c, avail, cache))
                 })
                 .collect();
             let n = visible.len();
@@ -293,7 +301,9 @@ fn measure(node: &LayoutNode, avail_w: f32) -> (f32, f32) {
             );
             (w, h)
         }
-    }
+    };
+    cache.insert(key, result);
+    result
 }
 
 fn align_offset(align: AlignItems, free: f32) -> f32 {
@@ -319,6 +329,7 @@ fn arrange(
     w: f32,
     h: f32,
     parent_clip: Option<Rect>,
+    cache: &mut MeasureCache,
 ) -> LayoutBox {
     let style = &node.style;
     let pad = style.padding;
@@ -384,7 +395,7 @@ fn arrange(
             resolve_dim(cs.height, inner_h)
         };
         let avail_w = (inner_w - cs.margin.horizontal()).max(0.0);
-        let (natural_w, natural_h) = measure(child, avail_w);
+        let (natural_w, natural_h) = measure(child, avail_w, cache);
         let natural_cross = if column { natural_w } else { natural_h };
         let raw_cross = match explicit_cross {
             Some(v) => v,
@@ -407,8 +418,11 @@ fn arrange(
             Some(v) => v,
             None => {
                 if column {
-                    let (_, mh) = measure(child, cross.max(0.0));
-                    mh
+                    if (cross - avail_w).abs() < 0.25 {
+                        natural_h
+                    } else {
+                        measure(child, cross.max(0.0), cache).1
+                    }
                 } else {
                     natural_w
                 }
@@ -457,7 +471,7 @@ fn arrange(
                 let my = child.style.margin.top;
                 let mx = child.style.margin.left;
                 let cross_pos = cy + align_offset(style.align_items, (*lh - (*cross + *margin_cross)).max(0.0)) + my;
-                out.children.push(arrange(child, cx + mx, cross_pos, *main, *cross, child_clip));
+                out.children.push(arrange(child, cx + mx, cross_pos, *main, *cross, child_clip, cache));
                 cx += *main + *margin_main + style.gap;
             }
             cy += *lh + style.gap;
@@ -553,7 +567,7 @@ fn arrange(
             } else {
                 (main_pos, cross_pos, *main, *cross)
             };
-            out.children.push(arrange(child, cx, cy, cw, ch, child_clip));
+            out.children.push(arrange(child, cx, cy, cw, ch, child_clip, cache));
             cursor +=
                 margin_main_start + *main + (*margin_main - margin_main_start) + style.gap + extra_gap;
         }
@@ -561,7 +575,7 @@ fn arrange(
 
     for overlay in overlays {
         let cs = &overlay.style;
-        let (nat_w, _) = measure(overlay, w);
+        let (nat_w, nat_h) = measure(overlay, w, cache);
         let ow = match (cs.width.and_then(|d| d.px()), cs.left, cs.right) {
             (Some(ew), _, _) => ew,
             (None, Some(l), Some(r)) => (w - l - r).max(0.0),
@@ -571,8 +585,11 @@ fn arrange(
             (Some(eh), _, _) => eh,
             (None, Some(t), Some(b)) => (h - t - b).max(0.0),
             _ => {
-                let (_, mh) = measure(overlay, ow.max(0.0));
-                mh
+                if (ow - w).abs() < 0.25 {
+                    nat_h
+                } else {
+                    measure(overlay, ow.max(0.0), cache).1
+                }
             }
         };
         let ox = match (cs.left, cs.right) {
@@ -585,7 +602,7 @@ fn arrange(
             (None, Some(b)) => y + h - b - oh,
             (None, None) => y,
         };
-        out.children.push(arrange(overlay, ox, oy, ow, oh, child_clip));
+        out.children.push(arrange(overlay, ox, oy, ow, oh, child_clip, cache));
     }
 
     out

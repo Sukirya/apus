@@ -1,4 +1,4 @@
-import { For, Show, signal } from "@apus/runtime";
+import { For, Show, signal, streamSSE } from "@apus/runtime";
 
 interface Message {
   id: number;
@@ -20,16 +20,21 @@ const QUICK_PROMPTS = [
   "快捷键说明",
 ];
 
+const LLM_CONFIG = (globalThis as Record<string, unknown>).__APUS_LLM__ as
+  | { url: string; model: string; apiKey?: string }
+  | undefined;
+
 export default function ChatApp() {
   let nextId = 4;
   let streamTimer: number | null = null;
+  let activeSSE: { close(): void } | null = null;
   const draft = signal("");
   const streaming = signal(false);
   const messages = signal<Message[]>([
     {
       id: 1,
       role: "assistant",
-      text: "你好！这是基于 Apus CPU 优先软光栅 + QuickJS-NG 的原生聊天应用，支持 SVG 头像、流式输出、代码块、多行输入与滚动条。",
+      text: "你好！这是基于 Apus CPU 优先软光栅 + QuickJS-NG 的原生聊天应用，支持零拷贝 BGRA、脏矩形局刷、异步 fetch/SSE 流式输出与多行输入。",
     },
     {
       id: 2,
@@ -49,18 +54,76 @@ export default function ChatApp() {
       clearInterval(streamTimer);
       streamTimer = null;
     }
+    if (activeSSE !== null) {
+      activeSSE.close();
+      activeSSE = null;
+    }
     streaming.set(false);
   };
 
   const streamReply = (prompt: string) => {
     stopStream();
     const replyId = nextId++;
+
+    if (LLM_CONFIG?.url) {
+      let acc = "";
+      messages.update((list) => [...list, { id: replyId, role: "assistant", text: "▍" }]);
+      streaming.set(true);
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (LLM_CONFIG.apiKey) {
+        headers.Authorization = `Bearer ${LLM_CONFIG.apiKey}`;
+      }
+      activeSSE = streamSSE(LLM_CONFIG.url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model: LLM_CONFIG.model,
+          stream: true,
+          messages: [{ role: "user", content: prompt }],
+        }),
+        onData: (data: string) => {
+          if (data === "[DONE]") {
+            stopStream();
+            return;
+          }
+          try {
+            const parsed = JSON.parse(data);
+            const delta = parsed?.choices?.[0]?.delta?.content ?? parsed?.message?.content ?? "";
+            if (delta) {
+              acc += delta;
+              messages.update((list) =>
+                list.map((m) => (m.id === replyId ? { ...m, text: acc + "▍" } : m))
+              );
+            }
+          } catch {
+            acc += data;
+            messages.update((list) =>
+              list.map((m) => (m.id === replyId ? { ...m, text: acc + "▍" } : m))
+            );
+          }
+        },
+        onDone: () => {
+          messages.update((list) =>
+            list.map((m) => (m.id === replyId ? { ...m, text: acc || "(空回复)" } : m))
+          );
+          stopStream();
+        },
+        onError: (err: Error) => {
+          messages.update((list) =>
+            list.map((m) => (m.id === replyId ? { ...m, text: `请求失败：${err.message}` } : m))
+          );
+          stopStream();
+        },
+      });
+      return;
+    }
+
     const full =
       prompt === "性能指标"
-        ? "Apus 软光栅实测：1.4ms/帧（760x500），默认 Release 体积 2.36 MB，工作集 ~9.4 MiB，空转 0 帧。"
+        ? "Apus 软光栅实测：零拷贝 BGRA 上屏 + 脏矩形局部重绘 + 布局缓存，默认 Release 约 2.36 MB，空转 0 帧。"
         : prompt === "布局能力"
           ? "已支持 flex-direction、flex-wrap、min/max 约束、百分比宽高、绝对定位覆盖层、scroll-stick 自动滚底与滚动条。"
-          : `已收到「${prompt}」：正在通过 QuickJS-NG 原生 setInterval 驱动逐字流式渲染，主线程零阻塞。`;
+          : `已收到「${prompt}」：支持原生 fetch / streamSSE（OpenAI/Ollama 兼容）与本地流式渲染，主线程零阻塞。`;
     const chars = Array.from(full);
     let idx = 0;
 

@@ -58,4 +58,25 @@ export declare function image(props: ImageProps): number;
 export declare function input(props?: InputProps): number;
 export declare function Show(props: ShowProps): number;
 export declare function For<T>(props: ForProps<T>): number;
+export interface SSEEvent {
+  event: string;
+  data: string;
+}
+
+export interface StreamSSEOptions {
+  method?: string;
+  headers?: Record<string, string> | Array<[string, string]>;
+  body?: string;
+  onOpen?: (info: { status: number; headers: Record<string, string> }) => void;
+  onEvent?: (ev: SSEEvent) => void;
+  onData?: (data: string) => void;
+  onDone?: () => void;
+  onError?: (err: Error) => void;
+}
+
+export interface StreamHandle {
+  close(): void;
+}
+
+export declare function streamSSE(url: string, opts?: StreamSSEOptions): StreamHandle;
 export declare function mount(rootFn: () => number): () => void;

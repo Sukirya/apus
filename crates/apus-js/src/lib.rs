@@ -1,13 +1,20 @@
-#![forbid(unsafe_code)]
+mod net;
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use apus_runtime::{EventKind, HandlerId, NodeId, NodeKind, RuntimeError, TreeOp, UiTree};
 use rquickjs::loader::{Loader, Resolver};
 use rquickjs::{Array, CatchResultExt, Context, Ctx, Function, Module, Object, Runtime};
+
+pub use net::WakeFn;
+use net::{HttpRequest, NetEvent};
 
 const APUS_RUNTIME_JS: &str = include_str!("../../../packages/apus-runtime/src/runtime.js");
 
@@ -74,12 +81,20 @@ struct TimerEntry {
     interval: Option<Duration>,
 }
 
+struct NetBridge {
+    tx: Sender<NetEvent>,
+    rx: Receiver<NetEvent>,
+    cancels: HashMap<u32, Arc<AtomicBool>>,
+    wake: Option<WakeFn>,
+}
+
 pub struct JsEngine {
     runtime: Runtime,
     context: Context,
     pending_ops: Rc<RefCell<Vec<TreeOp>>>,
     last_bridge_error: Rc<RefCell<Option<String>>>,
     timers: Rc<RefCell<Vec<TimerEntry>>>,
+    net: Rc<RefCell<NetBridge>>,
 }
 
 impl JsEngine {
@@ -92,12 +107,21 @@ impl JsEngine {
         let pending_ops: Rc<RefCell<Vec<TreeOp>>> = Rc::new(RefCell::new(Vec::new()));
         let last_bridge_error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
         let timers: Rc<RefCell<Vec<TimerEntry>>> = Rc::new(RefCell::new(Vec::new()));
+        let (tx, rx) = mpsc::channel();
+        let net: Rc<RefCell<NetBridge>> = Rc::new(RefCell::new(NetBridge {
+            tx,
+            rx,
+            cancels: HashMap::new(),
+            wake: None,
+        }));
         let epoch = Instant::now();
 
         let ops_ref = Rc::clone(&pending_ops);
         let err_ref = Rc::clone(&last_bridge_error);
         let timers_set = Rc::clone(&timers);
         let timers_clear = Rc::clone(&timers);
+        let net_start = Rc::clone(&net);
+        let net_abort = Rc::clone(&net);
         context
             .with(|ctx| -> rquickjs::Result<()> {
                 let globals = ctx.globals();
@@ -132,6 +156,49 @@ impl JsEngine {
                 })?;
                 globals.set("__apus_timer_clear", timer_clear)?;
 
+                let http_start = Function::new(ctx.clone(), move |opts: Object<'_>| {
+                    let id: u32 = opts.get("id").unwrap_or(0);
+                    let method: String = opts.get("method").unwrap_or_else(|_| "GET".into());
+                    let url: String = opts.get("url").unwrap_or_default();
+                    let body: Option<String> = opts.get("body").ok();
+                    let stream: bool = opts.get("stream").unwrap_or(false);
+                    let mut headers = Vec::new();
+                    if let Ok(hdr_arr) = opts.get::<_, Array<'_>>("headers") {
+                        for pair in hdr_arr.iter::<Array<'_>>().flatten() {
+                            if let (Ok(k), Ok(v)) = (pair.get::<String>(0), pair.get::<String>(1)) {
+                                headers.push((k, v));
+                            }
+                        }
+                    }
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let (tx, wake) = {
+                        let mut nb = net_start.borrow_mut();
+                        nb.cancels.insert(id, Arc::clone(&cancel));
+                        (nb.tx.clone(), nb.wake.clone())
+                    };
+                    net::spawn_http(
+                        HttpRequest {
+                            id,
+                            method,
+                            url,
+                            headers,
+                            body,
+                            stream,
+                        },
+                        cancel,
+                        tx,
+                        wake,
+                    );
+                })?;
+                globals.set("__apus_http_start", http_start)?;
+
+                let http_abort = Function::new(ctx.clone(), move |id: u32| {
+                    if let Some(flag) = net_abort.borrow_mut().cancels.remove(&id) {
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                })?;
+                globals.set("__apus_http_abort", http_abort)?;
+
                 let console = Object::new(ctx.clone())?;
                 console.set(
                     "log",
@@ -164,7 +231,16 @@ impl JsEngine {
             pending_ops,
             last_bridge_error,
             timers,
+            net,
         })
+    }
+
+    pub fn set_waker(&mut self, wake: WakeFn) {
+        self.net.borrow_mut().wake = Some(wake);
+    }
+
+    pub fn has_pending_net(&self) -> bool {
+        !self.net.borrow().cancels.is_empty()
     }
 
     fn drain_jobs(&self) -> Result<(), JsError> {
@@ -267,19 +343,75 @@ impl JsEngine {
                 }
             }
         }
-        if due.is_empty() {
+        let mut net_events = Vec::new();
+        {
+            let mut nb = self.net.borrow_mut();
+            while let Ok(ev) = nb.rx.try_recv() {
+                match &ev {
+                    NetEvent::Done { id } | NetEvent::Error { id, .. } => {
+                        nb.cancels.remove(id);
+                    }
+                    _ => {}
+                }
+                net_events.push(ev);
+            }
+        }
+        if due.is_empty() && net_events.is_empty() {
             return Ok(false);
         }
         self.last_bridge_error.borrow_mut().take();
         self.context.with(|ctx| -> Result<(), JsError> {
-            let fire: Function<'_> = ctx
-                .globals()
-                .get("__apus_timer_fire")
-                .map_err(|e| JsError::Eval(format!("missing __apus_timer_fire: {e}")))?;
-            for (id, repeating) in due {
-                fire.call::<_, ()>((id, repeating))
-                    .catch(&ctx)
-                    .map_err(|e| JsError::Eval(e.to_string()))?;
+            if !due.is_empty() {
+                let fire: Function<'_> = ctx
+                    .globals()
+                    .get("__apus_timer_fire")
+                    .map_err(|e| JsError::Eval(format!("missing __apus_timer_fire: {e}")))?;
+                for (id, repeating) in due {
+                    fire.call::<_, ()>((id, repeating))
+                        .catch(&ctx)
+                        .map_err(|e| JsError::Eval(e.to_string()))?;
+                }
+            }
+            if !net_events.is_empty() {
+                let on_http: Function<'_> = ctx
+                    .globals()
+                    .get("__apus_http_event")
+                    .map_err(|e| JsError::Eval(format!("missing __apus_http_event: {e}")))?;
+                for ev in net_events {
+                    let obj = Object::new(ctx.clone())
+                        .map_err(|e| JsError::Eval(e.to_string()))?;
+                    match ev {
+                        NetEvent::Head { id, status, headers } => {
+                            let hdrs = Object::new(ctx.clone())
+                                .map_err(|e| JsError::Eval(e.to_string()))?;
+                            for (k, v) in headers {
+                                let _ = hdrs.set(k, v);
+                            }
+                            let _ = obj.set("type", "head");
+                            let _ = obj.set("id", id);
+                            let _ = obj.set("status", status);
+                            let _ = obj.set("headers", hdrs);
+                        }
+                        NetEvent::Chunk { id, data } => {
+                            let _ = obj.set("type", "chunk");
+                            let _ = obj.set("id", id);
+                            let _ = obj.set("data", data);
+                        }
+                        NetEvent::Done { id } => {
+                            let _ = obj.set("type", "done");
+                            let _ = obj.set("id", id);
+                        }
+                        NetEvent::Error { id, message } => {
+                            let _ = obj.set("type", "error");
+                            let _ = obj.set("id", id);
+                            let _ = obj.set("message", message);
+                        }
+                    }
+                    on_http
+                        .call::<_, ()>((obj,))
+                        .catch(&ctx)
+                        .map_err(|e| JsError::Eval(e.to_string()))?;
+                }
             }
             Ok(())
         })?;
@@ -604,5 +736,97 @@ mod tests {
         assert!(final_text.contains(":iv1"), "got {final_text}");
         assert!(final_text.contains(":iv2"), "got {final_text}");
         assert!(final_text.contains(":to"), "got {final_text}");
+    }
+
+    #[test]
+    fn quickjs_fetch_json_and_sse_streaming_over_loopback() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut conn, _)) = listener.accept() else { break };
+                let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req_bytes = Vec::new();
+                let mut chunk = [0u8; 512];
+                while !req_bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match conn.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req_bytes.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&req_bytes);
+                if head.starts_with("POST /echo") {
+                    let body = r#"{"ok":true,"msg":"hello-apus"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = conn.write_all(resp.as_bytes());
+                    let _ = conn.flush();
+                    let _ = conn.shutdown(std::net::Shutdown::Write);
+                    let mut drain = [0u8; 64];
+                    while conn.read(&mut drain).unwrap_or(0) > 0 {}
+                } else {
+                    let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                    let _ = conn.write_all(header.as_bytes());
+                    for part in ["event: token\ndata: Apus\n\n", "data: SSE\n\n"] {
+                        let chunk = format!("{:x}\r\n{}\r\n", part.len(), part);
+                        let _ = conn.write_all(chunk.as_bytes());
+                        let _ = conn.flush();
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    let _ = conn.write_all(b"0\r\n\r\n");
+                    let _ = conn.flush();
+                    let _ = conn.shutdown(std::net::Shutdown::Write);
+                }
+            }
+        });
+
+        let mut engine = JsEngine::new().expect("create JsEngine");
+        let mut tree = UiTree::new();
+        let script = format!(
+            r#"
+            import {{ mount, signal, streamSSE, text, view }} from "@apus/runtime";
+
+            const fetched = signal("");
+            const streamed = signal("");
+
+            fetch("http://127.0.0.1:{port}/echo", {{
+                method: "POST",
+                headers: {{ "Content-Type": "application/json" }},
+                body: JSON.stringify({{ ping: 1 }}),
+            }})
+                .then((r) => r.json())
+                .then((d) => fetched.set(d.ok ? d.msg : "fail"))
+                .catch((e) => fetched.set("err:" + e.message));
+
+            streamSSE("http://127.0.0.1:{port}/sse", {{
+                onEvent: (ev) => streamed.update((s) => s + `[${{ev.event}}:${{ev.data}}]`),
+                onDone: () => streamed.update((s) => s + ":done"),
+                onError: (e) => streamed.set("err:" + e.message),
+            }});
+
+            mount(() => view({{}}, text(() => fetched()), text(() => streamed())));
+            "#
+        );
+
+        engine.eval_module("net.js", &script, &mut tree).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while engine.has_pending_net() && Instant::now() < deadline {
+            let _ = engine.poll_timers(&mut tree).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = engine.poll_timers(&mut tree).unwrap();
+        let _ = server.join();
+
+        assert_eq!(tree.node_text(NodeId(1)), Some("hello-apus"));
+        assert_eq!(
+            tree.node_text(NodeId(2)),
+            Some("[token:Apus][message:SSE]:done")
+        );
     }
 }

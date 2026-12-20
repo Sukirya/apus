@@ -46,27 +46,47 @@ fn blend_pixel_opaque_dst(px: &mut [u8; 4], color: Color, a: u32) {
     px[2] = div255(color[2] as u32 * a + px[2] as u32 * inv);
 }
 
-/// RGBA8 (straight alpha) CPU framebuffer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PixelFormat {
+    #[default]
+    Rgba,
+    Bgra,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DirtyRegion {
+    None,
+    Rect(Rect),
+    Full,
+}
+
+/// CPU framebuffer (straight alpha, RGBA8 or BGRA8).
 #[derive(Clone, Debug)]
 pub struct Framebuffer {
     pub width: u32,
     pub height: u32,
     pub scale: f32,
+    pub format: PixelFormat,
     opaque: bool,
-    /// `width * height * 4` bytes, row-major, RGBA.
+    /// `width * height * 4` bytes, row-major, in `format` byte order.
     pub pixels: Vec<u8>,
 }
 
 impl Framebuffer {
     pub fn new(width: u32, height: u32) -> Self {
-        Self::with_scale(width, height, 1.0)
+        Self::with_format(width, height, 1.0, PixelFormat::Rgba)
     }
 
     pub fn with_scale(width: u32, height: u32, scale: f32) -> Self {
+        Self::with_format(width, height, scale, PixelFormat::Rgba)
+    }
+
+    pub fn with_format(width: u32, height: u32, scale: f32, format: PixelFormat) -> Self {
         Self {
             width,
             height,
             scale: scale.clamp(0.5, 4.0),
+            format,
             opaque: false,
             pixels: vec![0; (width as usize) * (height as usize) * 4],
         }
@@ -77,8 +97,17 @@ impl Framebuffer {
             width,
             height,
             scale: scale.clamp(0.5, 4.0),
+            format: PixelFormat::Rgba,
             opaque: false,
             pixels,
+        }
+    }
+
+    #[inline(always)]
+    fn encode_color(&self, c: Color) -> Color {
+        match self.format {
+            PixelFormat::Rgba => c,
+            PixelFormat::Bgra => [c[2], c[1], c[0], c[3]],
         }
     }
 
@@ -87,7 +116,7 @@ impl Framebuffer {
             return [0, 0, 0, 0];
         }
         let i = ((y as usize) * (self.width as usize) + x as usize) * 4;
-        [self.pixels[i], self.pixels[i + 1], self.pixels[i + 2], self.pixels[i + 3]]
+        self.encode_color([self.pixels[i], self.pixels[i + 1], self.pixels[i + 2], self.pixels[i + 3]])
     }
 
     #[inline(always)]
@@ -231,27 +260,160 @@ impl ClipStack {
     }
 }
 
-impl Renderer for SoftwareRenderer {
-    type Surface = Framebuffer;
-    type Error = RenderError;
+fn intersect_rect(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = a.right().min(b.right());
+    let y1 = a.bottom().min(b.bottom());
+    Rect { x: x0, y: y0, w: (x1 - x0).max(0.0), h: (y1 - y0).max(0.0) }
+}
 
-    fn name(&self) -> &'static str {
-        "software"
+fn union_rect(a: Option<Rect>, b: Rect) -> Option<Rect> {
+    if b.w <= 0.0 || b.h <= 0.0 {
+        return a;
     }
-
-    fn create_surface(&mut self, desc: SurfaceDesc) -> Result<Framebuffer, RenderError> {
-        if desc.width == 0 || desc.height == 0 {
-            return Err(RenderError::ZeroSizedSurface);
+    Some(match a {
+        None => b,
+        Some(prev) => {
+            let x0 = prev.x.min(b.x);
+            let y0 = prev.y.min(b.y);
+            let x1 = prev.right().max(b.right());
+            let y1 = prev.bottom().max(b.bottom());
+            Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
         }
-        Ok(Framebuffer::with_scale(desc.width, desc.height, desc.scale))
+    })
+}
+
+fn cmd_bounds(cmd: &DrawCmd, viewport: Rect, clip: Option<Rect>) -> Option<Rect> {
+    let raw = match cmd {
+        DrawCmd::Clear(_) => Some(viewport),
+        DrawCmd::PushClip(_) | DrawCmd::PopClip => None,
+        DrawCmd::FillRect { rect, .. }
+        | DrawCmd::FillGradientRect { rect, .. }
+        | DrawCmd::Image { rect, .. } => Some(*rect),
+        DrawCmd::StrokeRect { rect, width, .. } => {
+            let pad = width.max(1.0);
+            Some(Rect { x: rect.x - pad, y: rect.y - pad, w: rect.w + pad * 2.0, h: rect.h + pad * 2.0 })
+        }
+        DrawCmd::BoxShadow { rect, offset_x, offset_y, blur, .. } => {
+            let sp = blur.max(1.0) + 1.0;
+            Some(Rect {
+                x: rect.x + *offset_x - sp,
+                y: rect.y + *offset_y - sp,
+                w: rect.w + sp * 2.0,
+                h: rect.h + sp * 2.0,
+            })
+        }
+        DrawCmd::Text(run) => {
+            let (_, h) = apus_text::measure_text_styled(
+                &run.text,
+                run.font_size,
+                run.max_width,
+                to_shaping_style(run),
+            );
+            let w = run.max_width.unwrap_or(viewport.w);
+            Some(Rect { x: run.x - 2.0, y: run.y - 2.0, w: w + 4.0, h: h + 4.0 })
+        }
+    }?;
+    let clipped = match clip {
+        Some(c) => intersect_rect(raw, c),
+        None => intersect_rect(raw, viewport),
+    };
+    (clipped.w > 0.0 && clipped.h > 0.0).then_some(clipped)
+}
+
+pub fn diff_display_list(prev: &[DrawCmd], next: &[DrawCmd], viewport: Rect) -> DirtyRegion {
+    if prev == next {
+        return DirtyRegion::None;
+    }
+    if prev.is_empty() || next.is_empty() || prev[0] != next[0] {
+        return DirtyRegion::Full;
     }
 
-    fn submit(&mut self, surface: &mut Framebuffer, commands: &[DrawCmd]) -> Result<(), RenderError> {
+    let collect_with_clips = |cmds: &[DrawCmd]| -> Vec<Option<Rect>> {
+        let mut clips = ClipStack::default();
+        let mut out = Vec::with_capacity(cmds.len());
+        for cmd in cmds {
+            match cmd {
+                DrawCmd::PushClip(r) => {
+                    clips.push(*r);
+                    out.push(None);
+                }
+                DrawCmd::PopClip => {
+                    clips.pop();
+                    out.push(None);
+                }
+                _ => out.push(clips.last()),
+            }
+        }
+        out
+    };
+
+    let prev_clips = collect_with_clips(prev);
+    let next_clips = collect_with_clips(next);
+
+    let mut prefix = 0usize;
+    let min_len = prev.len().min(next.len());
+    while prefix < min_len && prev[prefix] == next[prefix] && prev_clips[prefix] == next_clips[prefix] {
+        prefix += 1;
+    }
+
+    let mut suffix = 0usize;
+    while suffix + prefix < min_len
+        && prev[prev.len() - 1 - suffix] == next[next.len() - 1 - suffix]
+        && prev_clips[prev.len() - 1 - suffix] == next_clips[next.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let mut dirty: Option<Rect> = None;
+    for i in prefix..prev.len() - suffix {
+        if let Some(b) = cmd_bounds(&prev[i], viewport, prev_clips[i]) {
+            dirty = union_rect(dirty, b);
+        }
+    }
+    for i in prefix..next.len() - suffix {
+        if let Some(b) = cmd_bounds(&next[i], viewport, next_clips[i]) {
+            dirty = union_rect(dirty, b);
+        }
+    }
+
+    let Some(r) = dirty else {
+        return DirtyRegion::None;
+    };
+    let expanded = intersect_rect(
+        Rect { x: r.x - 2.0, y: r.y - 2.0, w: r.w + 4.0, h: r.h + 4.0 },
+        viewport,
+    );
+    if expanded.w <= 0.0 || expanded.h <= 0.0 {
+        return DirtyRegion::None;
+    }
+    let vp_area = (viewport.w * viewport.h).max(1.0);
+    if expanded.w * expanded.h > vp_area * 0.65 {
+        DirtyRegion::Full
+    } else {
+        DirtyRegion::Rect(expanded)
+    }
+}
+
+impl SoftwareRenderer {
+    pub fn submit_clipped(
+        &mut self,
+        surface: &mut Framebuffer,
+        commands: &[DrawCmd],
+        dirty_clip: Option<Rect>,
+    ) -> Result<(), RenderError> {
         let s = surface.scale;
         let sc = |r: Rect| Rect { x: r.x * s, y: r.y * s, w: r.w * s, h: r.h * s };
+        let dirty_phys = dirty_clip.map(sc);
         let mut clips = ClipStack::default();
         for (idx, cmd) in commands.iter().enumerate() {
-            let clip = clips.last();
+            let clip = match (clips.last(), dirty_phys) {
+                (Some(c), Some(d)) => Some(intersect_rect(c, d)),
+                (Some(c), None) => Some(c),
+                (None, Some(d)) => Some(d),
+                (None, None) => None,
+            };
             match cmd {
                 DrawCmd::Clear(color) => {
                     surface.opaque = color[3] == 255;
@@ -266,7 +428,16 @@ impl Renderer for SoftwareRenderer {
                                 && rect.bottom() * s >= surface.height as f32
                     );
                     if !covered_by_next {
-                        surface.pixels.as_chunks_mut::<4>().0.fill(*color);
+                        let enc = surface.encode_color(*color);
+                        if let Some(d) = dirty_phys {
+                            if let Some((xs, xe, ys, ye)) = clip_bounds(surface, d, None) {
+                                for y in ys..ye {
+                                    surface.fill_span(y, xs, xe, enc);
+                                }
+                            }
+                        } else {
+                            surface.pixels.as_chunks_mut::<4>().0.fill(enc);
+                        }
                     }
                 }
                 DrawCmd::PushClip(r) => clips.push(sc(*r)),
@@ -274,13 +445,17 @@ impl Renderer for SoftwareRenderer {
                     clips.pop();
                 }
                 DrawCmd::FillRect { rect, color, radius } => {
-                    fill_rounded_rect(surface, sc(*rect), *color, *radius * s, clip);
+                    let enc = surface.encode_color(*color);
+                    fill_rounded_rect(surface, sc(*rect), enc, *radius * s, clip);
                 }
                 DrawCmd::FillGradientRect { rect, start_color, end_color, angle_deg, radius } => {
-                    fill_gradient_rect(surface, sc(*rect), *start_color, *end_color, *angle_deg, *radius * s, clip);
+                    let start = surface.encode_color(*start_color);
+                    let end = surface.encode_color(*end_color);
+                    fill_gradient_rect(surface, sc(*rect), start, end, *angle_deg, *radius * s, clip);
                 }
                 DrawCmd::StrokeRect { rect, color, width, radius } => {
-                    stroke_rounded_rect(surface, sc(*rect), *color, *width * s, *radius * s, clip);
+                    let enc = surface.encode_color(*color);
+                    stroke_rounded_rect(surface, sc(*rect), enc, *width * s, *radius * s, clip);
                 }
                 DrawCmd::BoxShadow { rect, offset_x, offset_y, blur, color, radius } => {
                     let srect = sc(*rect);
@@ -301,6 +476,7 @@ impl Renderer for SoftwareRenderer {
                         }
                         _ => None,
                     });
+                    let enc = surface.encode_color(*color);
                     draw_box_shadow(
                         surface,
                         ShadowSpec {
@@ -308,7 +484,7 @@ impl Renderer for SoftwareRenderer {
                             offset_x: *offset_x * s,
                             offset_y: *offset_y * s,
                             blur: *blur * s,
-                            color: *color,
+                            color: enc,
                             radius: srad,
                             occluder,
                         },
@@ -322,6 +498,26 @@ impl Renderer for SoftwareRenderer {
             }
         }
         Ok(())
+    }
+}
+
+impl Renderer for SoftwareRenderer {
+    type Surface = Framebuffer;
+    type Error = RenderError;
+
+    fn name(&self) -> &'static str {
+        "software"
+    }
+
+    fn create_surface(&mut self, desc: SurfaceDesc) -> Result<Framebuffer, RenderError> {
+        if desc.width == 0 || desc.height == 0 {
+            return Err(RenderError::ZeroSizedSurface);
+        }
+        Ok(Framebuffer::with_scale(desc.width, desc.height, desc.scale))
+    }
+
+    fn submit(&mut self, surface: &mut Framebuffer, commands: &[DrawCmd]) -> Result<(), RenderError> {
+        self.submit_clipped(surface, commands, None)
     }
 }
 
@@ -691,7 +887,7 @@ fn draw_image(
             }
             let sx = (fx as usize).min(src_w - 1);
             let si = (src_row + sx) * 4;
-            let spx = [img.pixels[si], img.pixels[si + 1], img.pixels[si + 2], img.pixels[si + 3]];
+            let spx = fb.encode_color([img.pixels[si], img.pixels[si + 1], img.pixels[si + 2], img.pixels[si + 3]]);
             if spx[3] == 0 {
                 continue;
             }
@@ -733,6 +929,7 @@ fn draw_text(fb: &mut Framebuffer, run: &TextRun, clip: Option<Rect>) {
         .and_then(|c| clip_bounds(fb, c, None))
         .unwrap_or((0, fb.width as i32, 0, fb.height as i32));
     let (ox, oy, color_a) = (run.x * scale, run.y * scale, run.color[3] as u32);
+    let col = fb.encode_color(run.color);
     let fb_w = fb.width as usize;
 
     for g in &shaped.glyphs {
@@ -755,9 +952,9 @@ fn draw_text(fb: &mut Framebuffer, run: &TextRun, clip: Option<Rect>) {
                     }
                     let a = if color_a == 255 { mask as u32 } else { div255(mask as u32 * color_a) as u32 };
                     if a == 255 {
-                        *dpx = [run.color[0], run.color[1], run.color[2], 255];
+                        *dpx = [col[0], col[1], col[2], 255];
                     } else if a > 0 {
-                        blend_pixel_opaque_dst(dpx, run.color, a);
+                        blend_pixel_opaque_dst(dpx, col, a);
                     }
                 }
             } else {
@@ -767,16 +964,16 @@ fn draw_text(fb: &mut Framebuffer, run: &TextRun, clip: Option<Rect>) {
                     }
                     let a = if color_a == 255 { mask as u32 } else { div255(mask as u32 * color_a) as u32 };
                     if a == 255 {
-                        *dpx = [run.color[0], run.color[1], run.color[2], 255];
+                        *dpx = [col[0], col[1], col[2], 255];
                     } else if dpx[3] == 255 {
-                        blend_pixel_opaque_dst(dpx, run.color, a);
+                        blend_pixel_opaque_dst(dpx, col, a);
                     } else if a > 0 {
                         let (sa, da) = (a as f32 / 255.0, dpx[3] as f32 / 255.0);
                         let out_a = sa + da * (1.0 - sa);
                         if out_a > 0.0 {
                             let inv_a = 1.0 - sa;
                             for c in 0..3 {
-                                let out = ((run.color[c] as f32 / 255.0) * sa + (dpx[c] as f32 / 255.0) * da * inv_a) / out_a;
+                                let out = ((col[c] as f32 / 255.0) * sa + (dpx[c] as f32 / 255.0) * da * inv_a) / out_a;
                                 dpx[c] = (out * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                             }
                             dpx[3] = (out_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
@@ -802,7 +999,15 @@ pub fn encode_png(fb: &Framebuffer) -> Vec<u8> {
     let mut raw = Vec::with_capacity((row_len + 1) * fb.height as usize);
     for y in 0..fb.height as usize {
         raw.push(0);
-        raw.extend_from_slice(&fb.pixels[y * row_len..(y + 1) * row_len]);
+        let row = &fb.pixels[y * row_len..(y + 1) * row_len];
+        match fb.format {
+            PixelFormat::Rgba => raw.extend_from_slice(row),
+            PixelFormat::Bgra => {
+                for px in row.as_chunks::<4>().0 {
+                    raw.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+                }
+            }
+        }
     }
     let mut zlib = Vec::with_capacity(raw.len() + raw.len() / 65535 * 5 + 16);
     zlib.extend_from_slice(&[0x78, 0x01]);
@@ -1178,5 +1383,57 @@ mod tests {
         assert!(fb.pixel(58, 28)[2] > fb.pixel(22, 28)[2]);
         assert_eq!(fb.pixel(40, 12), [255, 255, 255, 255]);
         assert!(fb.pixel(40, 48)[0] < 15);
+    }
+
+    #[test]
+    fn bgra_surface_matches_rgba_pixels_and_png() {
+        let mut r = SoftwareRenderer;
+        let cmds = vec![
+            DrawCmd::Clear([15, 23, 42, 255]),
+            DrawCmd::FillRect { rect: Rect { x: 4.0, y: 4.0, w: 24.0, h: 16.0 }, color: [239, 68, 68, 255], radius: 4.0 },
+            DrawCmd::FillGradientRect {
+                rect: Rect { x: 32.0, y: 4.0, w: 24.0, h: 16.0 },
+                start_color: [37, 99, 235, 255],
+                end_color: [16, 185, 129, 255],
+                angle_deg: 90.0,
+                radius: 4.0,
+            },
+        ];
+        let mut rgba = Framebuffer::with_format(64, 24, 1.0, PixelFormat::Rgba);
+        let mut bgra = Framebuffer::with_format(64, 24, 1.0, PixelFormat::Bgra);
+        r.submit(&mut rgba, &cmds).unwrap();
+        r.submit(&mut bgra, &cmds).unwrap();
+        assert_eq!(bgra.pixels[0..4], [42, 23, 15, 255]);
+        assert_eq!(rgba.pixel(10, 10), bgra.pixel(10, 10));
+        assert_eq!(encode_png(&rgba), encode_png(&bgra));
+    }
+
+    #[test]
+    fn dirty_rect_partial_redraw_matches_full_render() {
+        let mut r = SoftwareRenderer;
+        let vp = Rect { x: 0.0, y: 0.0, w: 120.0, h: 80.0 };
+        let prev = vec![
+            DrawCmd::Clear([15, 23, 42, 255]),
+            DrawCmd::FillRect { rect: Rect { x: 8.0, y: 8.0, w: 40.0, h: 20.0 }, color: [37, 99, 235, 255], radius: 4.0 },
+            DrawCmd::FillRect { rect: Rect { x: 60.0, y: 40.0, w: 40.0, h: 20.0 }, color: [51, 65, 85, 255], radius: 4.0 },
+        ];
+        let next = vec![
+            DrawCmd::Clear([15, 23, 42, 255]),
+            DrawCmd::FillRect { rect: Rect { x: 8.0, y: 8.0, w: 40.0, h: 20.0 }, color: [37, 99, 235, 255], radius: 4.0 },
+            DrawCmd::FillRect { rect: Rect { x: 60.0, y: 40.0, w: 40.0, h: 20.0 }, color: [16, 185, 129, 255], radius: 4.0 },
+        ];
+        let dirty = match diff_display_list(&prev, &next, vp) {
+            DirtyRegion::Rect(rect) => rect,
+            other => panic!("expected partial dirty rect, got {other:?}"),
+        };
+        assert!(dirty.x >= 56.0 && dirty.y >= 36.0);
+
+        let mut partial = Framebuffer::with_format(120, 80, 1.0, PixelFormat::Bgra);
+        r.submit(&mut partial, &prev).unwrap();
+        r.submit_clipped(&mut partial, &next, Some(dirty)).unwrap();
+
+        let mut full = Framebuffer::with_format(120, 80, 1.0, PixelFormat::Bgra);
+        r.submit(&mut full, &next).unwrap();
+        assert_eq!(partial.pixels, full.pixels);
     }
 }

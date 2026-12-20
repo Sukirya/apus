@@ -100,6 +100,8 @@ struct TextEngine {
     #[cfg(windows)]
     loaded_bold: bool,
     #[cfg(windows)]
+    loaded_cjk_bold: bool,
+    #[cfg(windows)]
     loaded_mono: bool,
 }
 
@@ -133,17 +135,23 @@ impl TextEngine {
             #[cfg(windows)]
             loaded_bold: loaded == 0,
             #[cfg(windows)]
+            loaded_cjk_bold: loaded == 0,
+            #[cfg(windows)]
             loaded_mono: loaded == 0,
         }
     }
 
-    fn ensure_fonts(&mut self, style: FontStyle) {
+    fn ensure_fonts(&mut self, style: FontStyle, text: &str) {
         #[cfg(windows)]
         {
-            if style.weight == FontWeight::Bold && !self.loaded_bold {
-                self.loaded_bold = true;
-                for path in [r"C:\Windows\Fonts\segoeuib.ttf", r"C:\Windows\Fonts\msyhbd.ttc"] {
-                    let _ = self.font_system.db_mut().load_font_file(path);
+            if style.weight == FontWeight::Bold {
+                if !self.loaded_bold {
+                    self.loaded_bold = true;
+                    let _ = self.font_system.db_mut().load_font_file(r"C:\Windows\Fonts\segoeuib.ttf");
+                }
+                if !self.loaded_cjk_bold && !text.is_ascii() {
+                    self.loaded_cjk_bold = true;
+                    let _ = self.font_system.db_mut().load_font_file(r"C:\Windows\Fonts\msyhbd.ttc");
                 }
             }
             if style.family == FontFamily::Monospace && !self.loaded_mono {
@@ -154,7 +162,7 @@ impl TextEngine {
             }
         }
         #[cfg(not(windows))]
-        let _ = style;
+        let _ = (style, text);
     }
 
     fn rasterize(&mut self, cache_key: CacheKey) -> Option<&CachedBitmap> {
@@ -275,7 +283,7 @@ pub fn measure_text_styled(
         {
             return *hit;
         }
-        eng.ensure_fonts(style);
+        eng.ensure_fonts(style, text);
         let buffer = layout_buffer(&mut eng.font_system, text, fs, max_width, TextAlign::Start, style);
         let mut width = 0.0f32;
         let mut lines = 0usize;
@@ -353,7 +361,7 @@ pub fn shape_text_styled(
             return Arc::clone(hit);
         }
 
-        eng.ensure_fonts(style);
+        eng.ensure_fonts(style, text);
         let buffer = layout_buffer(&mut eng.font_system, text, fs, max_width, align, style);
         let mut width = 0.0f32;
         let mut line_count = 0usize;

@@ -29,14 +29,14 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetWindowLongPtrW, KillTimer, LoadCursorW, PeekMessageW, PostQuitMessage, RegisterClassExW,
-    SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW, IDC_HAND, IDC_IBEAM, MSG,
-    PM_REMOVE, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_CHAR, WM_CLOSE, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW,
-    WS_OVERLAPPEDWINDOW,
+    GetWindowLongPtrW, KillTimer, LoadCursorW, PeekMessageW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW, IDC_HAND,
+    IDC_IBEAM, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_APP, WM_CHAR,
+    WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_TIMER,
+    WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::{
@@ -47,6 +47,7 @@ use crate::{
 const CF_UNICODETEXT: u32 = 13;
 const ANIM_TIMER_ID: usize = 1;
 const JS_TIMER_ID: usize = 2;
+const WM_APP_WAKE: u32 = WM_APP + 1;
 
 static REGISTER_CLASS: Once = Once::new();
 const CLASS_NAME: &[u16] = &[
@@ -112,6 +113,22 @@ struct WindowState {
     exited: Cell<bool>,
 }
 
+#[derive(Clone)]
+pub struct WindowWaker {
+    hwnd: isize,
+}
+
+impl WindowWaker {
+    pub fn wake(&self) {
+        if self.hwnd != 0 {
+            // SAFETY: `PostMessageW` is thread-safe and ignores stale/destroyed HWNDs harmlessly.
+            unsafe {
+                PostMessageW(self.hwnd as HWND, WM_APP_WAKE, 0, 0);
+            }
+        }
+    }
+}
+
 pub struct WindowHandle {
     hinstance: HINSTANCE,
     hwnd: HWND,
@@ -119,7 +136,6 @@ pub struct WindowHandle {
     scale: Cell<ScaleFactor>,
     cursor: Cell<CursorKind>,
     anim_timer_active: Cell<bool>,
-    bgra_scratch: RefCell<Vec<u8>>,
 }
 
 impl WindowHandle {
@@ -176,19 +192,24 @@ impl WindowHandle {
         }
     }
 
-    pub fn present_rgba(&self, width: u32, height: u32, rgba: &[u8]) {
+    pub fn waker(&self) -> WindowWaker {
+        WindowWaker { hwnd: self.hwnd as isize }
+    }
+
+    pub fn present_bgra(&self, width: u32, height: u32, bgra: &[u8]) {
+        self.present_bgra_rect(width, height, bgra, (0, 0, width as i32, height as i32));
+    }
+
+    pub fn present_bgra_rect(
+        &self,
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+        dirty: (i32, i32, i32, i32),
+    ) {
         let expected = (width as usize) * (height as usize) * 4;
-        if width == 0 || height == 0 || rgba.len() < expected {
+        if width == 0 || height == 0 || bgra.len() < expected {
             return;
-        }
-        let mut bgra = self.bgra_scratch.borrow_mut();
-        bgra.clear();
-        let cap = bgra.capacity();
-        if cap < expected {
-            bgra.reserve(expected - cap);
-        }
-        for px in rgba[..expected].as_chunks::<4>().0 {
-            bgra.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
         }
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -209,25 +230,53 @@ impl WindowHandle {
         let client = self.physical.get();
         let dst_w = client.width.max(1) as i32;
         let dst_h = client.height.max(1) as i32;
+        let (dx, dy, dw, dh) = dirty;
+        let same_size = dst_w == width as i32 && dst_h == height as i32;
         // SAFETY: `self.hwnd` is live; `bgra` has `width * height * 4` bytes matching `bmi`.
         unsafe {
             let hdc = GetDC(self.hwnd);
             if !hdc.is_null() {
-                StretchDIBits(
-                    hdc,
-                    0,
-                    0,
-                    dst_w,
-                    dst_h,
-                    0,
-                    0,
-                    width as i32,
-                    height as i32,
-                    bgra.as_ptr() as *const core::ffi::c_void,
-                    &bmi,
-                    DIB_RGB_COLORS,
-                    SRCCOPY,
-                );
+                if same_size && dw > 0 && dh > 0 && (dw < dst_w || dh < dst_h) {
+                    let x = dx.clamp(0, dst_w);
+                    let y = dy.clamp(0, dst_h);
+                    let w = dw.min(dst_w - x);
+                    let h = dh.min(dst_h - y);
+                    if w > 0 && h > 0 {
+                        // Win32 StretchDIBits measures ySrc from the bottom of the DIB even when biHeight < 0.
+                        let y_src = height as i32 - (y + h);
+                        StretchDIBits(
+                            hdc,
+                            x,
+                            y,
+                            w,
+                            h,
+                            x,
+                            y_src,
+                            w,
+                            h,
+                            bgra.as_ptr() as *const core::ffi::c_void,
+                            &bmi,
+                            DIB_RGB_COLORS,
+                            SRCCOPY,
+                        );
+                    }
+                } else {
+                    StretchDIBits(
+                        hdc,
+                        0,
+                        0,
+                        dst_w,
+                        dst_h,
+                        0,
+                        0,
+                        width as i32,
+                        height as i32,
+                        bgra.as_ptr() as *const core::ffi::c_void,
+                        &bmi,
+                        DIB_RGB_COLORS,
+                        SRCCOPY,
+                    );
+                }
                 ReleaseDC(self.hwnd, hdc);
             }
         }
@@ -436,7 +485,6 @@ impl Window {
                 scale: Cell::new(scale),
                 cursor: Cell::new(CursorKind::Default),
                 anim_timer_active: Cell::new(false),
-                bgra_scratch: RefCell::new(Vec::new()),
             },
             callback: RefCell::new(None),
             callback_invoke: Cell::new(None),
@@ -469,6 +517,10 @@ impl Window {
 
     pub fn request_redraw(&self) {
         self.state.handle.request_redraw();
+    }
+
+    pub fn waker(&self) -> WindowWaker {
+        self.state.handle.waker()
     }
 
     pub fn set_client_size(&self, logical_width: u32, logical_height: u32) {
@@ -648,6 +700,10 @@ unsafe extern "system" fn wnd_proc(
 
     match msg {
         WM_ERASEBKGND => 1,
+        WM_APP_WAKE => {
+            dispatch_event(state, WindowEvent::TimerTick);
+            0
+        }
         WM_TIMER => {
             if wparam == ANIM_TIMER_ID {
                 state.handle.request_redraw();
