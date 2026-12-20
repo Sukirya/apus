@@ -8,7 +8,7 @@ Run before declaring any Apus change complete:
 
 ```bash
 node scripts/check.mjs           # arch layering, deps allowlist, cargo test, clippy -D warnings
-node scripts/check.mjs --smoke   # also verifies TSX -> IR -> layout -> software render -> PNG
+node scripts/check.mjs --smoke   # also verifies TSX -> QuickJS-NG -> layout -> software render -> PNG
 ```
 
 ## Directory README contract
@@ -36,6 +36,6 @@ Delete everything else (narration, banners, commented-out code, workaround justi
 
 - `apus-gpu` Vulkan backend creates surfaces from raw handles via `cfg(windows)` and `cfg(android)`. Never depend on `apus-platform`.
 - Shaders compile to SPIR-V on the Rust side (no external `glslc` or `dxc`).
-- `apus-ir` and `apus-render` carry no browser, DOM, or CSS-engine semantics. `apus-render` consumes `RenderScene` and `DisplayList` only.
+- `apus-render` carries no browser, DOM, or CSS-engine semantics and consumes `DrawCmd` only.
 - Text offsets are UTF-8 bytes internally and UTF-16 at the TS boundary. Grapheme cluster snapping lives in text and edit core.
 - Throwaway prototypes go in `../tmp/spike-<topic>/`, never inside `crates/` or `packages/`.

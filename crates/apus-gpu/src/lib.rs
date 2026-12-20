@@ -1,3 +1,4 @@
+#[cfg(feature = "vulkan")]
 pub mod vulkan;
 
 pub type Color = [u8; 4];
@@ -63,12 +64,36 @@ pub enum TextAlign {
     End,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FontFamily {
+    #[default]
+    SansSerif,
+    Monospace,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FontWeight {
+    #[default]
+    Normal,
+    Bold,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ObjectFit {
+    #[default]
+    Cover,
+    Contain,
+    Fill,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextRun {
     pub x: f32,
     pub y: f32,
-    pub text: String,
+    pub text: std::sync::Arc<str>,
     pub font_size: f32,
+    pub font_family: FontFamily,
+    pub font_weight: FontWeight,
     pub color: Color,
     pub max_width: Option<f32>,
     pub align: TextAlign,
@@ -104,6 +129,13 @@ pub enum DrawCmd {
         blur: f32,
         color: Color,
         radius: f32,
+    },
+    Image {
+        rect: Rect,
+        src: std::sync::Arc<str>,
+        radius: f32,
+        object_fit: ObjectFit,
+        opacity: f32,
     },
     Text(TextRun),
 }

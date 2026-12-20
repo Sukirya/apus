@@ -10,26 +10,23 @@ const APUS_ROOT = resolve(SCRIPT_DIR, "..");
 const ALLOWED_INTERNAL_DEPS = {
   "apus-gpu": [],
   "apus-text": [],
-  "apus-ir": [],
   "apus-style": [],
   "apus-layout": ["apus-style", "apus-text"],
   "apus-render": ["apus-gpu", "apus-text"],
-  "apus-anim": ["apus-gpu", "apus-text", "apus-ir"],
+  "apus-anim": [],
   "apus-runtime": [
     "apus-gpu",
     "apus-text",
-    "apus-ir",
     "apus-style",
     "apus-layout",
     "apus-render",
     "apus-anim",
   ],
-  "apus-js": ["apus-gpu", "apus-text", "apus-ir", "apus-runtime"],
-  "apus-platform": ["apus-gpu", "apus-text", "apus-ir"],
+  "apus-js": ["apus-gpu", "apus-text", "apus-runtime"],
+  "apus-platform": ["apus-gpu", "apus-text"],
   "apus-cli": [
     "apus-gpu",
     "apus-text",
-    "apus-ir",
     "apus-style",
     "apus-layout",
     "apus-render",
@@ -160,13 +157,13 @@ function checkArchAndDeps() {
 function runSmoke() {
   const outDir = join(APUS_ROOT, "target", "verify", "smoke");
   mkdirSync(outDir, { recursive: true });
-  const irOut = join(outDir, "hello-chat.ir.json");
-  const pngOut = join(outDir, "hello-chat.png");
+  const jsOut = join(outDir, "chat.js");
+  const pngOut = join(outDir, "chat.png");
 
   run("node", [
-    join("packages", "apus-compiler", "src", "spike.mjs"),
-    join("examples", "hello-chat.tsx"),
-    irOut,
+    join("packages", "apus-compiler", "src", "cli.mjs"),
+    join("examples", "chat.tsx"),
+    jsOut,
   ]);
 
   run("cargo", [
@@ -175,12 +172,12 @@ function runSmoke() {
     "-p",
     "apus-cli",
     "--",
-    "render-headless",
-    irOut,
+    "render-js",
+    jsOut,
     "--width",
-    "400",
+    "760",
     "--height",
-    "300",
+    "500",
     "--out",
     pngOut,
     "--stats",
@@ -194,8 +191,8 @@ function runSmoke() {
   }
   const width = bytes.readUInt32BE(16);
   const height = bytes.readUInt32BE(20);
-  if (width !== 400 || height !== 300) {
-    throw new Error(`Smoke PNG dimensions ${width}x${height}, expected 400x300`);
+  if (width !== 760 || height !== 500) {
+    throw new Error(`Smoke PNG dimensions ${width}x${height}, expected 760x500`);
   }
   const size = statSync(pngOut).size;
   console.log(`[ok] smoke pipeline passed (${pngOut}, ${width}x${height}, ${size} bytes)`);
@@ -224,7 +221,7 @@ function runSelfTest() {
   }
 
   const unlistedDepViolation = validateCargoGraph(
-    [{ name: "apus-ir", dependencies: [{ name: "serde", kind: null }] }],
+    [{ name: "apus-style", dependencies: [{ name: "serde", kind: null }] }],
     fakeWorkspace,
     emptyAllow
   );

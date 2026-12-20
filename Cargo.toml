@@ -3,7 +3,6 @@ resolver = "2"
 members = [
     "crates/apus-gpu",
     "crates/apus-text",
-    "crates/apus-ir",
     "crates/apus-style",
     "crates/apus-layout",
     "crates/apus-render",
@@ -19,8 +18,11 @@ version = "0.0.0"
 edition = "2021"
 
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+[profile.release.package.apus-render]
+opt-level = 3

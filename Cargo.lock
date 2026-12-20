@@ -11,13 +11,10 @@ name = "apus-cli"
 version = "0.0.0"
 dependencies = [
  "apus-gpu",
- "apus-ir",
  "apus-js",
- "apus-layout",
  "apus-platform",
  "apus-render",
  "apus-runtime",
- "apus-style",
 ]
 
 [[package]]
@@ -27,10 +24,6 @@ dependencies = [
  "ash",
  "naga",
 ]
-
-[[package]]
-name = "apus-ir"
-version = "0.0.0"
 
 [[package]]
 name = "apus-js"
@@ -68,6 +61,7 @@ dependencies = [
 name = "apus-runtime"
 version = "0.0.0"
 dependencies = [
+ "apus-anim",
  "apus-gpu",
  "apus-layout",
  "apus-style",

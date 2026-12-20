@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use apus_style::{AlignItems, Display, FlexDirection, JustifyContent, Overflow, Position, Style};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -37,10 +39,10 @@ pub enum LayoutKind {
 
 #[derive(Clone, Debug)]
 pub struct LayoutNode {
-    pub id: String,
+    pub id: u32,
     pub kind: LayoutKind,
     pub style: Style,
-    pub text: Option<String>,
+    pub text: Option<Arc<str>>,
     pub scroll_y: f32,
     pub children: Vec<LayoutNode>,
 }
@@ -52,25 +54,25 @@ pub struct LayoutTree {
 
 #[derive(Clone, Debug)]
 pub struct LayoutBox {
-    pub id: String,
+    pub id: u32,
     pub kind: LayoutKind,
     pub rect: Rect,
     pub content_height: f32,
     pub clip: Option<Rect>,
     pub style: Style,
-    pub text: Option<String>,
+    pub text: Option<Arc<str>>,
     pub children: Vec<LayoutBox>,
 }
 
 #[derive(Clone, Debug)]
 pub struct FlatNode {
-    pub id: String,
+    pub id: u32,
     pub kind: LayoutKind,
     pub rect: Rect,
     pub content_height: f32,
     pub clip: Option<Rect>,
     pub style: Style,
-    pub text: Option<String>,
+    pub text: Option<Arc<str>>,
 }
 
 #[derive(Clone, Debug)]
@@ -83,7 +85,7 @@ impl LayoutResult {
     fn flatten(root: &LayoutBox) -> Vec<FlatNode> {
         fn walk(b: &LayoutBox, out: &mut Vec<FlatNode>) {
             out.push(FlatNode {
-                id: b.id.clone(),
+                id: b.id,
                 kind: b.kind,
                 rect: b.rect,
                 content_height: b.content_height,
@@ -134,9 +136,20 @@ fn measure(node: &LayoutNode, avail_w: f32) -> (f32, f32) {
         LayoutKind::Text => {
             let text = node.text.as_deref().unwrap_or("");
             let fs = font_size(style);
+            let font_style = apus_text::FontStyle {
+                family: match style.font_family {
+                    apus_style::FontFamily::SansSerif => apus_text::FontFamily::SansSerif,
+                    apus_style::FontFamily::Monospace => apus_text::FontFamily::Monospace,
+                },
+                weight: match style.font_weight {
+                    apus_style::FontWeight::Normal => apus_text::FontWeight::Normal,
+                    apus_style::FontWeight::Bold => apus_text::FontWeight::Bold,
+                },
+            };
             let explicit_w = style.width.and_then(|d| d.px());
             let inner_w = (explicit_w.unwrap_or(avail_w) - pad.horizontal()).max(0.0);
-            let (measured_w, content_h) = apus_text::measure_text(text, fs, Some(inner_w));
+            let (measured_w, content_h) =
+                apus_text::measure_text_styled(text, fs, Some(inner_w), font_style);
             let content_w = if explicit_w.is_some() {
                 inner_w
             } else {
@@ -227,7 +240,7 @@ fn arrange(
     let pad = style.padding;
     let rect = Rect { x, y, w, h };
     let mut out = LayoutBox {
-        id: node.id.clone(),
+        id: node.id,
         kind: node.kind,
         rect,
         content_height: h,
@@ -430,9 +443,9 @@ fn arrange(
 mod tests {
     use super::*;
 
-    fn view(id: &str, style: Style, children: Vec<LayoutNode>) -> LayoutNode {
+    fn view(id: u32, style: Style, children: Vec<LayoutNode>) -> LayoutNode {
         LayoutNode {
-            id: id.into(),
+            id,
             kind: LayoutKind::View,
             style,
             text: None,
@@ -441,12 +454,12 @@ mod tests {
         }
     }
 
-    fn text(id: &str, content: &str, style: Style) -> LayoutNode {
+    fn text(id: u32, content: &str, style: Style) -> LayoutNode {
         LayoutNode {
-            id: id.into(),
+            id,
             kind: LayoutKind::Text,
             style,
-            text: Some(content.into()),
+            text: Some(Arc::from(content)),
             scroll_y: 0.0,
             children: Vec::new(),
         }
@@ -460,53 +473,30 @@ mod tests {
         s
     }
 
-    fn find<'a>(res: &'a LayoutResult, id: &str) -> &'a FlatNode {
+    fn find(res: &LayoutResult, id: u32) -> &FlatNode {
         res.flat.iter().find(|n| n.id == id).unwrap()
     }
 
     #[test]
     fn column_layout_with_centering_and_gap() {
         let root = view(
-            "root",
-            styled(&[
-                ("padding", "20px"),
-                ("gap", "12px"),
-                ("align-items", "center"),
-            ]),
+            1,
+            styled(&[("padding", "20px"), ("gap", "12px"), ("align-items", "center")]),
             vec![view(
-                "card",
+                2,
                 styled(&[("padding", "16px"), ("gap", "8px"), ("width", "300px")]),
                 vec![
-                    text("title", "Apus", styled(&[("font-size", "24px")])),
-                    text(
-                        "msg",
-                        "Hello from the headless renderer",
-                        styled(&[("font-size", "16px")]),
-                    ),
+                    text(3, "Apus", styled(&[("font-size", "24px")])),
+                    text(4, "Hello from the headless renderer", styled(&[("font-size", "16px")])),
                 ],
             )],
         );
         let res = layout(&LayoutTree { root }, 400.0, 300.0);
-        assert_eq!(
-            find(&res, "root").rect,
-            Rect {
-                x: 0.0,
-                y: 0.0,
-                w: 400.0,
-                h: 300.0
-            }
-        );
-
-        let card = find(&res, "card");
-        assert_eq!(card.rect.x, 50.0);
-        assert_eq!(card.rect.w, 300.0);
-        assert_eq!(card.rect.y, 20.0);
-
-        let title = find(&res, "title");
-        let msg = find(&res, "msg");
-        assert_eq!(title.rect.x, 66.0);
-        assert_eq!(title.rect.w, 268.0);
-        assert_eq!(title.rect.h, apus_text::line_height(24.0));
+        assert_eq!(find(&res, 1).rect, Rect { x: 0.0, y: 0.0, w: 400.0, h: 300.0 });
+        let card = find(&res, 2);
+        assert_eq!((card.rect.x, card.rect.w, card.rect.y), (50.0, 300.0, 20.0));
+        let (title, msg) = (find(&res, 3), find(&res, 4));
+        assert_eq!((title.rect.x, title.rect.w, title.rect.h), (66.0, 268.0, apus_text::line_height(24.0)));
         assert!(msg.rect.h >= apus_text::line_height(16.0));
         assert_eq!(msg.rect.y, title.rect.bottom() + 8.0);
         assert_eq!(card.rect.h, 32.0 + title.rect.h + 8.0 + msg.rect.h);
@@ -515,115 +505,57 @@ mod tests {
     #[test]
     fn row_layout_and_flex_grow() {
         let root = view(
-            "root",
-            styled(&[
-                ("flex-direction", "row"),
-                ("padding", "10px"),
-                ("gap", "10px"),
-                ("align-items", "center"),
-            ]),
+            1,
+            styled(&[("flex-direction", "row"), ("padding", "10px"), ("gap", "10px"), ("align-items", "center")]),
             vec![
-                view(
-                    "a",
-                    styled(&[("width", "100px"), ("height", "40px")]),
-                    vec![],
-                ),
-                view(
-                    "b",
-                    styled(&[("height", "20px"), ("flex-grow", "1")]),
-                    vec![],
-                ),
+                view(2, styled(&[("width", "100px"), ("height", "40px")]), vec![]),
+                view(3, styled(&[("height", "20px"), ("flex-grow", "1")]), vec![]),
             ],
         );
         let res = layout(&LayoutTree { root }, 300.0, 100.0);
-        let a = find(&res, "a");
-        let b = find(&res, "b");
-        assert_eq!(
-            a.rect,
-            Rect {
-                x: 10.0,
-                y: 30.0,
-                w: 100.0,
-                h: 40.0
-            }
-        );
-        assert_eq!(b.rect.x, 120.0);
-        assert_eq!(b.rect.w, 170.0);
-        assert_eq!(b.rect.y, 40.0);
-        assert_eq!(b.rect.h, 20.0);
+        assert_eq!(find(&res, 2).rect, Rect { x: 10.0, y: 30.0, w: 100.0, h: 40.0 });
+        assert_eq!(find(&res, 3).rect, Rect { x: 120.0, y: 40.0, w: 170.0, h: 20.0 });
     }
 
     #[test]
     fn padding_edges_shorthand() {
         let mut s = Style::default();
         s.set("padding", "3px 5px").unwrap();
-        assert_eq!(s.padding.horizontal(), 10.0);
-        assert_eq!(s.padding.vertical(), 6.0);
+        assert_eq!((s.padding.horizontal(), s.padding.vertical()), (10.0, 6.0));
     }
 
     #[test]
     fn overlay_positions_above_flow_without_affecting_siblings() {
         let root = view(
-            "root",
+            1,
             styled(&[("padding", "10px"), ("gap", "10px")]),
             vec![
-                view(
-                    "modal",
-                    styled(&[
-                        ("position", "absolute"),
-                        ("top", "20px"),
-                        ("right", "15px"),
-                        ("width", "100px"),
-                        ("height", "50px"),
-                    ]),
-                    vec![],
-                ),
-                view("a", styled(&[("height", "30px")]), vec![]),
-                view("b", styled(&[("height", "30px")]), vec![]),
+                view(2, styled(&[("position", "absolute"), ("top", "20px"), ("right", "15px"), ("width", "100px"), ("height", "50px")]), vec![]),
+                view(3, styled(&[("height", "30px")]), vec![]),
+                view(4, styled(&[("height", "30px")]), vec![]),
             ],
         );
         let res = layout(&LayoutTree { root }, 300.0, 200.0);
-        assert_eq!(find(&res, "a").rect.y, 10.0);
-        assert_eq!(find(&res, "b").rect.y, 50.0);
-        assert_eq!(
-            find(&res, "modal").rect,
-            Rect {
-                x: 185.0,
-                y: 20.0,
-                w: 100.0,
-                h: 50.0,
-            }
-        );
-        assert_eq!(res.flat.last().unwrap().id, "modal");
+        assert_eq!((find(&res, 3).rect.y, find(&res, 4).rect.y), (10.0, 50.0));
+        assert_eq!(find(&res, 2).rect, Rect { x: 185.0, y: 20.0, w: 100.0, h: 50.0 });
+        assert_eq!(res.flat.last().unwrap().id, 2);
     }
 
     #[test]
     fn scroll_container_shifts_children_and_sets_clip() {
         let mut scroller = view(
-            "scroll",
+            1,
             styled(&[("overflow", "scroll"), ("height", "100px"), ("gap", "10px")]),
             vec![
-                view("i1", styled(&[("height", "60px")]), vec![]),
-                view("i2", styled(&[("height", "60px")]), vec![]),
-                view("i3", styled(&[("height", "60px")]), vec![]),
+                view(2, styled(&[("height", "60px")]), vec![]),
+                view(3, styled(&[("height", "60px")]), vec![]),
+                view(4, styled(&[("height", "60px")]), vec![]),
             ],
         );
         scroller.scroll_y = 40.0;
         let res = layout(&LayoutTree { root: scroller }, 200.0, 100.0);
-        let s = find(&res, "scroll");
-        assert_eq!(s.content_height, 200.0);
-        let i1 = find(&res, "i1");
-        let i2 = find(&res, "i2");
-        assert_eq!(i1.rect.y, -40.0);
-        assert_eq!(i2.rect.y, 30.0);
-        assert_eq!(
-            i2.clip,
-            Some(Rect {
-                x: 0.0,
-                y: 0.0,
-                w: 200.0,
-                h: 100.0,
-            })
-        );
+        assert_eq!(find(&res, 1).content_height, 200.0);
+        assert_eq!((find(&res, 2).rect.y, find(&res, 3).rect.y), (-40.0, 30.0));
+        assert_eq!(find(&res, 3).clip, Some(Rect { x: 0.0, y: 0.0, w: 200.0, h: 100.0 }));
     }
 }

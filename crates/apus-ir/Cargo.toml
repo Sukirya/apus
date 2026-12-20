@@ -1,7 +1,0 @@
-[package]
-name = "apus-ir"
-version.workspace = true
-edition.workspace = true
-description = "Apus UI IR data types, serialization, and versioning"
-
-[dependencies]

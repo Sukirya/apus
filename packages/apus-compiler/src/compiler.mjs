@@ -1,6 +1,6 @@
 import ts from "typescript";
 
-const INTRINSICS = new Set(["view", "text", "input"]);
+const INTRINSICS = new Set(["view", "text", "input", "image", "img"]);
 
 function isStaticExpr(expr) {
   return (
@@ -100,7 +100,10 @@ function buildPropsObject(factory, attributes, visit, tag) {
     } else if (ts.isJsxExpression(attr.initializer) && attr.initializer.expression) {
       const inner = visit(attr.initializer.expression);
       const wrapReactiveProp =
-        (isIntrinsic && (name === "style" || (tag === "input" && name === "value"))) ||
+        (isIntrinsic &&
+          (name === "style" ||
+            (tag === "input" && name === "value") ||
+            ((tag === "image" || tag === "img") && name === "src"))) ||
         (tag === "Show" && (name === "when" || name === "fallback")) ||
         (tag === "For" && name === "each");
       if (wrapReactiveProp && !isStaticExpr(inner) && !ts.isArrowFunction(inner)) {
@@ -124,6 +127,7 @@ function createApusTransformer(options) {
       let usedView = false;
       let usedText = false;
       let usedInput = false;
+      let usedImage = false;
       let defaultExportName = null;
 
       function transformChildren(children, visit) {
@@ -172,6 +176,16 @@ function createApusTransformer(options) {
           const propsObj = buildPropsObject(factory, attributes, visit, tag);
           return factory.createCallExpression(
             factory.createIdentifier("__apus_input"),
+            undefined,
+            [propsObj]
+          );
+        }
+
+        if (tag === "image" || tag === "img") {
+          usedImage = true;
+          const propsObj = buildPropsObject(factory, attributes, visit, tag);
+          return factory.createCallExpression(
+            factory.createIdentifier("__apus_image"),
             undefined,
             [propsObj]
           );
@@ -278,6 +292,15 @@ function createApusTransformer(options) {
             false,
             factory.createIdentifier("input"),
             factory.createIdentifier("__apus_input")
+          )
+        );
+      }
+      if (usedImage) {
+        specifiers.push(
+          factory.createImportSpecifier(
+            false,
+            factory.createIdentifier("image"),
+            factory.createIdentifier("__apus_image")
           )
         );
       }

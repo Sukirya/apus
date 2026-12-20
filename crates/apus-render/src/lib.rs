@@ -1,10 +1,16 @@
+pub mod media;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use apus_gpu::{
-    AlphaAtlas, Color, DrawCmd, GpuFrame, GpuQuad, Rect, Renderer, SurfaceDesc, TextAlign, TextRun,
+    AlphaAtlas, Color, DrawCmd, FontFamily as GpuFontFamily, FontWeight as GpuFontWeight, GpuFrame,
+    GpuQuad, ObjectFit, Rect, Renderer, SurfaceDesc, TextAlign, TextRun,
 };
-use apus_text::{GlyphKey, ShapedText, TextAlign as ShapingAlign};
+use apus_text::{
+    FontFamily as ShapingFamily, FontStyle as ShapingStyle, FontWeight as ShapingWeight, GlyphKey,
+    ShapedText, TextAlign as ShapingAlign,
+};
 
 fn to_shaping_align(align: TextAlign) -> ShapingAlign {
     match align {
@@ -14,12 +20,39 @@ fn to_shaping_align(align: TextAlign) -> ShapingAlign {
     }
 }
 
+fn to_shaping_style(run: &TextRun) -> ShapingStyle {
+    ShapingStyle {
+        family: match run.font_family {
+            GpuFontFamily::SansSerif => ShapingFamily::SansSerif,
+            GpuFontFamily::Monospace => ShapingFamily::Monospace,
+        },
+        weight: match run.font_weight {
+            GpuFontWeight::Normal => ShapingWeight::Normal,
+            GpuFontWeight::Bold => ShapingWeight::Bold,
+        },
+    }
+}
+
+#[inline(always)]
+fn div255(x: u32) -> u8 {
+    ((x + 1 + (x >> 8)) >> 8) as u8
+}
+
+#[inline(always)]
+fn blend_pixel_opaque_dst(px: &mut [u8; 4], color: Color, a: u32) {
+    let inv = 255 - a;
+    px[0] = div255(color[0] as u32 * a + px[0] as u32 * inv);
+    px[1] = div255(color[1] as u32 * a + px[1] as u32 * inv);
+    px[2] = div255(color[2] as u32 * a + px[2] as u32 * inv);
+}
+
 /// RGBA8 (straight alpha) CPU framebuffer.
 #[derive(Clone, Debug)]
 pub struct Framebuffer {
     pub width: u32,
     pub height: u32,
     pub scale: f32,
+    opaque: bool,
     /// `width * height * 4` bytes, row-major, RGBA.
     pub pixels: Vec<u8>,
 }
@@ -34,7 +67,18 @@ impl Framebuffer {
             width,
             height,
             scale: scale.clamp(0.5, 4.0),
+            opaque: false,
             pixels: vec![0; (width as usize) * (height as usize) * 4],
+        }
+    }
+
+    pub fn from_pixels(width: u32, height: u32, scale: f32, pixels: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            scale: scale.clamp(0.5, 4.0),
+            opaque: false,
+            pixels,
         }
     }
 
@@ -46,7 +90,7 @@ impl Framebuffer {
         [self.pixels[i], self.pixels[i + 1], self.pixels[i + 2], self.pixels[i + 3]]
     }
 
-    #[inline]
+    #[inline(always)]
     fn blend_u8(&mut self, x: i32, y: i32, color: Color, alpha: u8) {
         if alpha == 0 || x < 0 || y < 0 || x as u32 >= self.width || y as u32 >= self.height {
             return;
@@ -58,11 +102,8 @@ impl Framebuffer {
         }
         let dst_a = self.pixels[i + 3];
         if dst_a == 255 {
-            let (a, inv) = (alpha as u32, 255 - alpha as u32);
-            for c in 0..3 {
-                self.pixels[i + c] =
-                    ((color[c] as u32 * a + self.pixels[i + c] as u32 * inv + 127) / 255) as u8;
-            }
+            let px: &mut [u8; 4] = (&mut self.pixels[i..i + 4]).try_into().unwrap();
+            blend_pixel_opaque_dst(px, color, alpha as u32);
             return;
         }
         let (sa, da) = (alpha as f32 / 255.0, dst_a as f32 / 255.0);
@@ -79,7 +120,8 @@ impl Framebuffer {
     }
 
     fn fill_span(&mut self, y: i32, x0: i32, x1: i32, color: Color) {
-        if y < 0 || y as u32 >= self.height {
+        let a = color[3];
+        if a == 0 || y < 0 || y as u32 >= self.height {
             return;
         }
         let sx = x0.max(0) as usize;
@@ -87,14 +129,46 @@ impl Framebuffer {
         if sx >= ex {
             return;
         }
-        if color[3] == 255 {
-            let base = (y as usize) * (self.width as usize);
-            for px in self.pixels[(base + sx) * 4..(base + ex) * 4].as_chunks_mut::<4>().0 {
-                *px = color;
+        let base = (y as usize) * (self.width as usize);
+        let span = self.pixels[(base + sx) * 4..(base + ex) * 4].as_chunks_mut::<4>().0;
+        if a == 255 {
+            span.fill(color);
+        } else if self.opaque {
+            let (au, inv) = (a as u32, 255 - a as u32);
+            if color[0] == 0 && color[1] == 0 && color[2] == 0 {
+                for px in span {
+                    px[0] = div255(px[0] as u32 * inv);
+                    px[1] = div255(px[1] as u32 * inv);
+                    px[2] = div255(px[2] as u32 * inv);
+                }
+            } else {
+                let (sr, sg, sb) = (color[0] as u32 * au, color[1] as u32 * au, color[2] as u32 * au);
+                for px in span {
+                    px[0] = div255(sr + px[0] as u32 * inv);
+                    px[1] = div255(sg + px[1] as u32 * inv);
+                    px[2] = div255(sb + px[2] as u32 * inv);
+                }
             }
         } else {
-            for x in sx..ex {
-                self.blend_u8(x as i32, y, color, color[3]);
+            let (au, inv) = (a as u32, 255 - a as u32);
+            let (sr, sg, sb) = (color[0] as u32 * au, color[1] as u32 * au, color[2] as u32 * au);
+            for px in span {
+                if px[3] == 255 {
+                    px[0] = div255(sr + px[0] as u32 * inv);
+                    px[1] = div255(sg + px[1] as u32 * inv);
+                    px[2] = div255(sb + px[2] as u32 * inv);
+                } else {
+                    let (sa, da) = (a as f32 / 255.0, px[3] as f32 / 255.0);
+                    let out_a = sa + da * (1.0 - sa);
+                    if out_a > 0.0 {
+                        let inv_a = 1.0 - sa;
+                        for c in 0..3 {
+                            let out = ((color[c] as f32 / 255.0) * sa + (px[c] as f32 / 255.0) * da * inv_a) / out_a;
+                            px[c] = (out * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                        }
+                        px[3] = (out_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    }
+                }
             }
         }
     }
@@ -137,12 +211,23 @@ impl Renderer for SoftwareRenderer {
         let s = surface.scale;
         let sc = |r: Rect| Rect { x: r.x * s, y: r.y * s, w: r.w * s, h: r.h * s };
         let mut clips: Vec<Rect> = Vec::new();
-        for cmd in commands {
+        for (idx, cmd) in commands.iter().enumerate() {
             let clip = clips.last().copied();
             match cmd {
                 DrawCmd::Clear(color) => {
-                    for px in surface.pixels.as_chunks_mut::<4>().0 {
-                        *px = *color;
+                    surface.opaque = color[3] == 255;
+                    let covered_by_next = matches!(
+                        commands.get(idx + 1),
+                        Some(DrawCmd::FillRect { rect, color: nc, radius })
+                            if nc[3] == 255
+                                && *radius <= 0.0
+                                && rect.x <= 0.0
+                                && rect.y <= 0.0
+                                && rect.right() * s >= surface.width as f32
+                                && rect.bottom() * s >= surface.height as f32
+                    );
+                    if !covered_by_next {
+                        surface.pixels.as_chunks_mut::<4>().0.fill(*color);
                     }
                 }
                 DrawCmd::PushClip(r) => clips.push(sc(*r)),
@@ -159,18 +244,40 @@ impl Renderer for SoftwareRenderer {
                     stroke_rounded_rect(surface, sc(*rect), *color, *width * s, *radius * s, clip);
                 }
                 DrawCmd::BoxShadow { rect, offset_x, offset_y, blur, color, radius } => {
+                    let srect = sc(*rect);
+                    let srad = *radius * s;
+                    let occluder = commands.get(idx + 1).and_then(|next| match next {
+                        DrawCmd::FillRect { rect: nr, color: nc, radius: nrad }
+                            if *nr == *rect && (*nrad - *radius).abs() < 0.01 && nc[3] == 255 =>
+                        {
+                            Some(inner_opaque_box(srect, srad))
+                        }
+                        DrawCmd::FillGradientRect { rect: nr, start_color, end_color, radius: nrad, .. }
+                            if *nr == *rect
+                                && (*nrad - *radius).abs() < 0.01
+                                && start_color[3] == 255
+                                && end_color[3] == 255 =>
+                        {
+                            Some(inner_opaque_box(srect, srad))
+                        }
+                        _ => None,
+                    });
                     draw_box_shadow(
                         surface,
                         ShadowSpec {
-                            rect: sc(*rect),
+                            rect: srect,
                             offset_x: *offset_x * s,
                             offset_y: *offset_y * s,
                             blur: *blur * s,
                             color: *color,
-                            radius: *radius * s,
+                            radius: srad,
+                            occluder,
                         },
                         clip,
                     );
+                }
+                DrawCmd::Image { rect, src, radius, object_fit, opacity } => {
+                    draw_image(surface, sc(*rect), src, *radius * s, *object_fit, *opacity, clip);
                 }
                 DrawCmd::Text(run) => draw_text(surface, run, clip),
             }
@@ -271,11 +378,51 @@ fn fill_gradient_rect(
     let step_x = dx * inv_span;
     let (it, ib) = ((rect.y + g.r).ceil() as i32, (rect.bottom() - g.r).floor() as i32);
     let (il, ir) = ((rect.x + g.r).ceil() as i32, (rect.right() - g.r).floor() as i32);
+    let opaque = start[3] == 255 && end[3] == 255;
+    let w = fb.width as usize;
 
     for y in ys..ye {
         let py = y as f32 + 0.5;
         let flat_y = g.r <= 0.0 || (y >= it && y < ib);
         let mut t = ((xs as f32 + 0.5 - g.cx) * dx + (py - g.cy) * dy) * inv_span + 0.5;
+        if flat_y && opaque {
+            let base = (y as usize) * w;
+            let span = fb.pixels[(base + xs as usize) * 4..(base + xe as usize) * 4].as_chunks_mut::<4>().0;
+            let (dr, dg, db) = (
+                end[0] as f32 - start[0] as f32,
+                end[1] as f32 - start[1] as f32,
+                end[2] as f32 - start[2] as f32,
+            );
+            let t_end = t + step_x * (span.len().saturating_sub(1) as f32);
+            if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&t_end) {
+                let mut r = ((start[0] as f32 + dr * t) * 65536.0 + 32768.0) as i32;
+                let mut g_ch = ((start[1] as f32 + dg * t) * 65536.0 + 32768.0) as i32;
+                let mut b = ((start[2] as f32 + db * t) * 65536.0 + 32768.0) as i32;
+                let (sr, sg, sb) = (
+                    (dr * step_x * 65536.0) as i32,
+                    (dg * step_x * 65536.0) as i32,
+                    (db * step_x * 65536.0) as i32,
+                );
+                for px in span {
+                    *px = [(r >> 16) as u8, (g_ch >> 16) as u8, (b >> 16) as u8, 255];
+                    r += sr;
+                    g_ch += sg;
+                    b += sb;
+                }
+            } else {
+                for px in span {
+                    let u = t.clamp(0.0, 1.0);
+                    *px = [
+                        (start[0] as f32 + dr * u + 0.5) as u8,
+                        (start[1] as f32 + dg * u + 0.5) as u8,
+                        (start[2] as f32 + db * u + 0.5) as u8,
+                        255,
+                    ];
+                    t += step_x;
+                }
+            }
+            continue;
+        }
         for x in xs..xe {
             let cov = if flat_y || (x >= il && x < ir) {
                 1.0
@@ -311,23 +458,55 @@ fn stroke_rounded_rect(fb: &mut Framebuffer, rect: Rect, color: Color, width: f3
     let pad = width + g.r + 1.0;
     let (sx0, sx1) = ((rect.x + pad).ceil() as i32, (rect.right() - pad).floor() as i32);
     let (sy0, sy1) = ((rect.y + pad).ceil() as i32, (rect.bottom() - pad).floor() as i32);
+    let (il, ir) = ((rect.x + g.r).ceil() as i32, (rect.right() - g.r).floor() as i32);
 
     for y in ys..ye {
-        let (py, hollow) = (y as f32 + 0.5, y >= sy0 && y < sy1);
-        let mut x = xs;
-        while x < xe {
-            if hollow && x == sx0 && sx0 < sx1 {
-                x = sx1;
-                continue;
+        let py = y as f32 + 0.5;
+        if y >= sy0 && y < sy1 {
+            let left_end = sx0.min(xe);
+            for x in xs..left_end {
+                let d = ((x as f32 + 0.5 - g.cx).abs() - g.hx + half_w).abs() - half_w;
+                let a = (base_a * (0.5 - d).clamp(0.0, 1.0) + 0.5) as u8;
+                if a > 0 {
+                    fb.blend_u8(x, y, color, a);
+                }
             }
+            let right_start = sx1.max(left_end).max(xs);
+            for x in right_start..xe {
+                let d = ((x as f32 + 0.5 - g.cx).abs() - g.hx + half_w).abs() - half_w;
+                let a = (base_a * (0.5 - d).clamp(0.0, 1.0) + 0.5) as u8;
+                if a > 0 {
+                    fb.blend_u8(x, y, color, a);
+                }
+            }
+            continue;
+        }
+        let (ml, mr) = (xs.max(il), xe.min(ir));
+        if ml < mr {
+            let row_d = ((py - g.cy).abs() - g.hy + half_w).abs() - half_w;
+            let a = (base_a * (0.5 - row_d).clamp(0.0, 1.0) + 0.5) as u8;
+            if a > 0 {
+                fb.fill_span(y, ml, mr, [color[0], color[1], color[2], a]);
+            }
+        }
+        for x in (xs..ml.min(xe)).chain(mr.max(xs)..xe) {
             let ring_d = (g.sdf(x as f32 + 0.5, py) + half_w).abs() - half_w;
             let a = (base_a * (0.5 - ring_d).clamp(0.0, 1.0) + 0.5) as u8;
             if a > 0 {
                 fb.blend_u8(x, y, color, a);
             }
-            x += 1;
         }
     }
+}
+
+fn inner_opaque_box(rect: Rect, radius: f32) -> (i32, i32, i32, i32) {
+    let r = radius.max(0.0).min(rect.w * 0.5).min(rect.h * 0.5);
+    (
+        (rect.x + r).ceil() as i32,
+        (rect.right() - r).floor() as i32,
+        (rect.y + r).ceil() as i32,
+        (rect.bottom() - r).floor() as i32,
+    )
 }
 
 struct ShadowSpec {
@@ -337,6 +516,7 @@ struct ShadowSpec {
     blur: f32,
     color: Color,
     radius: f32,
+    occluder: Option<(i32, i32, i32, i32)>,
 }
 
 fn draw_box_shadow(fb: &mut Framebuffer, s: ShadowSpec, clip: Option<Rect>) {
@@ -361,15 +541,37 @@ fn draw_box_shadow(fb: &mut Framebuffer, s: ShadowSpec, clip: Option<Rect>) {
 
     for y in ys..ye {
         let (py, ml, mr) = (y as f32 + 0.5, fl.clamp(xs, xe), fr.clamp(xs, xe));
+        let flat_y = y >= ft && y < fb_y;
+        let occ = s.occluder.filter(|&(_, _, oy0, oy1)| y >= oy0 && y < oy1);
         if ml < mr {
-            let row_d = if y >= ft && y < fb_y { 0.0 } else { ((py - g.cy).abs() - g.hy).max(0.0) };
+            let row_d = if flat_y { 0.0 } else { ((py - g.cy).abs() - g.hy).max(0.0) };
             let a = alpha_for(row_d);
             if a > 0 {
-                fb.fill_span(y, ml, mr, [s.color[0], s.color[1], s.color[2], a]);
+                let col = [s.color[0], s.color[1], s.color[2], a];
+                if let Some((ox0, ox1, _, _)) = occ {
+                    if ml < ox0 {
+                        fb.fill_span(y, ml, mr.min(ox0), col);
+                    }
+                    if mr > ox1 {
+                        fb.fill_span(y, ml.max(ox1), mr, col);
+                    }
+                } else {
+                    fb.fill_span(y, ml, mr, col);
+                }
             }
         }
         for x in (xs..ml).chain(mr.max(xs)..xe) {
-            let a = alpha_for(g.sdf(x as f32 + 0.5, py));
+            if let Some((ox0, ox1, _, _)) = occ {
+                if x >= ox0 && x < ox1 {
+                    continue;
+                }
+            }
+            let d = if flat_y {
+                ((x as f32 + 0.5 - g.cx).abs() - g.hx).max(0.0)
+            } else {
+                g.sdf(x as f32 + 0.5, py)
+            };
+            let a = alpha_for(d);
             if a > 0 {
                 fb.blend_u8(x, y, s.color, a);
             }
@@ -377,13 +579,122 @@ fn draw_box_shadow(fb: &mut Framebuffer, s: ShadowSpec, clip: Option<Rect>) {
     }
 }
 
+fn draw_image(
+    fb: &mut Framebuffer,
+    rect: Rect,
+    src: &str,
+    radius: f32,
+    fit: ObjectFit,
+    opacity: f32,
+    clip: Option<Rect>,
+) {
+    if rect.w <= 0.0 || rect.h <= 0.0 || opacity <= 0.0 {
+        return;
+    }
+    let Some((xs, xe, ys, ye)) = clip_bounds(fb, rect, clip) else { return };
+    let target_w = rect.w.ceil().max(1.0) as u32;
+    let target_h = rect.h.ceil().max(1.0) as u32;
+    let Some(img) = media::load_image(src, target_w, target_h) else { return };
+    if img.width == 0 || img.height == 0 {
+        return;
+    }
+
+    let (iw, ih) = (img.width as f32, img.height as f32);
+    let (draw_x, draw_y, draw_w, draw_h) = match fit {
+        ObjectFit::Fill => (rect.x, rect.y, rect.w, rect.h),
+        ObjectFit::Contain => {
+            let s = (rect.w / iw).min(rect.h / ih);
+            let (dw, dh) = (iw * s, ih * s);
+            (rect.x + (rect.w - dw) * 0.5, rect.y + (rect.h - dh) * 0.5, dw, dh)
+        }
+        ObjectFit::Cover => {
+            let s = (rect.w / iw).max(rect.h / ih);
+            let (dw, dh) = (iw * s, ih * s);
+            (rect.x + (rect.w - dw) * 0.5, rect.y + (rect.h - dh) * 0.5, dw, dh)
+        }
+    };
+    if draw_w <= 0.0 || draw_h <= 0.0 {
+        return;
+    }
+
+    let g = BoxGeom::new(rect, radius);
+    let (it, ib) = ((rect.y + g.r).ceil() as i32, (rect.bottom() - g.r).floor() as i32);
+    let (il, ir) = ((rect.x + g.r).ceil() as i32, (rect.right() - g.r).floor() as i32);
+    let (inv_dw, inv_dh) = (iw / draw_w, ih / draw_h);
+    let op = opacity.clamp(0.0, 1.0);
+    let (src_w, src_h) = (img.width as usize, img.height as usize);
+    let fb_w = fb.width as usize;
+
+    for y in ys..ye {
+        let py = y as f32 + 0.5;
+        let fy = (py - draw_y) * inv_dh;
+        if fy < 0.0 || fy >= ih {
+            continue;
+        }
+        let sy = (fy as usize).min(src_h - 1);
+        let src_row = sy * src_w;
+        let flat_y = g.r <= 0.0 || (y >= it && y < ib);
+        let dst_row = (y as usize) * fb_w;
+
+        for x in xs..xe {
+            let px = x as f32 + 0.5;
+            let fx = (px - draw_x) * inv_dw;
+            if fx < 0.0 || fx >= iw {
+                continue;
+            }
+            let cov = if flat_y || (x >= il && x < ir) {
+                1.0
+            } else {
+                (0.5 - g.sdf(px, py)).clamp(0.0, 1.0)
+            };
+            if cov <= 0.0 {
+                continue;
+            }
+            let sx = (fx as usize).min(src_w - 1);
+            let si = (src_row + sx) * 4;
+            let spx = [img.pixels[si], img.pixels[si + 1], img.pixels[si + 2], img.pixels[si + 3]];
+            if spx[3] == 0 {
+                continue;
+            }
+            let alpha = if cov >= 0.999 && op >= 0.999 {
+                spx[3]
+            } else {
+                (spx[3] as f32 * cov * op + 0.5) as u8
+            };
+            if alpha == 0 {
+                continue;
+            }
+            let di = (dst_row + x as usize) * 4;
+            if alpha == 255 {
+                fb.pixels[di..di + 4].copy_from_slice(&[spx[0], spx[1], spx[2], 255]);
+            } else if fb.pixels[di + 3] == 255 {
+                let dpx: &mut [u8; 4] = (&mut fb.pixels[di..di + 4]).try_into().unwrap();
+                blend_pixel_opaque_dst(dpx, spx, alpha as u32);
+            } else {
+                fb.blend_u8(x, y, spx, alpha);
+            }
+        }
+    }
+}
+
 fn draw_text(fb: &mut Framebuffer, run: &TextRun, clip: Option<Rect>) {
+    if run.color[3] == 0 || run.text.is_empty() {
+        return;
+    }
     let scale = fb.scale;
-    let shaped = apus_text::shape_text_scaled(&run.text, run.font_size, run.max_width, to_shaping_align(run.align), scale);
+    let shaped = apus_text::shape_text_styled(
+        &run.text,
+        run.font_size,
+        run.max_width,
+        to_shaping_align(run.align),
+        scale,
+        to_shaping_style(run),
+    );
     let (min_x, max_x, min_y, max_y) = clip
         .and_then(|c| clip_bounds(fb, c, None))
         .unwrap_or((0, fb.width as i32, 0, fb.height as i32));
     let (ox, oy, color_a) = (run.x * scale, run.y * scale, run.color[3] as u32);
+    let fb_w = fb.width as usize;
 
     for g in &shaped.glyphs {
         let (bx, by, gw, gh) = ((ox + g.x).round() as i32, (oy + g.y).round() as i32, g.width as i32, g.height as i32);
@@ -394,13 +705,45 @@ fn draw_text(fb: &mut Framebuffer, run: &TextRun, clip: Option<Rect>) {
         let (c0, c1) = ((min_x - bx).max(0) as usize, (max_x - bx).min(gw).max(0) as usize);
         for row in r0..r1 {
             let row_off = row * g.width as usize;
-            for col in c0..c1 {
-                let mask = g.pixels[row_off + col];
-                if mask == 0 {
-                    continue;
+            let dy = (by + row as i32) as usize;
+            let dst_base = dy * fb_w + (bx + c0 as i32) as usize;
+            let dst_span = fb.pixels[dst_base * 4..(dst_base + (c1 - c0)) * 4].as_chunks_mut::<4>().0;
+            let mask_span = &g.pixels[row_off + c0..row_off + c1];
+            if fb.opaque {
+                for (dpx, &mask) in dst_span.iter_mut().zip(mask_span.iter()) {
+                    if mask == 0 {
+                        continue;
+                    }
+                    let a = if color_a == 255 { mask as u32 } else { div255(mask as u32 * color_a) as u32 };
+                    if a == 255 {
+                        *dpx = [run.color[0], run.color[1], run.color[2], 255];
+                    } else if a > 0 {
+                        blend_pixel_opaque_dst(dpx, run.color, a);
+                    }
                 }
-                let a = if color_a == 255 { mask } else { ((mask as u32 * color_a + 127) / 255) as u8 };
-                fb.blend_u8(bx + col as i32, by + row as i32, run.color, a);
+            } else {
+                for (dpx, &mask) in dst_span.iter_mut().zip(mask_span.iter()) {
+                    if mask == 0 {
+                        continue;
+                    }
+                    let a = if color_a == 255 { mask as u32 } else { div255(mask as u32 * color_a) as u32 };
+                    if a == 255 {
+                        *dpx = [run.color[0], run.color[1], run.color[2], 255];
+                    } else if dpx[3] == 255 {
+                        blend_pixel_opaque_dst(dpx, run.color, a);
+                    } else if a > 0 {
+                        let (sa, da) = (a as f32 / 255.0, dpx[3] as f32 / 255.0);
+                        let out_a = sa + da * (1.0 - sa);
+                        if out_a > 0.0 {
+                            let inv_a = 1.0 - sa;
+                            for c in 0..3 {
+                                let out = ((run.color[c] as f32 / 255.0) * sa + (dpx[c] as f32 / 255.0) * da * inv_a) / out_a;
+                                dpx[c] = (out * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                            }
+                            dpx[3] = (out_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                }
             }
         }
     }
@@ -499,68 +842,6 @@ pub fn adler32(data: &[u8]) -> u32 {
     (b << 16) | a
 }
 
-pub struct LayoutView {
-    pub kind: NodeKindView,
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-    pub background: Option<Color>,
-    pub border_radius: f32,
-    pub color: Option<Color>,
-    pub font_size: Option<f32>,
-    pub text_align: TextAlign,
-    pub padding: [f32; 4],
-    pub clip: Option<Rect>,
-    pub text: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NodeKindView {
-    View,
-    Text,
-}
-
-pub fn build_display_list_from_views(views: &[LayoutView], clear: Color) -> Vec<DrawCmd> {
-    let mut cmds = vec![DrawCmd::Clear(clear)];
-    let mut active_clip: Option<Rect> = None;
-    for v in views {
-        if v.clip != active_clip {
-            if active_clip.is_some() {
-                cmds.push(DrawCmd::PopClip);
-            }
-            if let Some(c) = v.clip {
-                cmds.push(DrawCmd::PushClip(c));
-            }
-            active_clip = v.clip;
-        }
-        match v.kind {
-            NodeKindView::View => {
-                if let Some(bg) = v.background {
-                    cmds.push(DrawCmd::FillRect {
-                        rect: Rect { x: v.x, y: v.y, w: v.w, h: v.h },
-                        color: bg,
-                        radius: v.border_radius,
-                    });
-                }
-            }
-            NodeKindView::Text => cmds.push(DrawCmd::Text(TextRun {
-                x: v.x + v.padding[3],
-                y: v.y + v.padding[0],
-                text: v.text.clone().unwrap_or_default(),
-                font_size: v.font_size.unwrap_or(14.0),
-                color: v.color.unwrap_or([17, 24, 39, 255]),
-                max_width: Some((v.w - v.padding[1] - v.padding[3]).max(0.0)),
-                align: v.text_align,
-            })),
-        }
-    }
-    if active_clip.is_some() {
-        cmds.push(DrawCmd::PopClip);
-    }
-    cmds
-}
-
 pub struct GpuScene {
     pub clear: Color,
     pub quads: Vec<GpuQuad>,
@@ -606,7 +887,14 @@ pub fn lower_display_list(commands: &[DrawCmd]) -> GpuScene {
     for cmd in commands {
         match cmd {
             DrawCmd::Text(run) if run.color[3] > 0 => {
-                let shaped = apus_text::shape_text(&run.text, run.font_size, run.max_width, to_shaping_align(run.align));
+                let shaped = apus_text::shape_text_styled(
+                    &run.text,
+                    run.font_size,
+                    run.max_width,
+                    to_shaping_align(run.align),
+                    1.0,
+                    to_shaping_style(run),
+                );
                 est_quads += shaped.glyphs.len();
                 for g in &shaped.glyphs {
                     if let std::collections::hash_map::Entry::Vacant(e) = glyph_map.entry(g.key) {
@@ -736,7 +1024,17 @@ mod tests {
         let mut fb = Framebuffer::new(64, 32);
         draw_text(
             &mut fb,
-            &TextRun { x: 4.0, y: 4.0, text: "A".into(), font_size: 16.0, color: [255, 255, 255, 255], max_width: None, align: TextAlign::Start },
+            &TextRun {
+                x: 4.0,
+                y: 4.0,
+                text: Arc::from("A"),
+                font_size: 16.0,
+                font_family: GpuFontFamily::SansSerif,
+                font_weight: GpuFontWeight::Normal,
+                color: [255, 255, 255, 255],
+                max_width: None,
+                align: TextAlign::Start,
+            },
             None,
         );
         let lit = fb.pixels.as_chunks::<4>().0.iter().filter(|px| px[3] > 0).count();
@@ -786,13 +1084,43 @@ mod tests {
         let cmds = vec![
             DrawCmd::Clear([10, 20, 30, 255]),
             DrawCmd::FillRect { rect: Rect { x: 4.0, y: 4.0, w: 100.0, h: 40.0 }, color: [255, 0, 0, 255], radius: 8.0 },
-            DrawCmd::Text(TextRun { x: 8.0, y: 8.0, text: "AA".into(), font_size: 8.0, color: [255, 255, 255, 255], max_width: None, align: TextAlign::Start }),
+            DrawCmd::Text(TextRun {
+                x: 8.0,
+                y: 8.0,
+                text: Arc::from("AA"),
+                font_size: 8.0,
+                font_family: GpuFontFamily::SansSerif,
+                font_weight: GpuFontWeight::Normal,
+                color: [255, 255, 255, 255],
+                max_width: None,
+                align: TextAlign::Start,
+            }),
         ];
         let scene = lower_display_list(&cmds);
         assert_eq!(scene.clear, [10, 20, 30, 255]);
         assert_eq!(scene.quads.len(), 3);
         assert!(scene.atlas_width > 0 && scene.atlas_height > 0);
         assert!(scene.atlas_pixels.iter().any(|&v| v > 0));
+    }
+
+    #[test]
+    fn renders_svg_image_with_rounded_clip() {
+        let mut r = SoftwareRenderer;
+        let mut fb = r.create_surface(SurfaceDesc { width: 40, height: 40, scale: 1.0 }).unwrap();
+        let svg = r##"data:image/svg+xml,<svg viewBox="0 0 24 24"><rect width="24" height="24" fill="#ef4444"/><circle cx="12" cy="12" r="6" fill="#22c55e"/></svg>"##;
+        let cmds = vec![
+            DrawCmd::Clear([0, 0, 0, 255]),
+            DrawCmd::Image {
+                rect: Rect { x: 4.0, y: 4.0, w: 32.0, h: 32.0 },
+                src: Arc::from(svg),
+                radius: 16.0,
+                object_fit: ObjectFit::Cover,
+                opacity: 1.0,
+            },
+        ];
+        r.submit(&mut fb, &cmds).unwrap();
+        assert_eq!(fb.pixel(20, 20), [34, 197, 94, 255]);
+        assert_eq!(fb.pixel(4, 4), [0, 0, 0, 255]);
     }
 
     #[test]

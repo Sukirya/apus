@@ -298,12 +298,33 @@ export function view(props = {}, ...children) {
   const id = nextNodeId++;
   enqueueOp({ op: "create", id, kind: "view" });
   bindStyle(id, props?.style);
+  if (props?.autoScroll) {
+    enqueueOp({ op: "setAutoScroll", id, enabled: true });
+  }
   bindEvent(id, "click", props?.onClick);
   for (const child of children.flat()) {
     if (typeof child === "number") {
       enqueueOp({ op: "appendChild", parent: id, child });
     }
   }
+  return id;
+}
+
+export function image(props = {}) {
+  const id = nextNodeId++;
+  enqueueOp({ op: "create", id, kind: "image" });
+  bindStyle(id, props?.style);
+  if (props && props.src !== undefined) {
+    if (typeof props.src === "function") {
+      effect(() => {
+        enqueueOp({ op: "setSrc", id, src: String(props.src()) });
+        flushOps();
+      });
+    } else {
+      enqueueOp({ op: "setSrc", id, src: String(props.src) });
+    }
+  }
+  bindEvent(id, "click", props?.onClick);
   return id;
 }
 
@@ -457,6 +478,9 @@ export function input(props = {}) {
   const id = nextNodeId++;
   enqueueOp({ op: "create", id, kind: "input" });
   bindStyle(id, props?.style);
+  if (props?.multiline) {
+    enqueueOp({ op: "setMultiline", id, multiline: true });
+  }
   if (props && props.placeholder !== undefined) {
     enqueueOp({ op: "setPlaceholder", id, text: String(props.placeholder) });
   }

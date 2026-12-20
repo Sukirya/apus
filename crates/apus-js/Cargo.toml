@@ -6,4 +6,4 @@ description = "Apus JavaScript engine integration and host interface"
 
 [dependencies]
 apus-runtime = { path = "../apus-runtime" }
-rquickjs = { version = "0.9", features = ["loader"] }
+rquickjs = { version = "0.9", default-features = false, features = ["loader"] }

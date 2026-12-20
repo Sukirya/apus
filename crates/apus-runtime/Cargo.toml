@@ -5,6 +5,7 @@ edition.workspace = true
 description = "Apus runtime: retained tree, reactive update entry, frame scheduling, events, composition"
 
 [dependencies]
+apus-anim = { path = "../apus-anim" }
 apus-gpu = { path = "../apus-gpu" }
 apus-layout = { path = "../apus-layout" }
 apus-style = { path = "../apus-style" }

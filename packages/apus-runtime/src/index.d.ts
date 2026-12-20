@@ -8,6 +8,13 @@ export type StyleInput = string | Record<string, string | number>;
 
 export interface ViewProps {
   style?: StyleInput | (() => StyleInput);
+  autoScroll?: boolean;
+  onClick?: () => void;
+}
+
+export interface ImageProps {
+  src: string | (() => string);
+  style?: StyleInput | (() => StyleInput);
   onClick?: () => void;
 }
 
@@ -41,11 +48,13 @@ export interface ForProps<T> {
 export interface InputProps {
   value?: string | (() => string);
   placeholder?: string;
+  multiline?: boolean;
   style?: StyleInput | (() => StyleInput);
   onInput?: (value: string) => void;
   onSubmit?: (value: string) => void;
 }
 
+export declare function image(props: ImageProps): number;
 export declare function input(props?: InputProps): number;
 export declare function Show(props: ShowProps): number;
 export declare function For<T>(props: ForProps<T>): number;

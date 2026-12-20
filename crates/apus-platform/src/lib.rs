@@ -49,6 +49,7 @@ pub enum Key {
     Backspace,
     Delete,
     Enter,
+    InsertNewline,
     Left,
     Right,
     Home,
@@ -145,6 +146,8 @@ impl WindowHandle {
     pub fn present_rgba(&self, _width: u32, _height: u32, _rgba: &[u8]) {}
 
     pub fn set_cursor(&self, _cursor: CursorKind) {}
+
+    pub fn set_animation_active(&self, _active: bool) {}
 
     pub fn get_clipboard_text(&self) -> Option<String> {
         None

@@ -4,8 +4,12 @@ version.workspace = true
 edition.workspace = true
 description = "Apus GPU abstraction layer (HAL) and backends"
 
+[features]
+default = ["vulkan"]
+vulkan = ["dep:ash", "dep:naga"]
+
 [dependencies]
-ash = { version = "0.38", default-features = false, features = ["loaded"] }
+ash = { version = "0.38", default-features = false, features = ["loaded"], optional = true }
 
 [build-dependencies]
-naga = { version = "24", default-features = false, features = ["wgsl-in", "spv-out"] }
+naga = { version = "24", default-features = false, features = ["wgsl-in", "spv-out"], optional = true }

@@ -191,6 +191,7 @@ fn parse_ops_array(arr: &Array<'_>) -> Result<Vec<TreeOp>, String> {
                     "view" => NodeKind::View,
                     "text" => NodeKind::Text,
                     "input" => NodeKind::Input,
+                    "image" => NodeKind::Image,
                     other => return Err(format!("unknown node kind `{other}`")),
                 };
                 TreeOp::Create {
@@ -266,6 +267,34 @@ fn parse_ops_array(arr: &Array<'_>) -> Result<Vec<TreeOp>, String> {
                 TreeOp::SetPlaceholder {
                     id: NodeId(id),
                     text,
+                }
+            }
+            "setSrc" => {
+                let id: u32 = obj.get("id").map_err(|e| format!("setSrc.id: {e}"))?;
+                let src: String = obj.get("src").map_err(|e| format!("setSrc.src: {e}"))?;
+                TreeOp::SetSrc {
+                    id: NodeId(id),
+                    src,
+                }
+            }
+            "setMultiline" => {
+                let id: u32 = obj.get("id").map_err(|e| format!("setMultiline.id: {e}"))?;
+                let multiline: bool = obj
+                    .get("multiline")
+                    .map_err(|e| format!("setMultiline.multiline: {e}"))?;
+                TreeOp::SetMultiline {
+                    id: NodeId(id),
+                    multiline,
+                }
+            }
+            "setAutoScroll" => {
+                let id: u32 = obj.get("id").map_err(|e| format!("setAutoScroll.id: {e}"))?;
+                let enabled: bool = obj
+                    .get("enabled")
+                    .map_err(|e| format!("setAutoScroll.enabled: {e}"))?;
+                TreeOp::SetAutoScroll {
+                    id: NodeId(id),
+                    enabled,
                 }
             }
             "setEvent" => {

@@ -144,6 +144,45 @@ pub enum UserSelect {
     Text,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontFamily {
+    SansSerif,
+    Monospace,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontWeight {
+    Normal,
+    Bold,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectFit {
+    Cover,
+    Contain,
+    Fill,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollStick {
+    None,
+    Bottom,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransitionEasing {
+    Linear,
+    EaseIn,
+    EaseOut,
+    EaseInOut,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransitionSpec {
+    pub duration_ms: u32,
+    pub easing: TransitionEasing,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LinearGradient {
     pub angle_deg: f32,
@@ -220,7 +259,12 @@ pub struct Style {
     pub cursor: Cursor,
     pub user_select: UserSelect,
     pub font_size: Option<f32>,
+    pub font_family: FontFamily,
+    pub font_weight: FontWeight,
+    pub object_fit: ObjectFit,
+    pub scroll_stick: ScrollStick,
     pub text_align: TextAlign,
+    pub transition: Option<TransitionSpec>,
     pub flex_grow: f32,
     pub flex_shrink: f32,
     pub position: Position,
@@ -265,7 +309,12 @@ impl Default for Style {
             cursor: Cursor::Auto,
             user_select: UserSelect::None,
             font_size: None,
+            font_family: FontFamily::SansSerif,
+            font_weight: FontWeight::Normal,
+            object_fit: ObjectFit::Cover,
+            scroll_stick: ScrollStick::None,
             text_align: TextAlign::Start,
+            transition: None,
             flex_grow: 0.0,
             flex_shrink: 1.0,
             position: Position::Relative,
@@ -457,6 +506,42 @@ impl Style {
             }
             "opacity" => self.opacity = parse_f32(property, value)?.clamp(0.0, 1.0),
             "font-size" => self.font_size = Some(parse_px(property, value)?),
+            "font-family" => {
+                self.font_family = match value {
+                    "sans-serif" | "sans" | "system-ui" => FontFamily::SansSerif,
+                    "monospace" | "mono" | "code" => FontFamily::Monospace,
+                    _ => return Err(err(property, format!("unsupported font-family `{value}`"))),
+                }
+            }
+            "font-weight" => {
+                self.font_weight = match value {
+                    "normal" | "400" => FontWeight::Normal,
+                    "bold" | "600" | "700" => FontWeight::Bold,
+                    _ => return Err(err(property, format!("unsupported font-weight `{value}`"))),
+                }
+            }
+            "object-fit" => {
+                self.object_fit = match value {
+                    "cover" => ObjectFit::Cover,
+                    "contain" => ObjectFit::Contain,
+                    "fill" => ObjectFit::Fill,
+                    _ => return Err(err(property, format!("unsupported object-fit `{value}`"))),
+                }
+            }
+            "scroll-stick" => {
+                self.scroll_stick = match value {
+                    "none" => ScrollStick::None,
+                    "bottom" => ScrollStick::Bottom,
+                    _ => return Err(err(property, format!("unsupported scroll-stick `{value}`"))),
+                }
+            }
+            "transition" => {
+                self.transition = if value == "none" {
+                    None
+                } else {
+                    Some(parse_transition(property, value)?)
+                };
+            }
             "text-align" => {
                 self.text_align = match value {
                     "left" | "start" => TextAlign::Start,
@@ -520,6 +605,36 @@ fn parse_linear_gradient(value: &str) -> Option<LinearGradient> {
             })
         }
         _ => None,
+    }
+}
+
+fn parse_transition(property: &str, value: &str) -> Result<TransitionSpec, StyleError> {
+    let parts: Vec<&str> = value.split_whitespace().collect();
+    let parse_dur = |s: &str| -> Result<u32, StyleError> {
+        if let Some(ms) = s.strip_suffix("ms") {
+            let v = ms.trim().parse::<f32>().map_err(|_| err(property, format!("invalid duration `{s}`")))?;
+            Ok(v.max(0.0).round() as u32)
+        } else if let Some(sec) = s.strip_suffix('s') {
+            let v = sec.trim().parse::<f32>().map_err(|_| err(property, format!("invalid duration `{s}`")))?;
+            Ok((v.max(0.0) * 1000.0).round() as u32)
+        } else {
+            Err(err(property, format!("invalid duration `{s}`")))
+        }
+    };
+    let parse_ease = |s: &str| -> Result<TransitionEasing, StyleError> {
+        match s {
+            "linear" => Ok(TransitionEasing::Linear),
+            "ease-in" => Ok(TransitionEasing::EaseIn),
+            "ease-out" | "ease" => Ok(TransitionEasing::EaseOut),
+            "ease-in-out" => Ok(TransitionEasing::EaseInOut),
+            _ => Err(err(property, format!("unsupported easing `{s}`"))),
+        }
+    };
+    match parts.as_slice() {
+        [dur] => Ok(TransitionSpec { duration_ms: parse_dur(dur)?, easing: TransitionEasing::EaseOut }),
+        [dur, ease] => Ok(TransitionSpec { duration_ms: parse_dur(dur)?, easing: parse_ease(ease)? }),
+        [_, dur, ease] => Ok(TransitionSpec { duration_ms: parse_dur(dur)?, easing: parse_ease(ease)? }),
+        _ => Err(err(property, format!("invalid transition `{value}`"))),
     }
 }
 

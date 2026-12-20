@@ -22,18 +22,18 @@ Confirms crate layering, dependency allowlist, and toolchain availability before
 
 ## Drive: headless pipeline (available now)
 
-Runs the full structural gate (arch, deps, cargo test, clippy -D warnings) and executes the real `TSX -> IR JSON -> layout -> software raster -> PNG` path:
+Runs the full structural gate (arch, deps, cargo test, clippy -D warnings) and executes the real `TSX -> QuickJS-NG -> layout -> software raster -> PNG` path:
 
 ```bash
 node apus/scripts/check.mjs --smoke
 ```
 
-To drive a custom TSX or IR fixture into an isolated evidence folder:
+To drive a custom TSX fixture into an isolated evidence folder:
 
 ```bash
 mkdir -p apus/target/verify/<run-id>
-node apus/packages/apus-compiler/src/spike.mjs <input.tsx> apus/target/verify/<run-id>/out.ir.json
-cargo run --manifest-path apus/Cargo.toml -p apus-cli -- render-headless apus/target/verify/<run-id>/out.ir.json --width 400 --height 300 --out apus/target/verify/<run-id>/out.png --stats
+node apus/packages/apus-compiler/src/cli.mjs <input.tsx> apus/target/verify/<run-id>/app.js
+cargo run --manifest-path apus/Cargo.toml -p apus-cli -- render-js apus/target/verify/<run-id>/app.js --width 760 --height 500 --out apus/target/verify/<run-id>/out.png --stats
 ```
 
 ## Drive: Vulkan offscreen and Win32 window (available now)
@@ -41,13 +41,7 @@ cargo run --manifest-path apus/Cargo.toml -p apus-cli -- render-headless apus/ta
 Offscreen Vulkan 1.3 render + PNG readback (compare visually against software output):
 
 ```bash
-cargo run --manifest-path apus/Cargo.toml -p apus-cli -- render-headless apus/target/verify/smoke/hello-chat.ir.json --backend vulkan --width 400 --height 300 --out apus/target/verify/vulkan-slice/hello-chat-vulkan.png --stats
-```
-
-Interactive Win32 + Vulkan window preview (resize, DPI, pointer logging, idle-zero-frame):
-
-```bash
-cargo run --manifest-path apus/Cargo.toml -p apus-cli -- preview apus/target/verify/smoke/hello-chat.ir.json --stats
+cargo run --manifest-path apus/Cargo.toml -p apus-cli -- render-js apus/target/verify/smoke/chat.js --backend vulkan --width 760 --height 500 --out apus/target/verify/vulkan-slice/chat-vulkan.png --stats
 ```
 
 Automated Win32 swapchain, resize, and idle-zero-frame check (also runs inside `node apus/scripts/check.mjs`):

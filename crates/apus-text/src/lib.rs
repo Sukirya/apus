@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use cosmic_text::{
     Align, Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent,
-    Wrap,
+    Weight, Wrap,
 };
 
 const MAX_MEASURE_CACHE: usize = 4096;
@@ -18,6 +18,26 @@ pub enum TextAlign {
     Start,
     Center,
     End,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FontFamily {
+    #[default]
+    SansSerif,
+    Monospace,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FontWeight {
+    #[default]
+    Normal,
+    Bold,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FontStyle {
+    pub family: FontFamily,
+    pub weight: FontWeight,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -57,6 +77,7 @@ struct CachedBitmap {
 struct MeasureBucketKey {
     font_size_bits: u32,
     max_width_bits: Option<u32>,
+    style: FontStyle,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -65,6 +86,7 @@ struct ShapeBucketKey {
     max_width_bits: Option<u32>,
     align: TextAlign,
     scale_bits: u32,
+    style: FontStyle,
 }
 
 struct TextEngine {
@@ -75,6 +97,10 @@ struct TextEngine {
     measure_count: usize,
     shape_cache: HashMap<ShapeBucketKey, HashMap<String, Arc<ShapedText>>>,
     shape_count: usize,
+    #[cfg(windows)]
+    loaded_bold: bool,
+    #[cfg(windows)]
+    loaded_mono: bool,
 }
 
 impl TextEngine {
@@ -84,12 +110,7 @@ impl TextEngine {
 
         #[cfg(windows)]
         {
-            const WIN_FONTS: &[&str] = &[
-                r"C:\Windows\Fonts\segoeui.ttf",
-                r"C:\Windows\Fonts\msyh.ttc",
-                r"C:\Windows\Fonts\consola.ttf",
-            ];
-            for path in WIN_FONTS {
+            for path in [r"C:\Windows\Fonts\segoeui.ttf", r"C:\Windows\Fonts\msyh.ttc"] {
                 if db.load_font_file(path).is_ok() {
                     loaded += 1;
                 }
@@ -109,7 +130,31 @@ impl TextEngine {
             measure_count: 0,
             shape_cache: HashMap::new(),
             shape_count: 0,
+            #[cfg(windows)]
+            loaded_bold: loaded == 0,
+            #[cfg(windows)]
+            loaded_mono: loaded == 0,
         }
+    }
+
+    fn ensure_fonts(&mut self, style: FontStyle) {
+        #[cfg(windows)]
+        {
+            if style.weight == FontWeight::Bold && !self.loaded_bold {
+                self.loaded_bold = true;
+                for path in [r"C:\Windows\Fonts\segoeuib.ttf", r"C:\Windows\Fonts\msyhbd.ttc"] {
+                    let _ = self.font_system.db_mut().load_font_file(path);
+                }
+            }
+            if style.family == FontFamily::Monospace && !self.loaded_mono {
+                self.loaded_mono = true;
+                for path in [r"C:\Windows\Fonts\consola.ttf", r"C:\Windows\Fonts\consolab.ttf"] {
+                    let _ = self.font_system.db_mut().load_font_file(path);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = style;
     }
 
     fn rasterize(&mut self, cache_key: CacheKey) -> Option<&CachedBitmap> {
@@ -173,13 +218,22 @@ fn layout_buffer(
     font_size: f32,
     max_width: Option<f32>,
     align: TextAlign,
+    style: FontStyle,
 ) -> Buffer {
     let fs = font_size.max(6.0);
     let lh = line_height(fs);
     let mut buffer = Buffer::new(font_system, Metrics::new(fs, lh));
     buffer.set_wrap(font_system, Wrap::WordOrGlyph);
     buffer.set_size(font_system, max_width.map(|w| w.max(1.0)), None);
-    let attrs = Attrs::new().family(Family::SansSerif);
+    let family = match style.family {
+        FontFamily::SansSerif => Family::SansSerif,
+        FontFamily::Monospace => Family::Monospace,
+    };
+    let weight = match style.weight {
+        FontWeight::Normal => Weight::NORMAL,
+        FontWeight::Bold => Weight::BOLD,
+    };
+    let attrs = Attrs::new().family(family).weight(weight);
     let ct_align = match align {
         TextAlign::Start => Some(Align::Left),
         TextAlign::Center => Some(Align::Center),
@@ -194,6 +248,15 @@ fn layout_buffer(
 }
 
 pub fn measure_text(text: &str, font_size: f32, max_width: Option<f32>) -> (f32, f32) {
+    measure_text_styled(text, font_size, max_width, FontStyle::default())
+}
+
+pub fn measure_text_styled(
+    text: &str,
+    font_size: f32,
+    max_width: Option<f32>,
+    style: FontStyle,
+) -> (f32, f32) {
     let fs = font_size.max(6.0);
     let lh = line_height(fs);
     if text.is_empty() {
@@ -202,6 +265,7 @@ pub fn measure_text(text: &str, font_size: f32, max_width: Option<f32>) -> (f32,
     let bucket_key = MeasureBucketKey {
         font_size_bits: fs.to_bits(),
         max_width_bits: max_width.map(|w| w.max(1.0).round().to_bits()),
+        style,
     };
     with_engine(|eng| {
         if let Some(hit) = eng
@@ -211,7 +275,8 @@ pub fn measure_text(text: &str, font_size: f32, max_width: Option<f32>) -> (f32,
         {
             return *hit;
         }
-        let buffer = layout_buffer(&mut eng.font_system, text, fs, max_width, TextAlign::Start);
+        eng.ensure_fonts(style);
+        let buffer = layout_buffer(&mut eng.font_system, text, fs, max_width, TextAlign::Start, style);
         let mut width = 0.0f32;
         let mut lines = 0usize;
         for run in buffer.layout_runs() {
@@ -238,7 +303,7 @@ pub fn shape_text(
     max_width: Option<f32>,
     align: TextAlign,
 ) -> Arc<ShapedText> {
-    shape_text_scaled(text, font_size, max_width, align, 1.0)
+    shape_text_styled(text, font_size, max_width, align, 1.0, FontStyle::default())
 }
 
 pub fn shape_text_scaled(
@@ -247,6 +312,17 @@ pub fn shape_text_scaled(
     max_width: Option<f32>,
     align: TextAlign,
     scale: f32,
+) -> Arc<ShapedText> {
+    shape_text_styled(text, font_size, max_width, align, scale, FontStyle::default())
+}
+
+pub fn shape_text_styled(
+    text: &str,
+    font_size: f32,
+    max_width: Option<f32>,
+    align: TextAlign,
+    scale: f32,
+    style: FontStyle,
 ) -> Arc<ShapedText> {
     let fs = font_size.max(6.0);
     let lh = line_height(fs);
@@ -265,6 +341,7 @@ pub fn shape_text_scaled(
         max_width_bits: max_width.map(|w| w.max(1.0).round().to_bits()),
         align,
         scale_bits: scale.to_bits(),
+        style,
     };
 
     with_engine(|eng| {
@@ -276,7 +353,8 @@ pub fn shape_text_scaled(
             return Arc::clone(hit);
         }
 
-        let buffer = layout_buffer(&mut eng.font_system, text, fs, max_width, align);
+        eng.ensure_fonts(style);
+        let buffer = layout_buffer(&mut eng.font_system, text, fs, max_width, align, style);
         let mut width = 0.0f32;
         let mut line_count = 0usize;
         let mut raw_glyphs: Vec<(CacheKey, GlyphKey, f32, f32)> = Vec::new();

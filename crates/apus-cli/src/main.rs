@@ -2,28 +2,23 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "vulkan")]
 use apus_gpu::vulkan::{OffscreenTarget, VulkanContext, WindowTarget};
-use apus_gpu::{DrawCmd, PhysicalSize, Rect as GpuRect, Renderer, SurfaceDesc, TextAlign as GpuTextAlign};
-use apus_ir::{Document, Node, NodeKind};
+use apus_gpu::{DrawCmd, PhysicalSize, Renderer, SurfaceDesc};
 use apus_js::JsEngine;
-use apus_layout::{LayoutKind, LayoutNode, LayoutResult, LayoutTree};
 use apus_platform::{
     ButtonState, ControlFlow, CursorKind, Key, PointerButton, Window, WindowConfig, WindowEvent,
     WindowHandle,
 };
-use apus_render::{
-    build_display_list_from_views, encode_png, lower_display_list, Framebuffer, LayoutView,
-    NodeKindView, SoftwareRenderer,
-};
+#[cfg(feature = "vulkan")]
+use apus_render::lower_display_list;
+use apus_render::{encode_png, Framebuffer, SoftwareRenderer};
 use apus_runtime::{CursorStyle, InputDispatch, KeyAction, UiTree};
-use apus_style::{Color as StyleColor, Style};
 
 const USAGE: &str = "\
 apus — Apus CLI
 
 USAGE:
-    apus render-headless <ir.json> [--backend software|vulkan] [--width <px>] [--height <px>] [--scale <f>] [--out <out.png>] [--stats]
-    apus preview <ir.json> [--width <px>] [--height <px>] [--stats]
     apus run-js <app.js> [--backend software|vulkan] [--width <px>] [--height <px>] [--stats]
     apus render-js <app.js> [--backend software|vulkan] [--width <px>] [--height <px>] [--scale <f>] [--click <x,y>]... [--wheel <x,y,dy>]... [--out <out.png>] [--stats]
     apus bench <app.js> [--backend software|vulkan] [--width <px>] [--height <px>] [--frames <n>]
@@ -49,8 +44,6 @@ enum Backend {
 
 #[derive(Clone, Copy)]
 enum Subcommand {
-    RenderHeadless,
-    Preview,
     RunJs,
     RenderJs,
     Bench,
@@ -80,8 +73,6 @@ fn parse_args() -> Result<CliArgs, String> {
         std::process::exit(0);
     }
     let cmd = match raw_cmd.as_str() {
-        "render-headless" => Subcommand::RenderHeadless,
-        "preview" => Subcommand::Preview,
         "run-js" => Subcommand::RunJs,
         "render-js" => Subcommand::RenderJs,
         "bench" => Subcommand::Bench,
@@ -168,17 +159,10 @@ fn parse_f32(s: &str) -> Result<f32, String> {
 fn run() -> Result<(), String> {
     let args = parse_args()?;
     match args.cmd {
-        Subcommand::RenderHeadless => run_render_headless(&args),
-        Subcommand::Preview => run_preview(&args),
         Subcommand::RunJs => run_js_window(&args),
         Subcommand::RenderJs => run_render_js(&args),
         Subcommand::Bench => run_bench(&args),
     }
-}
-
-fn load_document(path: &str) -> Result<Document, String> {
-    let src = std::fs::read_to_string(path).map_err(|e| format!("cannot read `{path}`: {e}"))?;
-    apus_ir::document_from_json(&src).map_err(|e| e.to_string())
 }
 
 fn load_js_app(path: &str) -> Result<(JsEngine, UiTree), String> {
@@ -199,43 +183,6 @@ fn write_png(out_path: &str, fb: &Framebuffer) -> Result<usize, String> {
     Ok(png.len())
 }
 
-fn layout_and_display_list(doc: &Document, width: f32, height: f32) -> (LayoutResult, Vec<DrawCmd>) {
-    let layout = apus_layout::layout(&LayoutTree { root: to_layout_node(&doc.root) }, width, height);
-    let views: Vec<LayoutView> = layout
-        .flat
-        .iter()
-        .map(|n| LayoutView {
-            kind: match n.kind {
-                LayoutKind::View => NodeKindView::View,
-                LayoutKind::Text => NodeKindView::Text,
-            },
-            x: n.rect.x,
-            y: n.rect.y,
-            w: n.rect.w,
-            h: n.rect.h,
-            background: n.style.background.map(StyleColor::to_array),
-            border_radius: n.style.border_radius,
-            color: n.style.color.map(StyleColor::to_array),
-            font_size: n.style.font_size,
-            text_align: match n.style.text_align {
-                apus_style::TextAlign::Start => GpuTextAlign::Start,
-                apus_style::TextAlign::Center => GpuTextAlign::Center,
-                apus_style::TextAlign::End => GpuTextAlign::End,
-            },
-            padding: [
-                n.style.padding.top,
-                n.style.padding.right,
-                n.style.padding.bottom,
-                n.style.padding.left,
-            ],
-            clip: n.clip.map(|c| GpuRect { x: c.x, y: c.y, w: c.w, h: c.h }),
-            text: n.text.clone(),
-        })
-        .collect();
-    let cmds = build_display_list_from_views(&views, CLEAR_COLOR);
-    (layout, cmds)
-}
-
 fn render_cmds_to_fb(
     backend: Backend,
     cmds: &[DrawCmd],
@@ -254,6 +201,7 @@ fn render_cmds_to_fb(
             r.submit(&mut fb, cmds).map_err(|e| e.to_string())?;
             Ok((r.name().to_string(), fb))
         }
+        #[cfg(feature = "vulkan")]
         Backend::Vulkan => {
             let mut vk = VulkanContext::new(false).map_err(|e| e.to_string())?;
             let info = vk.device_info().clone();
@@ -268,98 +216,15 @@ fn render_cmds_to_fb(
                 "vulkan ({}, {}.{}.{})",
                 info.name, info.api_version.0, info.api_version.1, info.api_version.2
             );
-            Ok((label, Framebuffer { width: phys_w, height: phys_h, scale, pixels }))
+            Ok((label, Framebuffer::from_pixels(phys_w, phys_h, scale, pixels)))
         }
+        #[cfg(not(feature = "vulkan"))]
+        Backend::Vulkan => Err("vulkan backend disabled (rebuild with `--features vulkan`)".into()),
     }
-}
-
-fn run_render_headless(args: &CliArgs) -> Result<(), String> {
-    let total_start = Instant::now();
-    let t = Instant::now();
-    let doc = load_document(&args.path)?;
-    let parse_time = t.elapsed();
-
-    let lw = args.width.or(doc.width).unwrap_or(400.0);
-    let lh = args.height.or(doc.height).unwrap_or(300.0);
-
-    let t = Instant::now();
-    let (layout, cmds) = layout_and_display_list(&doc, lw, lh);
-    let layout_time = t.elapsed();
-
-    let t = Instant::now();
-    let (backend_label, fb) = render_cmds_to_fb(args.backend, &cmds, lw, lh, args.scale)?;
-    let out_path = args.out.clone().unwrap_or_else(|| {
-        if Path::new("apus").is_dir() { "apus/target/hello-chat.png" } else { "out.png" }.into()
-    });
-    let png_len = write_png(&out_path, &fb)?;
-    let render_time = t.elapsed();
-
-    if args.stats {
-        println!("backend: {backend_label} ({}x{} @ {}x)", fb.width, fb.height, args.scale);
-        println!("nodes: {} (layout boxes), draw commands: {}", layout.flat.len(), cmds.len());
-        println!("parse:   {}", fmt_ms(parse_time));
-        println!("layout:  {}", fmt_ms(layout_time));
-        println!("render:  {}", fmt_ms(render_time));
-        println!("total:   {}", fmt_ms(total_start.elapsed()));
-        if let Some(m) = process_memory() {
-            println!(
-                "memory:  working set {} KiB, peak working set {} KiB",
-                m.working_set / 1024,
-                m.peak_working_set / 1024
-            );
-        }
-    }
-    println!("wrote {out_path} ({png_len} bytes, {}x{})", fb.width, fb.height);
-    Ok(())
-}
-
-fn run_preview(args: &CliArgs) -> Result<(), String> {
-    let doc = load_document(&args.path)?;
-    let init_w = args.width.or(doc.width).unwrap_or(400.0).round() as u32;
-    let init_h = args.height.or(doc.height).unwrap_or(300.0).round() as u32;
-
-    let window = Window::create(WindowConfig::new(format!("Apus — {}", args.path), init_w, init_h))
-        .map_err(|e| e.to_string())?;
-    let mut vk = VulkanContext::new(true).map_err(|e| e.to_string())?;
-    let mut target = vk
-        .create_window_target(window.raw_handle(), window.physical_size())
-        .map_err(|e| e.to_string())?;
-
-    let mut frame_count = 0u64;
-    window.run(|wh, event| match event {
-        WindowEvent::Resized { physical, .. } | WindowEvent::ScaleFactorChanged { physical, .. } => {
-            target.resize(physical);
-            ControlFlow::Continue
-        }
-        WindowEvent::RedrawRequested => {
-            let scale = wh.scale_factor();
-            let phys = wh.physical_size();
-            let (lw, lh) = (scale.logical_width(phys), scale.logical_height(phys));
-            let (_layout, cmds) = layout_and_display_list(&doc, lw, lh);
-            let scene = lower_display_list(&cmds);
-            if let Err(err) = vk.render_window(&mut target, &scene.as_frame(lw, lh)) {
-                eprintln!("render error: {err}");
-                return ControlFlow::Exit;
-            }
-            frame_count += 1;
-            if args.stats {
-                println!(
-                    "frame {frame_count}: {}x{} @ {}x ({} quads)",
-                    phys.width, phys.height, scale.as_f32(), scene.quads.len()
-                );
-            }
-            ControlFlow::Continue
-        }
-        WindowEvent::CloseRequested => ControlFlow::Exit,
-        _ => ControlFlow::Continue,
-    });
-    if args.stats {
-        println!("exited after {frame_count} rendered frames");
-    }
-    Ok(())
 }
 
 enum WindowRenderer {
+    #[cfg(feature = "vulkan")]
     Vulkan {
         vk: Box<VulkanContext>,
         target: Box<WindowTarget>,
@@ -378,6 +243,7 @@ fn run_js_window(args: &CliArgs) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
 
     let mut win_renderer = match args.backend {
+        #[cfg(feature = "vulkan")]
         Backend::Vulkan => {
             let vk = VulkanContext::new(true).map_err(|e| e.to_string())?;
             if args.stats {
@@ -392,6 +258,8 @@ fn run_js_window(args: &CliArgs) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             WindowRenderer::Vulkan { vk: Box::new(vk), target: Box::new(target) }
         }
+        #[cfg(not(feature = "vulkan"))]
+        Backend::Vulkan => return Err("vulkan backend disabled (rebuild with `--features vulkan`)".into()),
         Backend::Software => {
             if args.stats {
                 println!("backend: software (Win32 GDI DIB, zero GPU driver)");
@@ -401,57 +269,66 @@ fn run_js_window(args: &CliArgs) -> Result<(), String> {
     };
 
     let mut frame_count = 0u64;
-    window.run(|wh, event| match event {
-        WindowEvent::Resized { physical, .. } | WindowEvent::ScaleFactorChanged { physical, .. } => {
-            if let WindowRenderer::Vulkan { ref mut target, .. } = win_renderer {
-                target.resize(physical);
-            }
-            ControlFlow::Continue
-        }
-        WindowEvent::RedrawRequested => {
-            let scale = wh.scale_factor();
-            let phys = wh.physical_size();
-            let (lw, lh) = (scale.logical_width(phys), scale.logical_height(phys));
-            tree.layout(lw, lh);
-            let cmds = tree.build_display_list(CLEAR_COLOR);
-            let (label, count) = match win_renderer {
-                WindowRenderer::Vulkan { ref mut vk, ref mut target } => {
-                    let scene = lower_display_list(&cmds);
-                    if let Err(err) = vk.render_window(target, &scene.as_frame(lw, lh)) {
-                        eprintln!("render error: {err}");
-                        return ControlFlow::Exit;
-                    }
-                    ("quads", scene.quads.len())
+    let mut last_tick = Instant::now();
+    window.run(|wh, event| {
+        let flow = match event {
+            WindowEvent::Resized { physical, .. } | WindowEvent::ScaleFactorChanged { physical, .. } => {
+                #[cfg(feature = "vulkan")]
+                if let WindowRenderer::Vulkan { ref mut target, .. } = win_renderer {
+                    target.resize(physical);
                 }
-                WindowRenderer::Software { ref mut renderer, ref mut fb } => {
-                    let (sw, sh, dpi) = (phys.width.max(1), phys.height.max(1), scale.as_f32());
-                    let surface = match fb {
-                        Some(b) if b.width == sw && b.height == sh && (b.scale - dpi).abs() < 0.001 => b,
-                        slot => match renderer.create_surface(SurfaceDesc { width: sw, height: sh, scale: dpi }) {
-                            Ok(new_fb) => slot.insert(new_fb),
-                            Err(_) => return ControlFlow::Continue,
-                        },
-                    };
-                    if let Err(err) = renderer.submit(surface, &cmds) {
-                        eprintln!("render error: {err}");
-                        return ControlFlow::Exit;
-                    }
-                    wh.present_rgba(surface.width, surface.height, &surface.pixels);
-                    ("cmds", cmds.len())
-                }
-            };
-            frame_count += 1;
-            if args.stats {
-                let ws = process_memory()
-                    .map(|m| format!(", ws={} KiB", m.working_set / 1024))
-                    .unwrap_or_default();
-                println!(
-                    "frame {frame_count}: {}x{} @ {}x ({} nodes, {count} {label}{ws})",
-                    phys.width, phys.height, scale.as_f32(), tree.node_count()
-                );
+                let _ = physical;
+                ControlFlow::Continue
             }
-            ControlFlow::Continue
-        }
+            WindowEvent::RedrawRequested => {
+                let now = Instant::now();
+                let dt_ms = (now - last_tick).as_secs_f32() * 1000.0;
+                last_tick = now;
+                tree.tick_animations(dt_ms);
+                let scale = wh.scale_factor();
+                let phys = wh.physical_size();
+                let (lw, lh) = (scale.logical_width(phys), scale.logical_height(phys));
+                tree.layout(lw, lh);
+                let cmds = tree.build_display_list(CLEAR_COLOR);
+                let (label, count) = match win_renderer {
+                    #[cfg(feature = "vulkan")]
+                    WindowRenderer::Vulkan { ref mut vk, ref mut target } => {
+                        let scene = lower_display_list(&cmds);
+                        if let Err(err) = vk.render_window(target, &scene.as_frame(lw, lh)) {
+                            eprintln!("render error: {err}");
+                            return ControlFlow::Exit;
+                        }
+                        ("quads", scene.quads.len())
+                    }
+                    WindowRenderer::Software { ref mut renderer, ref mut fb } => {
+                        let (sw, sh, dpi) = (phys.width.max(1), phys.height.max(1), scale.as_f32());
+                        let surface = match fb {
+                            Some(b) if b.width == sw && b.height == sh && (b.scale - dpi).abs() < 0.001 => b,
+                            slot => match renderer.create_surface(SurfaceDesc { width: sw, height: sh, scale: dpi }) {
+                                Ok(new_fb) => slot.insert(new_fb),
+                                Err(_) => return ControlFlow::Continue,
+                            },
+                        };
+                        if let Err(err) = renderer.submit(surface, &cmds) {
+                            eprintln!("render error: {err}");
+                            return ControlFlow::Exit;
+                        }
+                        wh.present_rgba(surface.width, surface.height, &surface.pixels);
+                        ("cmds", cmds.len())
+                    }
+                };
+                frame_count += 1;
+                if args.stats {
+                    let ws = process_memory()
+                        .map(|m| format!(", ws={} KiB", m.working_set / 1024))
+                        .unwrap_or_default();
+                    println!(
+                        "frame {frame_count}: {}x{} @ {}x ({} nodes, {count} {label}{ws})",
+                        phys.width, phys.height, scale.as_f32(), tree.node_count()
+                    );
+                }
+                ControlFlow::Continue
+            }
         WindowEvent::PointerButton { button: PointerButton::Primary, state: ButtonState::Pressed, x, y } => {
             let focus_before = tree.focused();
             let mut redraw = false;
@@ -519,6 +396,7 @@ fn run_js_window(args: &CliArgs) -> Result<(), String> {
                 Key::Backspace => ("key", tree.dispatch_key(KeyAction::Backspace)),
                 Key::Delete => ("key", tree.dispatch_key(KeyAction::Delete)),
                 Key::Enter => ("key", tree.dispatch_key(KeyAction::Enter)),
+                Key::InsertNewline => ("key", tree.dispatch_key(KeyAction::InsertNewline)),
                 Key::Left => ("key", tree.dispatch_key(KeyAction::Left)),
                 Key::Right => ("key", tree.dispatch_key(KeyAction::Right)),
                 Key::Home => ("key", tree.dispatch_key(KeyAction::Home)),
@@ -539,6 +417,9 @@ fn run_js_window(args: &CliArgs) -> Result<(), String> {
         }
         WindowEvent::PointerButton { .. } => ControlFlow::Continue,
         WindowEvent::CloseRequested => ControlFlow::Exit,
+        };
+        wh.set_animation_active(tree.has_active_animations());
+        flow
     });
     if args.stats {
         println!("exited after {frame_count} rendered frames");
@@ -616,6 +497,7 @@ fn run_bench(args: &CliArgs) -> Result<(), String> {
 
     enum BenchTarget {
         Software { renderer: SoftwareRenderer, fb: Framebuffer },
+        #[cfg(feature = "vulkan")]
         Vulkan { vk: Box<VulkanContext>, target: OffscreenTarget },
     }
 
@@ -628,6 +510,7 @@ fn run_bench(args: &CliArgs) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             (BenchTarget::Software { renderer: r, fb }, "software (CPU scanline)".to_string())
         }
+        #[cfg(feature = "vulkan")]
         Backend::Vulkan => {
             let vk = VulkanContext::new(false).map_err(|e| e.to_string())?;
             let info = vk.device_info().clone();
@@ -638,6 +521,8 @@ fn run_bench(args: &CliArgs) -> Result<(), String> {
             );
             (BenchTarget::Vulkan { vk: Box::new(vk), target: off }, label)
         }
+        #[cfg(not(feature = "vulkan"))]
+        Backend::Vulkan => return Err("vulkan backend disabled (rebuild with `--features vulkan`)".into()),
     };
     let init_ms = t_init.elapsed();
     let mem_after_backend = process_memory();
@@ -659,6 +544,7 @@ fn run_bench(args: &CliArgs) -> Result<(), String> {
                 renderer.submit(fb, &cmds).map_err(|e| e.to_string())?;
                 (fb.pixels.len(), fb.pixels[0])
             }
+            #[cfg(feature = "vulkan")]
             BenchTarget::Vulkan { ref mut vk, ref target } => {
                 let scene = lower_display_list(&cmds);
                 let px = vk.render_offscreen(target, &scene.as_frame(lw, lh)).map_err(|e| e.to_string())?;
@@ -705,18 +591,6 @@ fn fmt_ms(d: Duration) -> String {
     format!("{:.3} ms", d.as_secs_f64() * 1000.0)
 }
 
-fn to_layout_node(node: &Node) -> LayoutNode {
-    let mut style = Style::default();
-    for (k, v) in &node.style {
-        let _ = style.set(k, v);
-    }
-    let (kind, children) = match node.kind {
-        NodeKind::Text => (LayoutKind::Text, Vec::new()),
-        NodeKind::View => (LayoutKind::View, node.children.iter().map(to_layout_node).collect()),
-    };
-    LayoutNode { id: node.id.clone(), kind, style, text: node.text.clone(), scroll_y: 0.0, children }
-}
-
 #[derive(Clone, Copy, Debug)]
 struct MemInfo {
     working_set: usize,
@@ -758,25 +632,4 @@ fn process_memory() -> Option<MemInfo> {
 #[cfg(not(windows))]
 fn process_memory() -> Option<MemInfo> {
     None
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn converts_ir_node_to_layout_node() {
-        let src = r#"{
-            "version": 1,
-            "root": { "id": "root", "type": "view", "style": {"gap": "8px"},
-                "children": [ { "id": "t", "type": "text", "text": "Hi", "style": {"font-size": "16px"} } ] }
-        }"#;
-        let doc = apus_ir::document_from_json(src).unwrap();
-        let node = to_layout_node(&doc.root);
-        assert_eq!(node.kind, LayoutKind::View);
-        assert_eq!(node.style.gap, 8.0);
-        assert_eq!(node.children.len(), 1);
-        assert_eq!(node.children[0].kind, LayoutKind::Text);
-        assert_eq!(node.children[0].style.font_size, Some(16.0));
-    }
 }

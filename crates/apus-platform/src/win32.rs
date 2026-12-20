@@ -25,17 +25,18 @@ use windows_sys::Win32::UI::Input::Ime::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN,
-    VK_RIGHT,
+    VK_RIGHT, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetWindowLongPtrW, LoadCursorW, PeekMessageW, PostQuitMessage, RegisterClassExW, SetCursor,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-    CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW, IDC_HAND, IDC_IBEAM, MSG, PM_REMOVE, SWP_NOACTIVATE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    GetWindowLongPtrW, KillTimer, LoadCursorW, PeekMessageW, PostQuitMessage, RegisterClassExW,
+    SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW, IDC_HAND, IDC_IBEAM, MSG,
+    PM_REMOVE, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_CHAR, WM_CLOSE, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+    WS_OVERLAPPEDWINDOW,
 };
 
 use crate::{
@@ -44,6 +45,7 @@ use crate::{
 };
 
 const CF_UNICODETEXT: u32 = 13;
+const ANIM_TIMER_ID: usize = 1;
 
 static REGISTER_CLASS: Once = Once::new();
 const CLASS_NAME: &[u16] = &[
@@ -115,6 +117,7 @@ pub struct WindowHandle {
     physical: Cell<PhysicalSize>,
     scale: Cell<ScaleFactor>,
     cursor: Cell<CursorKind>,
+    anim_timer_active: Cell<bool>,
     bgra_scratch: RefCell<Vec<u8>>,
 }
 
@@ -235,6 +238,21 @@ impl WindowHandle {
         }
         self.cursor.set(cursor);
         self.apply_cursor_now(cursor);
+    }
+
+    pub fn set_animation_active(&self, active: bool) {
+        if self.anim_timer_active.get() == active {
+            return;
+        }
+        self.anim_timer_active.set(active);
+        // SAFETY: `self.hwnd` is live on this thread; timer ID 1 drives active animations only.
+        unsafe {
+            if active {
+                SetTimer(self.hwnd, ANIM_TIMER_ID, 16, None);
+            } else {
+                KillTimer(self.hwnd, ANIM_TIMER_ID);
+            }
+        }
     }
 
     fn apply_cursor_now(&self, cursor: CursorKind) {
@@ -402,6 +420,7 @@ impl Window {
                 physical: Cell::new(physical),
                 scale: Cell::new(scale),
                 cursor: Cell::new(CursorKind::Default),
+                anim_timer_active: Cell::new(false),
                 bgra_scratch: RefCell::new(Vec::new()),
             },
             callback: RefCell::new(None),
@@ -614,6 +633,12 @@ unsafe extern "system" fn wnd_proc(
 
     match msg {
         WM_ERASEBKGND => 1,
+        WM_TIMER => {
+            if wparam == ANIM_TIMER_ID {
+                state.handle.request_redraw();
+            }
+            0
+        }
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
             // SAFETY: Validating the Win32 update region prevents continuous idle WM_PAINT loops.
@@ -730,6 +755,8 @@ unsafe extern "system" fn wnd_proc(
         WM_KEYDOWN => {
             // SAFETY: `GetKeyState` queries current thread's virtual key state.
             let ctrl = (unsafe { GetKeyState(VK_CONTROL as i32) } as u16 & 0x8000) != 0;
+            // SAFETY: `GetKeyState` queries current thread's virtual key state.
+            let shift = (unsafe { GetKeyState(VK_SHIFT as i32) } as u16 & 0x8000) != 0;
             let key = if ctrl {
                 match wparam as u32 {
                     0x41 => Some(Key::SelectAll),
@@ -742,6 +769,7 @@ unsafe extern "system" fn wnd_proc(
                 match wparam as u16 {
                     VK_BACK => Some(Key::Backspace),
                     VK_DELETE => Some(Key::Delete),
+                    VK_RETURN if shift => Some(Key::InsertNewline),
                     VK_RETURN => Some(Key::Enter),
                     VK_LEFT => Some(Key::Left),
                     VK_RIGHT => Some(Key::Right),

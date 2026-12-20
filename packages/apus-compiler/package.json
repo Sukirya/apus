@@ -9,7 +9,6 @@
     "typescript": "^5.8.0"
   },
   "scripts": {
-    "test": "node src/compiler.test.mjs",
-    "spike:hello-chat": "node src/spike.mjs ../../examples/hello-chat.tsx ../../examples/hello-chat.ir.json"
+    "test": "node src/compiler.test.mjs"
   }
 }

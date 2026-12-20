@@ -17,5 +17,5 @@
 
 ```bash
 cargo test -p apus-gpu
-cargo run -p apus-cli -- render-headless target/verify/smoke/hello-chat.ir.json --backend vulkan --width 400 --height 300 --out target/verify/vulkan-slice/hello-chat-vulkan.png --stats
+cargo run -p apus-cli -- render-js target/verify/smoke/chat.js --backend vulkan --width 760 --height 500 --out target/verify/vulkan-slice/chat-vulkan.png --stats
 ```

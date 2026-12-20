@@ -1,8 +1,9 @@
-use std::env;
-use std::fs;
-use std::path::PathBuf;
-
+#[cfg(feature = "vulkan")]
 fn main() {
+    use std::env;
+    use std::fs;
+    use std::path::PathBuf;
+
     println!("cargo:rerun-if-changed=shaders/quad.wgsl");
 
     let wgsl = fs::read_to_string("shaders/quad.wgsl").expect("read shaders/quad.wgsl");
@@ -36,3 +37,6 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     fs::write(out_dir.join("quad.spv"), bytes).expect("write quad.spv");
 }
+
+#[cfg(not(feature = "vulkan"))]
+fn main() {}
