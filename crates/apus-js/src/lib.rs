@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use apus_runtime::{EventKind, HandlerId, NodeId, NodeKind, RuntimeError, TreeOp, UiTree};
 use rquickjs::loader::{Loader, Resolver};
@@ -66,11 +67,19 @@ impl Loader for BuiltinLoader {
     }
 }
 
+#[derive(Clone, Copy)]
+struct TimerEntry {
+    id: u32,
+    due: Instant,
+    interval: Option<Duration>,
+}
+
 pub struct JsEngine {
-    _runtime: Runtime,
+    runtime: Runtime,
     context: Context,
     pending_ops: Rc<RefCell<Vec<TreeOp>>>,
     last_bridge_error: Rc<RefCell<Option<String>>>,
+    timers: Rc<RefCell<Vec<TimerEntry>>>,
 }
 
 impl JsEngine {
@@ -82,28 +91,91 @@ impl JsEngine {
 
         let pending_ops: Rc<RefCell<Vec<TreeOp>>> = Rc::new(RefCell::new(Vec::new()));
         let last_bridge_error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let timers: Rc<RefCell<Vec<TimerEntry>>> = Rc::new(RefCell::new(Vec::new()));
+        let epoch = Instant::now();
 
         let ops_ref = Rc::clone(&pending_ops);
         let err_ref = Rc::clone(&last_bridge_error);
+        let timers_set = Rc::clone(&timers);
+        let timers_clear = Rc::clone(&timers);
         context
             .with(|ctx| -> rquickjs::Result<()> {
+                let globals = ctx.globals();
                 let commit_fn = Function::new(ctx.clone(), move |arr: Array<'_>| {
                     match parse_ops_array(&arr) {
                         Ok(parsed) => ops_ref.borrow_mut().extend(parsed),
                         Err(msg) => *err_ref.borrow_mut() = Some(msg),
                     }
                 })?;
-                ctx.globals().set("__apus_commit", commit_fn)?;
+                globals.set("__apus_commit", commit_fn)?;
+
+                let timer_set =
+                    Function::new(ctx.clone(), move |id: u32, delay_ms: f64, repeat: bool| {
+                        let ms = if delay_ms.is_finite() && delay_ms > 0.0 {
+                            delay_ms.min(86_400_000.0)
+                        } else {
+                            0.0
+                        };
+                        let dur = Duration::from_secs_f64(ms * 0.001);
+                        let mut list = timers_set.borrow_mut();
+                        list.retain(|t| t.id != id);
+                        list.push(TimerEntry {
+                            id,
+                            due: Instant::now() + dur,
+                            interval: repeat.then_some(dur.max(Duration::from_millis(1))),
+                        });
+                    })?;
+                globals.set("__apus_timer_set", timer_set)?;
+
+                let timer_clear = Function::new(ctx.clone(), move |id: u32| {
+                    timers_clear.borrow_mut().retain(|t| t.id != id);
+                })?;
+                globals.set("__apus_timer_clear", timer_clear)?;
+
+                let console = Object::new(ctx.clone())?;
+                console.set(
+                    "log",
+                    Function::new(ctx.clone(), |msg: String| println!("[js] {msg}"))?,
+                )?;
+                console.set(
+                    "warn",
+                    Function::new(ctx.clone(), |msg: String| eprintln!("[js warn] {msg}"))?,
+                )?;
+                console.set(
+                    "error",
+                    Function::new(ctx.clone(), |msg: String| eprintln!("[js error] {msg}"))?,
+                )?;
+                globals.set("console", console)?;
+
+                let perf = Object::new(ctx.clone())?;
+                perf.set(
+                    "now",
+                    Function::new(ctx.clone(), move || epoch.elapsed().as_secs_f64() * 1000.0)?,
+                )?;
+                globals.set("performance", perf)?;
+
                 Ok(())
             })
             .map_err(|e| JsError::Init(e.to_string()))?;
 
         Ok(Self {
-            _runtime: runtime,
+            runtime,
             context,
             pending_ops,
             last_bridge_error,
+            timers,
         })
+    }
+
+    fn drain_jobs(&self) -> Result<(), JsError> {
+        while self.runtime.is_job_pending() {
+            match self.runtime.execute_pending_job() {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => return Err(JsError::Eval(e.to_string())),
+            }
+        }
+        Ok(())
     }
 
     pub fn eval_module(
@@ -127,7 +199,8 @@ impl JsEngine {
                 .map_err(|e| JsError::Eval(e.to_string()))?;
             Ok(())
         })?;
-        self._runtime.run_gc();
+        self.drain_jobs()?;
+        self.runtime.run_gc();
         self.flush_to_tree(tree)
     }
 
@@ -159,6 +232,58 @@ impl JsEngine {
             .map_err(|e| JsError::Eval(e.to_string()))?;
             Ok(())
         })?;
+        self.drain_jobs()?;
+        self.flush_to_tree(tree)
+    }
+
+    pub fn next_timer_delay(&self) -> Option<Duration> {
+        let now = Instant::now();
+        self.timers
+            .borrow()
+            .iter()
+            .map(|t| t.due.saturating_duration_since(now))
+            .min()
+    }
+
+    pub fn poll_timers(&mut self, tree: &mut UiTree) -> Result<bool, JsError> {
+        let now = Instant::now();
+        let mut due: Vec<(u32, bool)> = Vec::new();
+        {
+            let mut list = self.timers.borrow_mut();
+            let mut i = 0;
+            while i < list.len() {
+                if list[i].due <= now {
+                    let entry = list[i];
+                    if let Some(iv) = entry.interval {
+                        list[i].due = now + iv;
+                        due.push((entry.id, true));
+                        i += 1;
+                    } else {
+                        list.swap_remove(i);
+                        due.push((entry.id, false));
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        if due.is_empty() {
+            return Ok(false);
+        }
+        self.last_bridge_error.borrow_mut().take();
+        self.context.with(|ctx| -> Result<(), JsError> {
+            let fire: Function<'_> = ctx
+                .globals()
+                .get("__apus_timer_fire")
+                .map_err(|e| JsError::Eval(format!("missing __apus_timer_fire: {e}")))?;
+            for (id, repeating) in due {
+                fire.call::<_, ()>((id, repeating))
+                    .catch(&ctx)
+                    .map_err(|e| JsError::Eval(e.to_string()))?;
+            }
+            Ok(())
+        })?;
+        self.drain_jobs()?;
         self.flush_to_tree(tree)
     }
 
@@ -427,5 +552,57 @@ mod tests {
         let (_btn, handler) = tree.dispatch_click(20.0, 20.0).expect("click Mutate");
         assert!(engine.dispatch_handler(handler, &mut tree).unwrap());
         assert_eq!(tree.node_count(), before_nodes + 1);
+    }
+
+    #[test]
+    fn quickjs_timers_microtasks_and_performance_now() {
+        let mut engine = JsEngine::new().expect("create JsEngine");
+        let mut tree = UiTree::new();
+
+        let script = r#"
+            import { mount, signal, text, view } from "@apus/runtime";
+
+            const status = signal("init");
+            const t0 = performance.now();
+            let ticks = 0;
+
+            Promise.resolve().then(() => {
+                status.set(status() + ":micro");
+            });
+
+            const iv = setInterval(() => {
+                ticks += 1;
+                status.set(status() + `:iv${ticks}`);
+                if (ticks >= 2) {
+                    clearInterval(iv);
+                }
+            }, 5);
+
+            setTimeout(() => {
+                const elapsed = performance.now() - t0;
+                status.set(status() + (elapsed >= 0 ? ":to" : ":bad"));
+            }, 15);
+
+            mount(() => view({}, text(() => status())));
+        "#;
+
+        assert!(engine.eval_module("timers.js", script, &mut tree).unwrap());
+        assert_eq!(tree.node_text(NodeId(1)), Some("init:micro"));
+        assert!(engine.next_timer_delay().is_some());
+
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while engine.next_timer_delay().is_some() && Instant::now() < deadline {
+            if let Some(wait) = engine.next_timer_delay() {
+                if !wait.is_zero() {
+                    std::thread::sleep(wait.min(Duration::from_millis(5)));
+                }
+            }
+            let _ = engine.poll_timers(&mut tree).unwrap();
+        }
+        assert!(engine.next_timer_delay().is_none());
+        let final_text = tree.node_text(NodeId(1)).unwrap_or("");
+        assert!(final_text.contains(":iv1"), "got {final_text}");
+        assert!(final_text.contains(":iv2"), "got {final_text}");
+        assert!(final_text.contains(":to"), "got {final_text}");
     }
 }

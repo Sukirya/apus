@@ -13,14 +13,23 @@ const BOT_AVATAR =
 const USER_AVATAR =
   'data:image/svg+xml,<svg viewBox="0 0 32 32"><rect width="32" height="32" rx="16" fill="#6366f1"/><circle cx="16" cy="12" r="5" fill="#f8fafc"/><circle cx="16" cy="27" r="9" fill="#e0e7ff"/></svg>';
 
+const QUICK_PROMPTS = [
+  "流式演示",
+  "性能指标",
+  "布局能力",
+  "快捷键说明",
+];
+
 export default function ChatApp() {
   let nextId = 4;
+  let streamTimer: number | null = null;
   const draft = signal("");
+  const streaming = signal(false);
   const messages = signal<Message[]>([
     {
       id: 1,
       role: "assistant",
-      text: "你好！这是基于 Apus CPU 优先软光栅 + QuickJS-NG 的原生聊天应用，支持 SVG 头像、动画过渡、代码块、多行输入与自动滚底。",
+      text: "你好！这是基于 Apus CPU 优先软光栅 + QuickJS-NG 的原生聊天应用，支持 SVG 头像、流式输出、代码块、多行输入与滚动条。",
     },
     {
       id: 2,
@@ -31,36 +40,70 @@ export default function ChatApp() {
     {
       id: 3,
       role: "user",
-      text: "点击下方输入框，Shift+Enter 换行，Enter 发送！",
+      text: "点击下方快捷词体验异步流式输出，或在输入框按 Shift+Enter 换行、Enter 发送！",
     },
   ]);
 
-  const send = () => {
-    const text = draft().trim();
+  const stopStream = () => {
+    if (streamTimer !== null) {
+      clearInterval(streamTimer);
+      streamTimer = null;
+    }
+    streaming.set(false);
+  };
+
+  const streamReply = (prompt: string) => {
+    stopStream();
+    const replyId = nextId++;
+    const full =
+      prompt === "性能指标"
+        ? "Apus 软光栅实测：1.4ms/帧（760x500），默认 Release 体积 2.36 MB，工作集 ~9.4 MiB，空转 0 帧。"
+        : prompt === "布局能力"
+          ? "已支持 flex-direction、flex-wrap、min/max 约束、百分比宽高、绝对定位覆盖层、scroll-stick 自动滚底与滚动条。"
+          : `已收到「${prompt}」：正在通过 QuickJS-NG 原生 setInterval 驱动逐字流式渲染，主线程零阻塞。`;
+    const chars = Array.from(full);
+    let idx = 0;
+
+    messages.update((list) => [...list, { id: replyId, role: "assistant", text: "▍" }]);
+    streaming.set(true);
+
+    streamTimer = setInterval(() => {
+      idx = Math.min(idx + 3, chars.length);
+      const done = idx >= chars.length;
+      const chunk = chars.slice(0, idx).join("") + (done ? "" : "▍");
+      messages.update((list) =>
+        list.map((m) => (m.id === replyId ? { ...m, text: chunk } : m))
+      );
+      if (done) {
+        stopStream();
+      }
+    }, 28);
+  };
+
+  const sendText = (raw: string) => {
+    const text = raw.trim();
     if (!text) return;
     const userMsg: Message = { id: nextId++, role: "user", text };
-    const replyMsg: Message = {
-      id: nextId++,
-      role: "assistant",
-      text: `已收到（${text.length} 字）：${text}`,
-    };
-    messages.update((list) => [...list, userMsg, replyMsg]);
+    messages.update((list) => [...list, userMsg]);
     draft.set("");
+    streamReply(text);
   };
 
   return (
-    <view style="padding: 16px; gap: 12px; background: #0f172a">
+    <view style="padding: 16px; gap: 10px; background: #0f172a">
       <view style="flex-direction: row; align-items: center; justify-content: space-between; padding: 12px 16px; background: #1e293b; border: 1px solid #334155; border-radius: 12px; box-shadow: 0px 4px 14px #00000044">
         <view style="flex-direction: row; align-items: center; gap: 10px">
           <img src={BOT_AVATAR} style="width: 28px; height: 28px; border-radius: 14px" />
           <text style="font-size: 18px; font-weight: bold; color: #f8fafc">Apus Chat</text>
         </view>
         <view style="padding: 4px 10px; background: linear-gradient(90deg, #10b981, #06b6d4); border-radius: 8px">
-          <text style="font-size: 12px; font-weight: bold; color: #052e16">CPU-First · Native</text>
+          <text style="font-size: 12px; font-weight: bold; color: #052e16">
+            {streaming() ? "Streaming..." : "CPU-First · Native"}
+          </text>
         </view>
       </view>
 
-      <view style="flex-grow: 1; overflow: scroll; scroll-stick: bottom; padding: 12px; background: #1e293b; border: 1px solid #334155; border-radius: 12px">
+      <view style="flex-grow: 1; overflow: scroll; scroll-stick: bottom; padding: 12px 16px 12px 12px; background: #1e293b; border: 1px solid #334155; border-radius: 12px">
         <For each={messages()} key={(m: Message) => m.id} style="gap: 10px">
           {(msg) => (
             <view style="flex-direction: row; align-items: flex-start; gap: 10px">
@@ -71,8 +114,8 @@ export default function ChatApp() {
               <view
                 style={
                   msg().role === "user"
-                    ? "flex-grow: 1; gap: 6px; padding: 10px 14px; background: linear-gradient(135deg, #2563eb, #7c3aed); border-radius: 12px; box-shadow: 0px 4px 12px #00000040"
-                    : "flex-grow: 1; gap: 6px; padding: 10px 14px; background: #334155; border: 1px solid #475569; border-radius: 12px"
+                    ? "max-width: 82%; gap: 6px; padding: 10px 14px; background: linear-gradient(135deg, #2563eb, #7c3aed); border-radius: 12px; box-shadow: 0px 4px 12px #00000040"
+                    : "flex-grow: 1; max-width: 88%; gap: 6px; padding: 10px 14px; background: #334155; border: 1px solid #475569; border-radius: 12px"
                 }
               >
                 <text style="font-size: 14px; color: #f8fafc; user-select: text">{msg().text}</text>
@@ -89,6 +132,17 @@ export default function ChatApp() {
         </For>
       </view>
 
+      <view style="flex-direction: row; flex-wrap: wrap; gap: 8px">
+        {QUICK_PROMPTS.map((p) => (
+          <view
+            style="padding: 5px 12px; background: #1e293b; hover-background: #334155; border: 1px solid #334155; border-radius: 14px; cursor: pointer; transition: 140ms ease-out"
+            onClick={() => sendText(p)}
+          >
+            <text style="font-size: 12px; color: #cbd5e1">{p}</text>
+          </view>
+        ))}
+      </view>
+
       <Show when={draft().length > 0}>
         <text style="font-size: 12px; color: #94a3b8; opacity: 0.9">
           正在输入（{draft().length} 字）· Enter 发送 · Shift+Enter 换行
@@ -102,11 +156,19 @@ export default function ChatApp() {
           placeholder="输入消息，Shift+Enter 换行，Enter 发送..."
           style="flex-grow: 1; padding: 8px 12px; background: #0f172a; border: 1px solid #334155; border-radius: 8px; font-size: 14px; color: #f8fafc"
           onInput={(val: string) => draft.set(val)}
-          onSubmit={() => send()}
+          onSubmit={() => sendText(draft())}
         />
+        <Show when={streaming()}>
+          <view
+            style="padding: 8px 14px; background: #dc2626; hover-background: #ef4444; transition: 140ms ease-out; border-radius: 8px; cursor: pointer"
+            onClick={() => stopStream()}
+          >
+            <text style="font-size: 14px; font-weight: bold; color: #ffffff">停止</text>
+          </view>
+        </Show>
         <view
           style="padding: 8px 18px; background: #2563eb; hover-background: #3b82f6; transition: 160ms ease-out; border-radius: 8px; cursor: pointer"
-          onClick={() => send()}
+          onClick={() => sendText(draft())}
         >
           <text style="font-size: 14px; font-weight: bold; color: #ffffff">发送</text>
         </view>

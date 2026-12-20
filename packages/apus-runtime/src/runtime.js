@@ -509,3 +509,48 @@ globalThis.__apus_dispatch = (handlerId, arg) => {
     fn(arg);
   });
 };
+
+let nextTimerId = 1;
+const activeTimers = new Map();
+
+function registerTimer(fn, ms, repeat) {
+  if (typeof fn !== "function") return 0;
+  const id = nextTimerId++;
+  const delay = Number.isFinite(ms) ? Math.max(0, ms) : 0;
+  activeTimers.set(id, fn);
+  if (typeof globalThis.__apus_timer_set === "function") {
+    globalThis.__apus_timer_set(id, delay, repeat);
+  }
+  return id;
+}
+
+function cancelTimer(id) {
+  if (!activeTimers.delete(id)) return;
+  if (typeof globalThis.__apus_timer_clear === "function") {
+    globalThis.__apus_timer_clear(id);
+  }
+}
+
+if (typeof globalThis.setTimeout !== "function") {
+  globalThis.setTimeout = (fn, ms = 0) => registerTimer(fn, ms, false);
+  globalThis.setInterval = (fn, ms = 0) => registerTimer(fn, ms, true);
+  globalThis.clearTimeout = (id) => cancelTimer(id);
+  globalThis.clearInterval = (id) => cancelTimer(id);
+}
+
+if (typeof globalThis.queueMicrotask !== "function") {
+  globalThis.queueMicrotask = (fn) => {
+    Promise.resolve().then(fn);
+  };
+}
+
+globalThis.__apus_timer_fire = (id, repeating) => {
+  const fn = activeTimers.get(id);
+  if (!fn) return;
+  if (!repeating) {
+    activeTimers.delete(id);
+  }
+  batch(() => {
+    fn();
+  });
+};

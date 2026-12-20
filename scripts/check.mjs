@@ -248,7 +248,9 @@ if (args.has("--arch-only")) {
 }
 
 run("cargo", ["test", "--workspace"]);
+run("cargo", ["test", "-p", "apus-gpu", "--features", "vulkan"]);
 run("cargo", ["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]);
+run("cargo", ["clippy", "-p", "apus-cli", "--features", "vulkan", "--all-targets", "--", "-D", "warnings"]);
 run("node", [join("packages", "apus-runtime", "src", "runtime.test.mjs")]);
 run("node", [join("packages", "apus-compiler", "src", "compiler.test.mjs")]);
 

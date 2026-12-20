@@ -20,7 +20,7 @@ apus — Apus CLI
 
 USAGE:
     apus run-js <app.js> [--backend software|vulkan] [--width <px>] [--height <px>] [--stats]
-    apus render-js <app.js> [--backend software|vulkan] [--width <px>] [--height <px>] [--scale <f>] [--click <x,y>]... [--wheel <x,y,dy>]... [--out <out.png>] [--stats]
+    apus render-js <app.js> [--backend software|vulkan] [--width <px>] [--height <px>] [--scale <f>] [--click <x,y>]... [--wheel <x,y,dy>]... [--type <text>]... [--key <name>]... [--wait <ms>]... [--out <out.png>] [--stats]
     apus bench <app.js> [--backend software|vulkan] [--width <px>] [--height <px>] [--frames <n>]
 ";
 
@@ -49,6 +49,14 @@ enum Subcommand {
     Bench,
 }
 
+enum ScriptAction {
+    Click(f32, f32),
+    Wheel(f32, f32, f32),
+    Type(String),
+    Key(KeyAction),
+    Wait(u64),
+}
+
 struct CliArgs {
     cmd: Subcommand,
     path: String,
@@ -56,8 +64,7 @@ struct CliArgs {
     width: Option<f32>,
     height: Option<f32>,
     scale: f32,
-    clicks: Vec<(f32, f32)>,
-    wheels: Vec<(f32, f32, f32)>,
+    actions: Vec<ScriptAction>,
     frames: usize,
     out: Option<String>,
     stats: bool,
@@ -86,8 +93,7 @@ fn parse_args() -> Result<CliArgs, String> {
         width: None,
         height: None,
         scale: 1.0,
-        clicks: Vec::new(),
-        wheels: Vec::new(),
+        actions: Vec::new(),
         frames: 60,
         out: None,
         stats: false,
@@ -108,7 +114,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--click" => {
                 let raw = it.next().ok_or("--click needs x,y")?;
                 let (xs, ys) = raw.split_once(',').ok_or_else(|| format!("invalid --click `{raw}`"))?;
-                args.clicks.push((parse_f32(xs)?, parse_f32(ys)?));
+                args.actions.push(ScriptAction::Click(parse_f32(xs)?, parse_f32(ys)?));
             }
             "--wheel" => {
                 let raw = it.next().ok_or("--wheel needs x,y,dy")?;
@@ -116,7 +122,34 @@ fn parse_args() -> Result<CliArgs, String> {
                 if p.len() != 3 {
                     return Err(format!("invalid --wheel `{raw}` (expected x,y,dy)"));
                 }
-                args.wheels.push((parse_f32(p[0])?, parse_f32(p[1])?, parse_f32(p[2])?));
+                args.actions.push(ScriptAction::Wheel(parse_f32(p[0])?, parse_f32(p[1])?, parse_f32(p[2])?));
+            }
+            "--type" => {
+                let text = it.next().ok_or("--type needs a value")?;
+                args.actions.push(ScriptAction::Type(text));
+            }
+            "--key" => {
+                let raw = it.next().ok_or("--key needs a value")?;
+                let key = match raw.to_ascii_lowercase().as_str() {
+                    "enter" | "return" => KeyAction::Enter,
+                    "newline" | "shift+enter" => KeyAction::InsertNewline,
+                    "backspace" => KeyAction::Backspace,
+                    "delete" => KeyAction::Delete,
+                    "left" => KeyAction::Left,
+                    "right" => KeyAction::Right,
+                    "home" => KeyAction::Home,
+                    "end" => KeyAction::End,
+                    "escape" | "esc" => KeyAction::Escape,
+                    _ => return Err(format!("unknown --key `{raw}`")),
+                };
+                args.actions.push(ScriptAction::Key(key));
+            }
+            "--wait" => {
+                let raw = it.next().ok_or("--wait needs milliseconds")?;
+                let ms = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --wait `{raw}`"))?;
+                args.actions.push(ScriptAction::Wait(ms));
             }
             "--frames" => {
                 let raw = it.next().ok_or("--frames needs a value")?;
@@ -415,10 +448,23 @@ fn run_js_window(args: &CliArgs) -> Result<(), String> {
             handle_input_dispatch(tree.dispatch_ime(&text, committed), "ime", &mut engine, &mut tree, wh);
             ControlFlow::Continue
         }
+        WindowEvent::TimerTick => {
+            match engine.poll_timers(&mut tree) {
+                Ok(true) => wh.request_redraw(),
+                Ok(false) => {}
+                Err(err) => eprintln!("js timer error: {err}"),
+            }
+            ControlFlow::Continue
+        }
         WindowEvent::PointerButton { .. } => ControlFlow::Continue,
         WindowEvent::CloseRequested => ControlFlow::Exit,
         };
         wh.set_animation_active(tree.has_active_animations());
+        wh.schedule_wakeup(
+            engine
+                .next_timer_delay()
+                .map(|d| d.as_millis().min(u32::MAX as u128) as u32),
+        );
         flow
     });
     if args.stats {
@@ -452,19 +498,66 @@ fn run_render_js(args: &CliArgs) -> Result<(), String> {
     let (lw, lh) = (args.width.unwrap_or(720.0), args.height.unwrap_or(320.0));
 
     tree.layout(lw, lh);
-    let mut dispatched = 0usize;
-    for &(cx, cy) in &args.clicks {
-        if let Some((_node, handler)) = tree.dispatch_click(cx, cy) {
-            engine.dispatch_handler(handler, &mut tree).map_err(|e| e.to_string())?;
-            tree.layout(lw, lh);
-            dispatched += 1;
-        }
-    }
-    let mut scrolled = 0usize;
-    for &(wx, wy, dy) in &args.wheels {
-        if tree.dispatch_wheel(wx, wy, dy) {
-            tree.layout(lw, lh);
-            scrolled += 1;
+    let mut actions_run = 0usize;
+    for action in &args.actions {
+        match action {
+            ScriptAction::Click(cx, cy) => {
+                let focus_before = tree.focused();
+                if let Some((_node, handler)) = tree.dispatch_click(*cx, *cy) {
+                    engine.dispatch_handler(handler, &mut tree).map_err(|e| e.to_string())?;
+                }
+                if tree.focused() != focus_before || tree.is_dirty() {
+                    tree.layout(lw, lh);
+                }
+                actions_run += 1;
+            }
+            ScriptAction::Wheel(wx, wy, dy) => {
+                if tree.dispatch_wheel(*wx, *wy, *dy) {
+                    tree.layout(lw, lh);
+                }
+                actions_run += 1;
+            }
+            ScriptAction::Type(text) => {
+                if let InputDispatch::Callback { handler, value, .. } = tree.dispatch_text(text) {
+                    engine.dispatch_handler_arg(handler, Some(&value), &mut tree).map_err(|e| e.to_string())?;
+                }
+                tree.layout(lw, lh);
+                actions_run += 1;
+            }
+            ScriptAction::Key(key) => {
+                if let InputDispatch::Callback { handler, value, .. } = tree.dispatch_key(*key) {
+                    engine.dispatch_handler_arg(handler, Some(&value), &mut tree).map_err(|e| e.to_string())?;
+                }
+                tree.layout(lw, lh);
+                actions_run += 1;
+            }
+            ScriptAction::Wait(ms) => {
+                let deadline = Instant::now() + Duration::from_millis(*ms);
+                let mut last = Instant::now();
+                loop {
+                    let now = Instant::now();
+                    let dt = (now - last).as_secs_f32() * 1000.0;
+                    last = now;
+                    let mut dirty = engine.poll_timers(&mut tree).map_err(|e| e.to_string())?;
+                    dirty |= tree.tick_animations(dt);
+                    if dirty {
+                        tree.layout(lw, lh);
+                    }
+                    if now >= deadline {
+                        break;
+                    }
+                    let rem = deadline.saturating_duration_since(now);
+                    let step = engine
+                        .next_timer_delay()
+                        .unwrap_or(Duration::from_millis(16))
+                        .min(Duration::from_millis(16))
+                        .min(rem);
+                    if !step.is_zero() {
+                        std::thread::sleep(step);
+                    }
+                }
+                actions_run += 1;
+            }
         }
     }
 
@@ -476,8 +569,8 @@ fn run_render_js(args: &CliArgs) -> Result<(), String> {
     if args.stats {
         println!("backend: {backend_label} ({}x{} @ {}x)", fb.width, fb.height, args.scale);
         println!(
-            "nodes: {}, draw commands: {}, clicks: {dispatched}/{}, wheels: {scrolled}/{}",
-            tree.node_count(), cmds.len(), args.clicks.len(), args.wheels.len()
+            "nodes: {}, draw commands: {}, actions: {actions_run}",
+            tree.node_count(), cmds.len()
         );
         println!("total:   {}", fmt_ms(total_start.elapsed()));
     }

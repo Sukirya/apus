@@ -5,7 +5,7 @@ edition.workspace = true
 description = "Apus GPU abstraction layer (HAL) and backends"
 
 [features]
-default = ["vulkan"]
+default = []
 vulkan = ["dep:ash", "dep:naga"]
 
 [dependencies]

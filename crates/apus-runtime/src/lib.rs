@@ -672,6 +672,7 @@ impl UiTree {
         };
         let mut cmds = vec![DrawCmd::Clear(clear)];
         let mut active_clip: Option<GpuRect> = None;
+        let mut scrollbars: Vec<(GpuRect, Option<GpuRect>, f32, f32, f32)> = Vec::new();
 
         for n in &layout.flat {
             let clip = n.clip.map(|c| GpuRect {
@@ -736,6 +737,10 @@ impl UiTree {
             match n.kind {
                 LayoutKind::View => {
                     emit_view_cmds(&mut cmds, n, rect, opacity, is_hovered, is_active, anim_bg);
+                    if n.style.overflow == Overflow::Scroll && n.content_height > n.rect.h + 1.0 {
+                        let scroll_y = ui_node.map_or(0.0, |u| u.scroll_y);
+                        scrollbars.push((rect, clip, n.content_height, scroll_y, opacity));
+                    }
                 }
                 LayoutKind::Text => {
                     emit_text_cmds(&mut cmds, n, rect, opacity, is_selected_text, anim_color);
@@ -743,6 +748,40 @@ impl UiTree {
             }
         }
 
+        if active_clip.is_some() {
+            cmds.push(DrawCmd::PopClip);
+            active_clip = None;
+        }
+        for (rect, parent_clip, content_h, scroll_y, opacity) in scrollbars {
+            if rect.w < 12.0 || rect.h < 20.0 {
+                continue;
+            }
+            if parent_clip != active_clip {
+                if active_clip.is_some() {
+                    cmds.push(DrawCmd::PopClip);
+                }
+                if let Some(c) = parent_clip {
+                    cmds.push(DrawCmd::PushClip(c));
+                }
+                active_clip = parent_clip;
+            }
+            let pad_y = 6.0f32;
+            let track_h = (rect.h - pad_y * 2.0).max(8.0);
+            let thumb_h = (track_h * (rect.h / content_h)).clamp(20.0, track_h);
+            let max_scroll = (content_h - rect.h).max(1.0);
+            let frac = (scroll_y / max_scroll).clamp(0.0, 1.0);
+            let thumb_y = rect.y + pad_y + (track_h - thumb_h) * frac;
+            cmds.push(DrawCmd::FillRect {
+                rect: GpuRect {
+                    x: rect.x + rect.w - 8.0,
+                    y: thumb_y,
+                    w: 4.5,
+                    h: thumb_h,
+                },
+                color: scale_alpha([148, 163, 184, 128], opacity),
+                radius: 2.25,
+            });
+        }
         if active_clip.is_some() {
             cmds.push(DrawCmd::PopClip);
         }
@@ -1630,5 +1669,24 @@ mod tests {
         tree.dispatch_click(r3.x + 5.0, r3.y + 5.0);
         assert_eq!(tree.selected_text().as_deref(), Some("Copyable message"));
         assert_eq!(tree.dispatch_pointer_move(r3.x + 5.0, r3.y + 5.0).1, CursorStyle::Text);
+    }
+
+    #[test]
+    fn overflowing_scroll_container_emits_scrollbar_thumb() {
+        let mut tree = UiTree::new();
+        tree.apply_batch(&[
+            create(1, NodeKind::View), style(1, "overflow", "scroll"), style(1, "height", "100px"),
+            create(2, NodeKind::View), style(2, "height", "300px"),
+            append(1, 2), TreeOp::SetRoot { id: NodeId(1) },
+        ]).unwrap();
+
+        tree.layout(200.0, 100.0).unwrap();
+        let cmds = tree.build_display_list([0, 0, 0, 255]);
+        let thumb = cmds.iter().find_map(|c| match c {
+            DrawCmd::FillRect { rect, radius, .. } if rect.w > 2.0 && rect.w <= 6.0 && *radius >= 2.0 => Some(*rect),
+            _ => None,
+        });
+        let thumb = thumb.expect("expected scrollbar thumb FillRect");
+        assert!(thumb.x > 190.0 && thumb.h >= 20.0 && thumb.h < 100.0);
     }
 }

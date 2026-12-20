@@ -95,6 +95,12 @@ pub enum FlexDirection {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlexWrap {
+    NoWrap,
+    Wrap,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AlignItems {
     Start,
     Center,
@@ -236,6 +242,7 @@ impl Edges {
 pub struct Style {
     pub display: Display,
     pub flex_direction: FlexDirection,
+    pub flex_wrap: FlexWrap,
     pub align_items: AlignItems,
     pub justify_content: JustifyContent,
     pub width: Option<Dimension>,
@@ -286,6 +293,7 @@ impl Default for Style {
         Style {
             display: Display::Flex,
             flex_direction: FlexDirection::Column,
+            flex_wrap: FlexWrap::NoWrap,
             align_items: AlignItems::Stretch,
             justify_content: JustifyContent::Start,
             width: None,
@@ -413,6 +421,13 @@ impl Style {
                             format!("unsupported flex-direction `{value}`"),
                         ))
                     }
+                }
+            }
+            "flex-wrap" => {
+                self.flex_wrap = match value {
+                    "nowrap" => FlexWrap::NoWrap,
+                    "wrap" => FlexWrap::Wrap,
+                    _ => return Err(err(property, format!("unsupported flex-wrap `{value}`"))),
                 }
             }
             "align-items" => {

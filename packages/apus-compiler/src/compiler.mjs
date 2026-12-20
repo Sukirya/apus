@@ -59,6 +59,9 @@ function buildTextContentExpr(factory, children, visit) {
 
   let expr;
   if (parts.length === 1 && parts[0].dynamic) {
+    if (ts.isArrowFunction(parts[0].expr)) {
+      return parts[0].expr;
+    }
     expr = parts[0].expr;
   } else {
     const terms = parts.map((p) =>

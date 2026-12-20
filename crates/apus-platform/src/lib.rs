@@ -92,6 +92,7 @@ pub enum WindowEvent {
         text: String,
         committed: bool,
     },
+    TimerTick,
     RedrawRequested,
     CloseRequested,
 }
@@ -148,6 +149,8 @@ impl WindowHandle {
     pub fn set_cursor(&self, _cursor: CursorKind) {}
 
     pub fn set_animation_active(&self, _active: bool) {}
+
+    pub fn schedule_wakeup(&self, _delay_ms: Option<u32>) {}
 
     pub fn get_clipboard_text(&self) -> Option<String> {
         None

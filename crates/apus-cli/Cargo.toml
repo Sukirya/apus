@@ -9,7 +9,7 @@ name = "apus"
 path = "src/main.rs"
 
 [features]
-default = ["vulkan"]
+default = []
 vulkan = ["apus-gpu/vulkan"]
 
 [dependencies]

@@ -192,6 +192,45 @@ impl std::fmt::Display for RenderError {
 
 impl std::error::Error for RenderError {}
 
+#[derive(Default)]
+struct ClipStack {
+    inline: [Rect; 8],
+    len: usize,
+    overflow: Vec<Rect>,
+}
+
+impl ClipStack {
+    #[inline]
+    fn last(&self) -> Option<Rect> {
+        if let Some(&r) = self.overflow.last() {
+            Some(r)
+        } else if self.len > 0 {
+            Some(self.inline[self.len - 1])
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, r: Rect) {
+        if self.len < self.inline.len() {
+            self.inline[self.len] = r;
+            self.len += 1;
+        } else {
+            self.overflow.push(r);
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) {
+        if !self.overflow.is_empty() {
+            self.overflow.pop();
+        } else if self.len > 0 {
+            self.len -= 1;
+        }
+    }
+}
+
 impl Renderer for SoftwareRenderer {
     type Surface = Framebuffer;
     type Error = RenderError;
@@ -210,9 +249,9 @@ impl Renderer for SoftwareRenderer {
     fn submit(&mut self, surface: &mut Framebuffer, commands: &[DrawCmd]) -> Result<(), RenderError> {
         let s = surface.scale;
         let sc = |r: Rect| Rect { x: r.x * s, y: r.y * s, w: r.w * s, h: r.h * s };
-        let mut clips: Vec<Rect> = Vec::new();
+        let mut clips = ClipStack::default();
         for (idx, cmd) in commands.iter().enumerate() {
-            let clip = clips.last().copied();
+            let clip = clips.last();
             match cmd {
                 DrawCmd::Clear(color) => {
                     surface.opaque = color[3] == 255;

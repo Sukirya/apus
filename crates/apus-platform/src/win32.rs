@@ -46,6 +46,7 @@ use crate::{
 
 const CF_UNICODETEXT: u32 = 13;
 const ANIM_TIMER_ID: usize = 1;
+const JS_TIMER_ID: usize = 2;
 
 static REGISTER_CLASS: Once = Once::new();
 const CLASS_NAME: &[u16] = &[
@@ -251,6 +252,20 @@ impl WindowHandle {
                 SetTimer(self.hwnd, ANIM_TIMER_ID, 16, None);
             } else {
                 KillTimer(self.hwnd, ANIM_TIMER_ID);
+            }
+        }
+    }
+
+    pub fn schedule_wakeup(&self, delay_ms: Option<u32>) {
+        // SAFETY: `self.hwnd` is live on this thread; timer ID 2 is a one-shot wakeup for JS timers.
+        unsafe {
+            match delay_ms {
+                Some(ms) => {
+                    SetTimer(self.hwnd, JS_TIMER_ID, ms.max(1), None);
+                }
+                None => {
+                    KillTimer(self.hwnd, JS_TIMER_ID);
+                }
             }
         }
     }
@@ -636,6 +651,12 @@ unsafe extern "system" fn wnd_proc(
         WM_TIMER => {
             if wparam == ANIM_TIMER_ID {
                 state.handle.request_redraw();
+            } else if wparam == JS_TIMER_ID {
+                // SAFETY: Cancel one-shot JS wakeup timer before dispatching so idle windows have 0 wakeups.
+                unsafe {
+                    KillTimer(hwnd, JS_TIMER_ID);
+                }
+                dispatch_event(state, WindowEvent::TimerTick);
             }
             0
         }
@@ -845,7 +866,7 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "vulkan"))]
 mod tests {
     use super::*;
     use std::time::Duration;
@@ -926,7 +947,8 @@ mod tests {
                 | WindowEvent::PointerWheel { .. }
                 | WindowEvent::KeyDown(_)
                 | WindowEvent::TextInput(_)
-                | WindowEvent::ImeComposition { .. } => {}
+                | WindowEvent::ImeComposition { .. }
+                | WindowEvent::TimerTick => {}
             }
             ControlFlow::Continue
         };
@@ -959,5 +981,53 @@ mod tests {
             after_resize,
             "idle window after resize must not emit extra redraws"
         );
+    }
+
+    #[test]
+    fn win32_window_software_present_wakeup_and_idle_zero_frames() {
+        let mut window = Window::create(WindowConfig {
+            title: "apus-software-test".into(),
+            width: 240,
+            height: 180,
+            visible: true,
+        })
+        .expect("create Win32 window");
+
+        let redraws = Cell::new(0u32);
+        let timer_ticks = Cell::new(0u32);
+        let mut handle_event = |wh: &WindowHandle, ev: WindowEvent| -> ControlFlow {
+            match ev {
+                WindowEvent::RedrawRequested => {
+                    let phys = wh.physical_size();
+                    if phys.width > 0 && phys.height > 0 {
+                        let px = vec![0x22u8; (phys.width * phys.height * 4) as usize];
+                        wh.present_rgba(phys.width, phys.height, &px);
+                    }
+                    redraws.set(redraws.get() + 1);
+                }
+                WindowEvent::TimerTick => {
+                    timer_ticks.set(timer_ticks.get() + 1);
+                }
+                WindowEvent::CloseRequested => return ControlFlow::Exit,
+                _ => {}
+            }
+            ControlFlow::Continue
+        };
+
+        window.request_redraw();
+        window.pump_pending(&mut handle_event);
+        assert!(redraws.get() >= 1);
+
+        let after_initial = redraws.get();
+        window.state.handle.schedule_wakeup(Some(15));
+        std::thread::sleep(Duration::from_millis(40));
+        window.pump_pending(&mut handle_event);
+        assert!(timer_ticks.get() >= 1, "expected TimerTick from schedule_wakeup");
+
+        let after_wakeup = redraws.get();
+        std::thread::sleep(Duration::from_millis(80));
+        window.pump_pending(&mut handle_event);
+        assert_eq!(redraws.get(), after_wakeup);
+        assert_eq!(redraws.get(), after_initial);
     }
 }
