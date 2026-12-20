@@ -24,4 +24,29 @@ export declare function onCleanup(fn: () => void): void;
 export declare function flushOps(): void;
 export declare function view(props?: ViewProps, ...children: Array<number | number[]>): number;
 export declare function text(content: string | number | (() => string | number), props?: TextProps): number;
+export interface ShowProps {
+  when: unknown | (() => unknown);
+  fallback?: number | (() => number);
+  style?: StyleInput;
+  children?: number | (() => number) | Array<number | (() => number)>;
+}
+
+export interface ForProps<T> {
+  each: readonly T[] | (() => readonly T[]);
+  key?: (item: T, index: number) => string | number;
+  style?: StyleInput;
+  children: (item: Signal<T>, index: Signal<number>) => number;
+}
+
+export interface InputProps {
+  value?: string | (() => string);
+  placeholder?: string;
+  style?: StyleInput | (() => StyleInput);
+  onInput?: (value: string) => void;
+  onSubmit?: (value: string) => void;
+}
+
+export declare function input(props?: InputProps): number;
+export declare function Show(props: ShowProps): number;
+export declare function For<T>(props: ForProps<T>): number;
 export declare function mount(rootFn: () => number): () => void;

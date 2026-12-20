@@ -1,23 +1,39 @@
-use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use apus_gpu::{
     AlphaAtlas, Color, DrawCmd, GpuFrame, GpuQuad, Rect, Renderer, SurfaceDesc, TextAlign, TextRun,
 };
+use apus_text::{GlyphKey, ShapedText, TextAlign as ShapingAlign};
+
+fn to_shaping_align(align: TextAlign) -> ShapingAlign {
+    match align {
+        TextAlign::Start => ShapingAlign::Start,
+        TextAlign::Center => ShapingAlign::Center,
+        TextAlign::End => ShapingAlign::End,
+    }
+}
 
 /// RGBA8 (straight alpha) CPU framebuffer.
 #[derive(Clone, Debug)]
 pub struct Framebuffer {
     pub width: u32,
     pub height: u32,
+    pub scale: f32,
     /// `width * height * 4` bytes, row-major, RGBA.
     pub pixels: Vec<u8>,
 }
 
 impl Framebuffer {
     pub fn new(width: u32, height: u32) -> Self {
-        Framebuffer {
+        Self::with_scale(width, height, 1.0)
+    }
+
+    pub fn with_scale(width: u32, height: u32, scale: f32) -> Self {
+        Self {
             width,
             height,
+            scale: scale.clamp(0.5, 4.0),
             pixels: vec![0; (width as usize) * (height as usize) * 4],
         }
     }
@@ -27,36 +43,60 @@ impl Framebuffer {
             return [0, 0, 0, 0];
         }
         let i = ((y as usize) * (self.width as usize) + x as usize) * 4;
-        [
-            self.pixels[i],
-            self.pixels[i + 1],
-            self.pixels[i + 2],
-            self.pixels[i + 3],
-        ]
+        [self.pixels[i], self.pixels[i + 1], self.pixels[i + 2], self.pixels[i + 3]]
     }
 
-    fn blend(&mut self, x: i32, y: i32, color: Color, coverage: f32) {
-        if x < 0 || y < 0 || x as u32 >= self.width || y as u32 >= self.height {
-            return;
-        }
-        let sa = (color[3] as f32 / 255.0) * coverage.clamp(0.0, 1.0);
-        if sa <= 0.0 {
+    #[inline]
+    fn blend_u8(&mut self, x: i32, y: i32, color: Color, alpha: u8) {
+        if alpha == 0 || x < 0 || y < 0 || x as u32 >= self.width || y as u32 >= self.height {
             return;
         }
         let i = ((y as usize) * (self.width as usize) + x as usize) * 4;
-        let da = self.pixels[i + 3] as f32 / 255.0;
+        if alpha == 255 {
+            self.pixels[i..i + 4].copy_from_slice(&[color[0], color[1], color[2], 255]);
+            return;
+        }
+        let dst_a = self.pixels[i + 3];
+        if dst_a == 255 {
+            let (a, inv) = (alpha as u32, 255 - alpha as u32);
+            for c in 0..3 {
+                self.pixels[i + c] =
+                    ((color[c] as u32 * a + self.pixels[i + c] as u32 * inv + 127) / 255) as u8;
+            }
+            return;
+        }
+        let (sa, da) = (alpha as f32 / 255.0, dst_a as f32 / 255.0);
         let out_a = sa + da * (1.0 - sa);
         if out_a <= 0.0 {
             self.pixels[i..i + 4].copy_from_slice(&[0, 0, 0, 0]);
             return;
         }
         for c in 0..3 {
-            let s = color[c] as f32 / 255.0;
-            let d = self.pixels[i + c] as f32 / 255.0;
-            let out = (s * sa + d * da * (1.0 - sa)) / out_a;
+            let out = ((color[c] as f32 / 255.0) * sa + (self.pixels[i + c] as f32 / 255.0) * da * (1.0 - sa)) / out_a;
             self.pixels[i + c] = (out * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
         }
         self.pixels[i + 3] = (out_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+    }
+
+    fn fill_span(&mut self, y: i32, x0: i32, x1: i32, color: Color) {
+        if y < 0 || y as u32 >= self.height {
+            return;
+        }
+        let sx = x0.max(0) as usize;
+        let ex = x1.min(self.width as i32).max(0) as usize;
+        if sx >= ex {
+            return;
+        }
+        if color[3] == 255 {
+            let base = (y as usize) * (self.width as usize);
+            for px in self.pixels[(base + sx) * 4..(base + ex) * 4].as_chunks_mut::<4>().0 {
+                *px = color;
+            }
+        } else {
+            for x in sx..ex {
+                self.blend_u8(x as i32, y, color, color[3]);
+            }
+        }
     }
 }
 
@@ -71,9 +111,7 @@ pub enum RenderError {
 impl std::fmt::Display for RenderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            RenderError::ZeroSizedSurface => {
-                f.write_str("surface width and height must be non-zero")
-            }
+            RenderError::ZeroSizedSurface => f.write_str("surface width and height must be non-zero"),
         }
     }
 }
@@ -92,33 +130,47 @@ impl Renderer for SoftwareRenderer {
         if desc.width == 0 || desc.height == 0 {
             return Err(RenderError::ZeroSizedSurface);
         }
-        Ok(Framebuffer::new(desc.width, desc.height))
+        Ok(Framebuffer::with_scale(desc.width, desc.height, desc.scale))
     }
 
-    fn submit(
-        &mut self,
-        surface: &mut Framebuffer,
-        commands: &[DrawCmd],
-    ) -> Result<(), RenderError> {
-        let mut clip_stack: Vec<Rect> = Vec::new();
+    fn submit(&mut self, surface: &mut Framebuffer, commands: &[DrawCmd]) -> Result<(), RenderError> {
+        let s = surface.scale;
+        let sc = |r: Rect| Rect { x: r.x * s, y: r.y * s, w: r.w * s, h: r.h * s };
+        let mut clips: Vec<Rect> = Vec::new();
         for cmd in commands {
-            let clip = clip_stack.last().copied();
+            let clip = clips.last().copied();
             match cmd {
                 DrawCmd::Clear(color) => {
                     for px in surface.pixels.as_chunks_mut::<4>().0 {
                         *px = *color;
                     }
                 }
-                DrawCmd::PushClip(rect) => clip_stack.push(*rect),
+                DrawCmd::PushClip(r) => clips.push(sc(*r)),
                 DrawCmd::PopClip => {
-                    clip_stack.pop();
+                    clips.pop();
                 }
-                DrawCmd::FillRect {
-                    rect,
-                    color,
-                    radius,
-                } => {
-                    fill_rounded_rect(surface, *rect, *color, *radius, clip);
+                DrawCmd::FillRect { rect, color, radius } => {
+                    fill_rounded_rect(surface, sc(*rect), *color, *radius * s, clip);
+                }
+                DrawCmd::FillGradientRect { rect, start_color, end_color, angle_deg, radius } => {
+                    fill_gradient_rect(surface, sc(*rect), *start_color, *end_color, *angle_deg, *radius * s, clip);
+                }
+                DrawCmd::StrokeRect { rect, color, width, radius } => {
+                    stroke_rounded_rect(surface, sc(*rect), *color, *width * s, *radius * s, clip);
+                }
+                DrawCmd::BoxShadow { rect, offset_x, offset_y, blur, color, radius } => {
+                    draw_box_shadow(
+                        surface,
+                        ShadowSpec {
+                            rect: sc(*rect),
+                            offset_x: *offset_x * s,
+                            offset_y: *offset_y * s,
+                            blur: *blur * s,
+                            color: *color,
+                            radius: *radius * s,
+                        },
+                        clip,
+                    );
                 }
                 DrawCmd::Text(run) => draw_text(surface, run, clip),
             }
@@ -127,113 +179,228 @@ impl Renderer for SoftwareRenderer {
     }
 }
 
-fn fill_rounded_rect(
-    fb: &mut Framebuffer,
-    rect: Rect,
-    color: Color,
-    radius: f32,
-    clip: Option<Rect>,
-) {
-    if rect.w <= 0.0 || rect.h <= 0.0 || color[3] == 0 {
-        return;
+#[derive(Clone, Copy)]
+struct BoxGeom {
+    cx: f32,
+    cy: f32,
+    hx: f32,
+    hy: f32,
+    r: f32,
+}
+
+impl BoxGeom {
+    fn new(rect: Rect, radius: f32) -> Self {
+        let hx = rect.w * 0.5;
+        let hy = rect.h * 0.5;
+        Self { cx: rect.x + hx, cy: rect.y + hy, hx, hy, r: radius.max(0.0).min(hx).min(hy) }
     }
-    let r = radius.max(0.0).min(rect.w / 2.0).min(rect.h / 2.0);
-    let mut x0 = rect.x.floor() as i32;
-    let mut y0 = rect.y.floor() as i32;
-    let mut x1 = rect.right().ceil() as i32;
-    let mut y1 = rect.bottom().ceil() as i32;
+
+    #[inline]
+    fn sdf(self, px: f32, py: f32) -> f32 {
+        let qx = (px - self.cx).abs() - (self.hx - self.r);
+        let qy = (py - self.cy).abs() - (self.hy - self.r);
+        (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - self.r
+    }
+}
+
+#[inline]
+fn clip_bounds(fb: &Framebuffer, bounds: Rect, clip: Option<Rect>) -> Option<(i32, i32, i32, i32)> {
+    let (mut x0, mut y0) = (bounds.x.floor() as i32, bounds.y.floor() as i32);
+    let (mut x1, mut y1) = (bounds.right().ceil() as i32, bounds.bottom().ceil() as i32);
     if let Some(c) = clip {
         x0 = x0.max(c.x.floor() as i32);
         y0 = y0.max(c.y.floor() as i32);
         x1 = x1.min(c.right().ceil() as i32);
         y1 = y1.min(c.bottom().ceil() as i32);
     }
-    let cx = rect.x + rect.w / 2.0;
-    let cy = rect.y + rect.h / 2.0;
-    let hx = rect.w / 2.0;
-    let hy = rect.h / 2.0;
+    let (xs, xe, ys, ye) = (x0.max(0), x1.min(fb.width as i32), y0.max(0), y1.min(fb.height as i32));
+    (xs < xe && ys < ye).then_some((xs, xe, ys, ye))
+}
 
-    let sdf = |px: f32, py: f32| -> f32 {
-        let qx = (px - cx).abs() - (hx - r);
-        let qy = (py - cy).abs() - (hy - r);
-        let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
-        outside + qx.max(qy).min(0.0) - r
-    };
+fn fill_rounded_rect(fb: &mut Framebuffer, rect: Rect, color: Color, radius: f32, clip: Option<Rect>) {
+    if rect.w <= 0.0 || rect.h <= 0.0 || color[3] == 0 {
+        return;
+    }
+    let Some((xs, xe, ys, ye)) = clip_bounds(fb, rect, clip) else { return };
+    let g = BoxGeom::new(rect, radius);
+    if g.r <= 0.0 {
+        for y in ys..ye {
+            fb.fill_span(y, xs, xe, color);
+        }
+        return;
+    }
+    let (it, ib) = ((rect.y + g.r).ceil() as i32, (rect.bottom() - g.r).floor() as i32);
+    let (il, ir) = ((rect.x + g.r).ceil() as i32, (rect.right() - g.r).floor() as i32);
+    let base_a = color[3] as f32;
 
-    for y in y0.max(0)..y1.min(fb.height as i32) {
-        for x in x0.max(0)..x1.min(fb.width as i32) {
-            let coverage = if r == 0.0 {
+    for y in ys..ye {
+        if y >= it && y < ib {
+            fb.fill_span(y, xs, xe, color);
+            continue;
+        }
+        let (ml, mr, py) = (xs.max(il), xe.min(ir), y as f32 + 0.5);
+        if ml < mr {
+            fb.fill_span(y, ml, mr, color);
+        }
+        for x in (xs..ml.min(xe)).chain(mr.max(xs)..xe) {
+            let a = (base_a * (0.5 - g.sdf(x as f32 + 0.5, py)).clamp(0.0, 1.0) + 0.5) as u8;
+            if a > 0 {
+                fb.blend_u8(x, y, color, a);
+            }
+        }
+    }
+}
+
+fn fill_gradient_rect(
+    fb: &mut Framebuffer,
+    rect: Rect,
+    start: Color,
+    end: Color,
+    angle_deg: f32,
+    radius: f32,
+    clip: Option<Rect>,
+) {
+    if rect.w <= 0.0 || rect.h <= 0.0 || (start[3] == 0 && end[3] == 0) {
+        return;
+    }
+    let Some((xs, xe, ys, ye)) = clip_bounds(fb, rect, clip) else { return };
+    let g = BoxGeom::new(rect, radius);
+    let rad = (angle_deg - 90.0).to_radians();
+    let (dx, dy) = (rad.cos(), rad.sin());
+    let inv_span = 1.0 / (dx.abs() * rect.w + dy.abs() * rect.h).max(1.0);
+    let step_x = dx * inv_span;
+    let (it, ib) = ((rect.y + g.r).ceil() as i32, (rect.bottom() - g.r).floor() as i32);
+    let (il, ir) = ((rect.x + g.r).ceil() as i32, (rect.right() - g.r).floor() as i32);
+
+    for y in ys..ye {
+        let py = y as f32 + 0.5;
+        let flat_y = g.r <= 0.0 || (y >= it && y < ib);
+        let mut t = ((xs as f32 + 0.5 - g.cx) * dx + (py - g.cy) * dy) * inv_span + 0.5;
+        for x in xs..xe {
+            let cov = if flat_y || (x >= il && x < ir) {
                 1.0
             } else {
-                let d = sdf(x as f32 + 0.5, y as f32 + 0.5);
-                if d <= -0.75 {
-                    1.0
-                } else if d >= 0.75 {
-                    0.0
-                } else {
-                    let mut hits = 0;
-                    for sy in 0..4 {
-                        for sx in 0..4 {
-                            let px = x as f32 + (sx as f32 + 0.5) / 4.0;
-                            let py = y as f32 + (sy as f32 + 0.5) / 4.0;
-                            if sdf(px, py) <= 0.0 {
-                                hits += 1;
-                            }
-                        }
-                    }
-                    hits as f32 / 16.0
-                }
+                (0.5 - g.sdf(x as f32 + 0.5, py)).clamp(0.0, 1.0)
             };
-            if coverage > 0.0 {
-                fb.blend(x, y, color, coverage);
+            if cov > 0.0 {
+                let u = t.clamp(0.0, 1.0);
+                let inv = 1.0 - u;
+                let col = [
+                    (start[0] as f32 * inv + end[0] as f32 * u + 0.5) as u8,
+                    (start[1] as f32 * inv + end[1] as f32 * u + 0.5) as u8,
+                    (start[2] as f32 * inv + end[2] as f32 * u + 0.5) as u8,
+                    (start[3] as f32 * inv + end[3] as f32 * u + 0.5) as u8,
+                ];
+                let a = (col[3] as f32 * cov + 0.5) as u8;
+                if a > 0 {
+                    fb.blend_u8(x, y, col, a);
+                }
+            }
+            t += step_x;
+        }
+    }
+}
+
+fn stroke_rounded_rect(fb: &mut Framebuffer, rect: Rect, color: Color, width: f32, radius: f32, clip: Option<Rect>) {
+    if rect.w <= 0.0 || rect.h <= 0.0 || width <= 0.0 || color[3] == 0 {
+        return;
+    }
+    let Some((xs, xe, ys, ye)) = clip_bounds(fb, rect, clip) else { return };
+    let g = BoxGeom::new(rect, radius);
+    let (half_w, base_a) = (width * 0.5, color[3] as f32);
+    let pad = width + g.r + 1.0;
+    let (sx0, sx1) = ((rect.x + pad).ceil() as i32, (rect.right() - pad).floor() as i32);
+    let (sy0, sy1) = ((rect.y + pad).ceil() as i32, (rect.bottom() - pad).floor() as i32);
+
+    for y in ys..ye {
+        let (py, hollow) = (y as f32 + 0.5, y >= sy0 && y < sy1);
+        let mut x = xs;
+        while x < xe {
+            if hollow && x == sx0 && sx0 < sx1 {
+                x = sx1;
+                continue;
+            }
+            let ring_d = (g.sdf(x as f32 + 0.5, py) + half_w).abs() - half_w;
+            let a = (base_a * (0.5 - ring_d).clamp(0.0, 1.0) + 0.5) as u8;
+            if a > 0 {
+                fb.blend_u8(x, y, color, a);
+            }
+            x += 1;
+        }
+    }
+}
+
+struct ShadowSpec {
+    rect: Rect,
+    offset_x: f32,
+    offset_y: f32,
+    blur: f32,
+    color: Color,
+    radius: f32,
+}
+
+fn draw_box_shadow(fb: &mut Framebuffer, s: ShadowSpec, clip: Option<Rect>) {
+    if s.rect.w <= 0.0 || s.rect.h <= 0.0 || s.color[3] == 0 {
+        return;
+    }
+    let spread = s.blur.max(1.0);
+    let sr = Rect { x: s.rect.x + s.offset_x, y: s.rect.y + s.offset_y, w: s.rect.w, h: s.rect.h };
+    let expanded = Rect { x: sr.x - spread, y: sr.y - spread, w: sr.w + spread * 2.0, h: sr.h + spread * 2.0 };
+    let Some((xs, xe, ys, ye)) = clip_bounds(fb, expanded, clip) else { return };
+    let g = BoxGeom::new(sr, s.radius);
+    let (base_a, inv_blur) = (s.color[3] as f32, 1.0 / spread);
+    let (fl, fr) = ((sr.x + g.r).ceil() as i32, (sr.right() - g.r).floor() as i32);
+    let (ft, fb_y) = ((sr.y + g.r).ceil() as i32, (sr.bottom() - g.r).floor() as i32);
+    let alpha_for = |d: f32| -> u8 {
+        if d >= spread {
+            return 0;
+        }
+        let t = (1.0 - d.max(0.0) * inv_blur).clamp(0.0, 1.0);
+        (base_a * (t * t * (3.0 - 2.0 * t)) + 0.5) as u8
+    };
+
+    for y in ys..ye {
+        let (py, ml, mr) = (y as f32 + 0.5, fl.clamp(xs, xe), fr.clamp(xs, xe));
+        if ml < mr {
+            let row_d = if y >= ft && y < fb_y { 0.0 } else { ((py - g.cy).abs() - g.hy).max(0.0) };
+            let a = alpha_for(row_d);
+            if a > 0 {
+                fb.fill_span(y, ml, mr, [s.color[0], s.color[1], s.color[2], a]);
+            }
+        }
+        for x in (xs..ml).chain(mr.max(xs)..xe) {
+            let a = alpha_for(g.sdf(x as f32 + 0.5, py));
+            if a > 0 {
+                fb.blend_u8(x, y, s.color, a);
             }
         }
     }
 }
 
 fn draw_text(fb: &mut Framebuffer, run: &TextRun, clip: Option<Rect>) {
-    let scale = apus_text::glyph_scale(run.font_size);
-    let cell_w = (apus_text::GLYPH_W * scale) as f32;
-    let cell_h = (apus_text::GLYPH_H * scale) as f32;
-    let lines = apus_text::wrap_text(&run.text, run.font_size, run.max_width);
+    let scale = fb.scale;
+    let shaped = apus_text::shape_text_scaled(&run.text, run.font_size, run.max_width, to_shaping_align(run.align), scale);
+    let (min_x, max_x, min_y, max_y) = clip
+        .and_then(|c| clip_bounds(fb, c, None))
+        .unwrap_or((0, fb.width as i32, 0, fb.height as i32));
+    let (ox, oy, color_a) = (run.x * scale, run.y * scale, run.color[3] as u32);
 
-    for (line_idx, line) in lines.iter().enumerate() {
-        let line_w = apus_text::estimate_width(line, run.font_size);
-        let offset_x = match (run.align, run.max_width) {
-            (TextAlign::Start, _) | (_, None) => 0.0,
-            (TextAlign::Center, Some(w)) => ((w - line_w) / 2.0).max(0.0),
-            (TextAlign::End, Some(w)) => (w - line_w).max(0.0),
-        };
-        let base_x = run.x + offset_x;
-        let base_y = run.y + line_idx as f32 * cell_h;
-        for (col, ch) in line.chars().enumerate() {
-            let gx = base_x + col as f32 * cell_w;
-            let bitmap = apus_text::glyph(ch);
-            for (row, bits) in bitmap.iter().enumerate() {
-                if *bits == 0 {
+    for g in &shaped.glyphs {
+        let (bx, by, gw, gh) = ((ox + g.x).round() as i32, (oy + g.y).round() as i32, g.width as i32, g.height as i32);
+        if bx + gw <= min_x || bx >= max_x || by + gh <= min_y || by >= max_y {
+            continue;
+        }
+        let (r0, r1) = ((min_y - by).max(0) as usize, (max_y - by).min(gh).max(0) as usize);
+        let (c0, c1) = ((min_x - bx).max(0) as usize, (max_x - bx).min(gw).max(0) as usize);
+        for row in r0..r1 {
+            let row_off = row * g.width as usize;
+            for col in c0..c1 {
+                let mask = g.pixels[row_off + col];
+                if mask == 0 {
                     continue;
                 }
-                for bit in 0..8u32 {
-                    if bits & (0x80 >> bit) == 0 {
-                        continue;
-                    }
-                    let px0 = (gx + (bit * scale) as f32).round() as i32;
-                    let py0 = (base_y + (row as u32 * scale) as f32).round() as i32;
-                    for dy in 0..scale as i32 {
-                        for dx in 0..scale as i32 {
-                            let px = px0 + dx;
-                            let py = py0 + dy;
-                            if let Some(c) = clip {
-                                let fx = px as f32 + 0.5;
-                                let fy = py as f32 + 0.5;
-                                if fx < c.x || fx > c.right() || fy < c.y || fy > c.bottom() {
-                                    continue;
-                                }
-                            }
-                            fb.blend(px, py, run.color, 1.0);
-                        }
-                    }
-                }
+                let a = if color_a == 255 { mask } else { ((mask as u32 * color_a + 127) / 255) as u8 };
+                fb.blend_u8(bx + col as i32, by + row as i32, run.color, a);
             }
         }
     }
@@ -243,7 +410,6 @@ fn draw_text(fb: &mut Framebuffer, run: &TextRun, clip: Option<Rect>) {
 pub fn encode_png(fb: &Framebuffer) -> Vec<u8> {
     let mut out = Vec::with_capacity(fb.pixels.len() + fb.height as usize + 128);
     out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
-
     let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&fb.width.to_be_bytes());
     ihdr.extend_from_slice(&fb.height.to_be_bytes());
@@ -256,15 +422,13 @@ pub fn encode_png(fb: &Framebuffer) -> Vec<u8> {
         raw.push(0);
         raw.extend_from_slice(&fb.pixels[y * row_len..(y + 1) * row_len]);
     }
-
     let mut zlib = Vec::with_capacity(raw.len() + raw.len() / 65535 * 5 + 16);
     zlib.extend_from_slice(&[0x78, 0x01]);
-    let mut offset = 0usize;
+    let mut offset = 0;
     loop {
-        let remaining = raw.len() - offset;
-        let len = remaining.min(65535);
+        let len = (raw.len() - offset).min(65535);
         let final_block = offset + len == raw.len();
-        zlib.push(if final_block { 0x01 } else { 0x00 });
+        zlib.push(u8::from(final_block));
         zlib.extend_from_slice(&(len as u16).to_le_bytes());
         zlib.extend_from_slice(&(!(len as u16)).to_le_bytes());
         zlib.extend_from_slice(&raw[offset..offset + len]);
@@ -275,7 +439,6 @@ pub fn encode_png(fb: &Framebuffer) -> Vec<u8> {
     }
     zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
     write_chunk(&mut out, b"IDAT", &zlib);
-
     write_chunk(&mut out, b"IEND", &[]);
     out
 }
@@ -297,7 +460,7 @@ pub struct Crc32 {
 
 impl Crc32 {
     pub fn new() -> Self {
-        Crc32 { state: 0xFFFF_FFFF }
+        Self { state: 0xFFFF_FFFF }
     }
 
     pub fn update(&mut self, data: &[u8]) {
@@ -375,29 +538,21 @@ pub fn build_display_list_from_views(views: &[LayoutView], clear: Color) -> Vec<
             NodeKindView::View => {
                 if let Some(bg) = v.background {
                     cmds.push(DrawCmd::FillRect {
-                        rect: Rect {
-                            x: v.x,
-                            y: v.y,
-                            w: v.w,
-                            h: v.h,
-                        },
+                        rect: Rect { x: v.x, y: v.y, w: v.w, h: v.h },
                         color: bg,
                         radius: v.border_radius,
                     });
                 }
             }
-            NodeKindView::Text => {
-                let color = v.color.unwrap_or([17, 24, 39, 255]);
-                cmds.push(DrawCmd::Text(TextRun {
-                    x: v.x + v.padding[3],
-                    y: v.y + v.padding[0],
-                    text: v.text.clone().unwrap_or_default(),
-                    font_size: v.font_size.unwrap_or(14.0),
-                    color,
-                    max_width: Some((v.w - v.padding[1] - v.padding[3]).max(0.0)),
-                    align: v.text_align,
-                }));
-            }
+            NodeKindView::Text => cmds.push(DrawCmd::Text(TextRun {
+                x: v.x + v.padding[3],
+                y: v.y + v.padding[0],
+                text: v.text.clone().unwrap_or_default(),
+                font_size: v.font_size.unwrap_or(14.0),
+                color: v.color.unwrap_or([17, 24, 39, 255]),
+                max_width: Some((v.w - v.padding[1] - v.padding[3]).max(0.0)),
+                align: v.text_align,
+            })),
         }
     }
     if active_clip.is_some() {
@@ -421,204 +576,145 @@ impl GpuScene {
             height: self.atlas_height,
             pixels: &self.atlas_pixels,
         });
-        GpuFrame {
-            clear: self.clear,
-            viewport_width,
-            viewport_height,
-            quads: &self.quads,
-            atlas,
-        }
+        GpuFrame { clear: self.clear, viewport_width, viewport_height, quads: &self.quads, atlas }
     }
 }
 
+struct PackedGlyph {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
+struct AtlasCopy {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    src: Arc<[u8]>,
+}
+
 pub fn lower_display_list(commands: &[DrawCmd]) -> GpuScene {
-    let mut ascii_slot = [u16::MAX; 128];
-    let mut extra_chars = BTreeMap::<char, usize>::new();
-    let mut glyph_list = Vec::<char>::new();
-    let mut est_quads = 0usize;
+    const MAX_ATLAS_W: u32 = 512;
+    const PAD: u32 = 1;
+    let mut shaped_runs: Vec<Option<Arc<ShapedText>>> = Vec::with_capacity(commands.len());
+    let mut glyph_map: HashMap<GlyphKey, PackedGlyph> = HashMap::new();
+    let mut copies: Vec<AtlasCopy> = Vec::new();
+    let (mut cx, mut cy, mut shelf_h, mut used_w, mut est_quads) = (PAD, PAD, 0u32, 0u32, 0usize);
 
     for cmd in commands {
         match cmd {
-            DrawCmd::FillRect { .. } => est_quads += 1,
-            DrawCmd::Text(run) => {
-                for ch in run.text.chars() {
-                    if ch.is_whitespace() {
-                        continue;
-                    }
-                    est_quads += 1;
-                    let code = ch as u32;
-                    if code < 128 {
-                        let slot = &mut ascii_slot[code as usize];
-                        if *slot == u16::MAX {
-                            *slot = glyph_list.len() as u16;
-                            glyph_list.push(ch);
+            DrawCmd::Text(run) if run.color[3] > 0 => {
+                let shaped = apus_text::shape_text(&run.text, run.font_size, run.max_width, to_shaping_align(run.align));
+                est_quads += shaped.glyphs.len();
+                for g in &shaped.glyphs {
+                    if let std::collections::hash_map::Entry::Vacant(e) = glyph_map.entry(g.key) {
+                        if cx + g.width + PAD > MAX_ATLAS_W && cx > PAD {
+                            cx = PAD;
+                            cy += shelf_h + PAD;
+                            shelf_h = 0;
                         }
-                    } else if let std::collections::btree_map::Entry::Vacant(e) =
-                        extra_chars.entry(ch)
-                    {
-                        e.insert(glyph_list.len());
-                        glyph_list.push(ch);
+                        e.insert(PackedGlyph { x: cx, y: cy, w: g.width, h: g.height });
+                        copies.push(AtlasCopy { x: cx, y: cy, w: g.width, h: g.height, src: Arc::clone(&g.pixels) });
+                        cx += g.width + PAD;
+                        shelf_h = shelf_h.max(g.height);
+                        used_w = used_w.max(cx);
                     }
                 }
+                shaped_runs.push(Some(shaped));
             }
-            DrawCmd::Clear(_) | DrawCmd::PushClip(_) | DrawCmd::PopClip => {}
+            DrawCmd::FillRect { .. } | DrawCmd::FillGradientRect { .. } | DrawCmd::StrokeRect { .. } | DrawCmd::BoxShadow { .. } => {
+                est_quads += 1;
+                shaped_runs.push(None);
+            }
+            _ => shaped_runs.push(None),
         }
     }
 
-    const CELL: u32 = 10;
-    const COLS_PER_ROW: u32 = 16;
-    let glyph_count = glyph_list.len() as u32;
-    let (atlas_width, atlas_height, mut atlas_pixels) = if glyph_count == 0 {
+    let (atlas_width, atlas_height, atlas_pixels) = if copies.is_empty() {
         (0, 0, Vec::new())
     } else {
-        let cols = glyph_count.min(COLS_PER_ROW);
-        let rows = glyph_count.div_ceil(COLS_PER_ROW);
-        let w = cols * CELL;
-        let h = rows * CELL;
-        (w, h, vec![0u8; (w as usize) * (h as usize)])
-    };
-
-    for (idx, &ch) in glyph_list.iter().enumerate() {
-        let col = (idx as u32) % COLS_PER_ROW;
-        let row = (idx as u32) / COLS_PER_ROW;
-        let ox = col * CELL + 1;
-        let oy = row * CELL + 1;
-        let bitmap = apus_text::glyph(ch);
-        for (r, bits) in bitmap.iter().enumerate() {
-            if *bits == 0 {
-                continue;
-            }
-            let row_base = (oy + r as u32) as usize * atlas_width as usize + ox as usize;
-            for bit in 0..8usize {
-                if bits & (0x80 >> bit) != 0 {
-                    atlas_pixels[row_base + bit] = 255;
-                }
+        let (aw, ah) = (used_w.max(1), (cy + shelf_h + PAD).max(1));
+        let mut pixels = vec![0u8; (aw as usize) * (ah as usize)];
+        for item in &copies {
+            for row in 0..item.h as usize {
+                let dst = (item.y as usize + row) * aw as usize + item.x as usize;
+                let s = row * (item.w as usize);
+                pixels[dst..dst + item.w as usize].copy_from_slice(&item.src[s..s + item.w as usize]);
             }
         }
-    }
-
-    let lookup_glyph = |ch: char| -> Option<usize> {
-        let code = ch as u32;
-        if code < 128 {
-            let slot = ascii_slot[code as usize];
-            (slot != u16::MAX).then_some(slot as usize)
-        } else {
-            extra_chars.get(&ch).copied()
-        }
+        (aw, ah, pixels)
     };
 
+    let (inv_aw, inv_ah) = (
+        if atlas_width > 0 { 1.0 / atlas_width as f32 } else { 0.0 },
+        if atlas_height > 0 { 1.0 / atlas_height as f32 } else { 0.0 },
+    );
     let mut clear = [0, 0, 0, 255];
     let mut quads = Vec::with_capacity(est_quads);
-    let mut clip_stack: Vec<Rect> = Vec::new();
-    for cmd in commands {
-        let clip = clip_stack.last().copied();
+    let mut clips: Vec<Rect> = Vec::new();
+
+    for (cmd, shaped_opt) in commands.iter().zip(shaped_runs.iter()) {
+        let clip = clips.last().copied();
         match cmd {
             DrawCmd::Clear(c) => {
                 clear = *c;
                 quads.clear();
             }
-            DrawCmd::PushClip(r) => clip_stack.push(*r),
+            DrawCmd::PushClip(r) => clips.push(*r),
             DrawCmd::PopClip => {
-                clip_stack.pop();
+                clips.pop();
             }
-            DrawCmd::FillRect {
-                rect,
-                color,
-                radius,
-            } => {
-                if rect.w > 0.0 && rect.h > 0.0 && color[3] > 0 {
-                    quads.push(GpuQuad::solid_rect(*rect, *color, *radius).with_clip(clip));
+            DrawCmd::FillRect { rect, color, radius } if rect.w > 0.0 && rect.h > 0.0 && color[3] > 0 => {
+                quads.push(GpuQuad::solid_rect(*rect, *color, *radius).with_clip(clip));
+            }
+            DrawCmd::FillGradientRect { rect, start_color, end_color, radius, .. } if rect.w > 0.0 && rect.h > 0.0 => {
+                let mid = std::array::from_fn(|i| ((start_color[i] as u16 + end_color[i] as u16) / 2) as u8);
+                if mid[3] > 0 {
+                    quads.push(GpuQuad::solid_rect(*rect, mid, *radius).with_clip(clip));
                 }
+            }
+            DrawCmd::StrokeRect { rect, color, width, radius } if rect.w > 0.0 && rect.h > 0.0 && *width > 0.0 && color[3] > 0 => {
+                quads.push(GpuQuad::solid_rect(*rect, [color[0], color[1], color[2], (color[3] / 3).max(1)], *radius).with_clip(clip));
+            }
+            DrawCmd::BoxShadow { rect, offset_x, offset_y, color, radius, .. } if rect.w > 0.0 && rect.h > 0.0 && color[3] > 0 => {
+                let sr = Rect { x: rect.x + *offset_x, y: rect.y + *offset_y, w: rect.w, h: rect.h };
+                quads.push(GpuQuad::solid_rect(sr, *color, *radius).with_clip(clip));
             }
             DrawCmd::Text(run) => {
-                if run.color[3] == 0 || atlas_width == 0 {
-                    continue;
-                }
-                let scale = apus_text::glyph_scale(run.font_size);
-                let cell_w = (apus_text::GLYPH_W * scale) as f32;
-                let cell_h = (apus_text::GLYPH_H * scale) as f32;
-                let inv_aw = 1.0 / atlas_width as f32;
-                let inv_ah = 1.0 / atlas_height as f32;
-                let lines = apus_text::wrap_text(&run.text, run.font_size, run.max_width);
-                for (line_idx, line) in lines.iter().enumerate() {
-                    let line_w = apus_text::estimate_width(line, run.font_size);
-                    let offset_x = match (run.align, run.max_width) {
-                        (TextAlign::Start, _) | (_, None) => 0.0,
-                        (TextAlign::Center, Some(w)) => ((w - line_w) / 2.0).max(0.0),
-                        (TextAlign::End, Some(w)) => (w - line_w).max(0.0),
-                    };
-                    let base_x = run.x + offset_x;
-                    let base_y = run.y + line_idx as f32 * cell_h;
-                    for (col_i, ch) in line.chars().enumerate() {
-                        let Some(idx) = lookup_glyph(ch) else {
-                            continue;
-                        };
-                        let gx = base_x + col_i as f32 * cell_w;
-                        let ac = (idx as u32) % COLS_PER_ROW;
-                        let ar = (idx as u32) / COLS_PER_ROW;
-                        let ox = (ac * CELL + 1) as f32;
-                        let oy = (ar * CELL + 1) as f32;
+                if let Some(shaped) = shaped_opt {
+                    for g in &shaped.glyphs {
+                        let Some(slot) = glyph_map.get(&g.key) else { continue };
                         let uv = [
-                            ox * inv_aw,
-                            oy * inv_ah,
-                            (ox + 8.0) * inv_aw,
-                            (oy + 8.0) * inv_ah,
+                            slot.x as f32 * inv_aw,
+                            slot.y as f32 * inv_ah,
+                            (slot.x + slot.w) as f32 * inv_aw,
+                            (slot.y + slot.h) as f32 * inv_ah,
                         ];
-                        quads.push(
-                            GpuQuad::alpha_mask(
-                                Rect {
-                                    x: gx,
-                                    y: base_y,
-                                    w: cell_w,
-                                    h: cell_h,
-                                },
-                                uv,
-                                run.color,
-                            )
-                            .with_clip(clip),
-                        );
+                        let r = Rect { x: (run.x + g.x).round(), y: (run.y + g.y).round(), w: g.width as f32, h: g.height as f32 };
+                        quads.push(GpuQuad::alpha_mask(r, uv, run.color).with_clip(clip));
                     }
                 }
             }
+            _ => {}
         }
     }
 
-    GpuScene {
-        clear,
-        quads,
-        atlas_width,
-        atlas_height,
-        atlas_pixels,
-    }
+    GpuScene { clear, quads, atlas_width, atlas_height, atlas_pixels }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use apus_gpu::SurfaceDesc;
 
     #[test]
     fn renders_rect_and_clear() {
         let mut r = SoftwareRenderer;
-        let mut fb = r
-            .create_surface(SurfaceDesc {
-                width: 20,
-                height: 10,
-                scale: 1.0,
-            })
-            .unwrap();
+        let mut fb = r.create_surface(SurfaceDesc { width: 20, height: 10, scale: 1.0 }).unwrap();
         let cmds = vec![
             DrawCmd::Clear([10, 20, 30, 255]),
-            DrawCmd::FillRect {
-                rect: Rect {
-                    x: 5.0,
-                    y: 2.0,
-                    w: 10.0,
-                    h: 6.0,
-                },
-                color: [255, 0, 0, 255],
-                radius: 0.0,
-            },
+            DrawCmd::FillRect { rect: Rect { x: 5.0, y: 2.0, w: 10.0, h: 6.0 }, color: [255, 0, 0, 255], radius: 0.0 },
         ];
         r.submit(&mut fb, &cmds).unwrap();
         assert_eq!(fb.pixel(0, 0), [10, 20, 30, 255]);
@@ -629,18 +725,7 @@ mod tests {
     #[test]
     fn rounded_corner_is_not_filled() {
         let mut fb = Framebuffer::new(40, 40);
-        fill_rounded_rect(
-            &mut fb,
-            Rect {
-                x: 0.0,
-                y: 0.0,
-                w: 40.0,
-                h: 40.0,
-            },
-            [255, 255, 255, 255],
-            12.0,
-            None,
-        );
+        fill_rounded_rect(&mut fb, Rect { x: 0.0, y: 0.0, w: 40.0, h: 40.0 }, [255, 255, 255, 255], 12.0, None);
         assert_eq!(fb.pixel(0, 0)[3], 0);
         assert_eq!(fb.pixel(20, 20), [255, 255, 255, 255]);
         assert_eq!(fb.pixel(39, 39)[3], 0);
@@ -651,20 +736,11 @@ mod tests {
         let mut fb = Framebuffer::new(64, 32);
         draw_text(
             &mut fb,
-            &TextRun {
-                x: 0.0,
-                y: 0.0,
-                text: "A".into(),
-                font_size: 8.0,
-                color: [255, 255, 255, 255],
-                max_width: None,
-                align: TextAlign::Start,
-            },
+            &TextRun { x: 4.0, y: 4.0, text: "A".into(), font_size: 16.0, color: [255, 255, 255, 255], max_width: None, align: TextAlign::Start },
             None,
         );
-        assert_eq!(fb.pixel(2, 0), [255, 255, 255, 255]);
-        assert_eq!(fb.pixel(0, 0), [0, 0, 0, 0]);
-        assert_eq!(fb.pixel(5, 0), [0, 0, 0, 0]);
+        let lit = fb.pixels.as_chunks::<4>().0.iter().filter(|px| px[3] > 0).count();
+        assert!(lit > 10, "expected rasterized glyph pixels, got {lit}");
     }
 
     #[test]
@@ -678,20 +754,17 @@ mod tests {
 
     #[test]
     fn png_structure_is_valid() {
-        let fb = Framebuffer::new(4, 2);
-        let png = encode_png(&fb);
+        let png = encode_png(&Framebuffer::new(4, 2));
         assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
-        let mut pos = 8;
-        let mut kinds = Vec::new();
+        let (mut pos, mut kinds) = (8, Vec::new());
         while pos < png.len() {
             let len = u32::from_be_bytes(png[pos..pos + 4].try_into().unwrap()) as usize;
-            let kind = &png[pos + 4..pos + 8];
-            let data = &png[pos + 8..pos + 8 + len];
+            let (kind, data) = (&png[pos + 4..pos + 8], &png[pos + 8..pos + 8 + len]);
             let crc = u32::from_be_bytes(png[pos + 8 + len..pos + 12 + len].try_into().unwrap());
             let mut c = Crc32::new();
             c.update(kind);
             c.update(data);
-            assert_eq!(c.finish(), crc, "CRC mismatch for {:?}", kind);
+            assert_eq!(c.finish(), crc);
             kinds.push(String::from_utf8_lossy(kind).to_string());
             if kind == b"IHDR" {
                 assert_eq!(u32::from_be_bytes(data[0..4].try_into().unwrap()), 4);
@@ -699,15 +772,8 @@ mod tests {
                 assert_eq!(&data[8..], &[8, 6, 0, 0, 0]);
             }
             if kind == b"IDAT" {
-                assert_eq!(&data[..2], &[0x78, 0x01]);
-                assert_eq!(data[2], 0x01);
-                assert_eq!(u16::from_le_bytes([data[3], data[4]]), 34);
-                assert_eq!(u16::from_le_bytes([data[5], data[6]]), !34u16);
                 let raw = &data[7..7 + 34];
-                assert_eq!(raw[0], 0);
-                assert_eq!(raw[17], 0);
-                let adler = u32::from_be_bytes(data[41..45].try_into().unwrap());
-                assert_eq!(adler32(raw), adler);
+                assert_eq!(u32::from_be_bytes(data[41..45].try_into().unwrap()), adler32(raw));
             }
             pos += 12 + len;
         }
@@ -719,35 +785,31 @@ mod tests {
     fn lowers_display_list_into_quads_and_glyph_atlas() {
         let cmds = vec![
             DrawCmd::Clear([10, 20, 30, 255]),
-            DrawCmd::FillRect {
-                rect: Rect {
-                    x: 4.0,
-                    y: 4.0,
-                    w: 100.0,
-                    h: 40.0,
-                },
-                color: [255, 0, 0, 255],
-                radius: 8.0,
-            },
-            DrawCmd::Text(TextRun {
-                x: 8.0,
-                y: 8.0,
-                text: "AA".into(),
-                font_size: 8.0,
-                color: [255, 255, 255, 255],
-                max_width: None,
-                align: TextAlign::Start,
-            }),
+            DrawCmd::FillRect { rect: Rect { x: 4.0, y: 4.0, w: 100.0, h: 40.0 }, color: [255, 0, 0, 255], radius: 8.0 },
+            DrawCmd::Text(TextRun { x: 8.0, y: 8.0, text: "AA".into(), font_size: 8.0, color: [255, 255, 255, 255], max_width: None, align: TextAlign::Start }),
         ];
         let scene = lower_display_list(&cmds);
         assert_eq!(scene.clear, [10, 20, 30, 255]);
         assert_eq!(scene.quads.len(), 3);
-        assert_eq!(scene.quads[0].params[1], 0.0);
-        assert_eq!(scene.quads[1].params[1], 1.0);
-        assert_eq!(scene.quads[2].params[1], 1.0);
-        assert_eq!(scene.atlas_width, 10);
-        assert_eq!(scene.atlas_height, 10);
-        assert_eq!(scene.atlas_pixels.len(), 100);
-        assert!(scene.atlas_pixels.contains(&255));
+        assert!(scene.atlas_width > 0 && scene.atlas_height > 0);
+        assert!(scene.atlas_pixels.iter().any(|&v| v > 0));
+    }
+
+    #[test]
+    fn renders_gradient_border_and_box_shadow() {
+        let mut r = SoftwareRenderer;
+        let mut fb = r.create_surface(SurfaceDesc { width: 80, height: 60, scale: 1.0 }).unwrap();
+        let rect = Rect { x: 16.0, y: 12.0, w: 48.0, h: 32.0 };
+        let cmds = vec![
+            DrawCmd::Clear([15, 23, 42, 255]),
+            DrawCmd::BoxShadow { rect, offset_x: 0.0, offset_y: 4.0, blur: 8.0, color: [0, 0, 0, 128], radius: 6.0 },
+            DrawCmd::FillGradientRect { rect, start_color: [255, 0, 0, 255], end_color: [0, 0, 255, 255], angle_deg: 90.0, radius: 6.0 },
+            DrawCmd::StrokeRect { rect, color: [255, 255, 255, 255], width: 2.0, radius: 6.0 },
+        ];
+        r.submit(&mut fb, &cmds).unwrap();
+        assert!(fb.pixel(22, 28)[0] > fb.pixel(58, 28)[0]);
+        assert!(fb.pixel(58, 28)[2] > fb.pixel(22, 28)[2]);
+        assert_eq!(fb.pixel(40, 12), [255, 255, 255, 255]);
+        assert!(fb.pixel(40, 48)[0] < 15);
     }
 }

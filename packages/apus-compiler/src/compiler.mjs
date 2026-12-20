@@ -1,6 +1,6 @@
 import ts from "typescript";
 
-const INTRINSICS = new Set(["view", "text"]);
+const INTRINSICS = new Set(["view", "text", "input"]);
 
 function isStaticExpr(expr) {
   return (
@@ -83,7 +83,8 @@ function buildTextContentExpr(factory, children, visit) {
   return wrapGetter(factory, expr);
 }
 
-function buildPropsObject(factory, attributes, visit, isIntrinsic) {
+function buildPropsObject(factory, attributes, visit, tag) {
+  const isIntrinsic = INTRINSICS.has(tag);
   const props = [];
   for (const attr of attributes.properties) {
     if (ts.isJsxSpreadAttribute(attr)) {
@@ -98,7 +99,11 @@ function buildPropsObject(factory, attributes, visit, isIntrinsic) {
       value = factory.createStringLiteral(attr.initializer.text);
     } else if (ts.isJsxExpression(attr.initializer) && attr.initializer.expression) {
       const inner = visit(attr.initializer.expression);
-      if (isIntrinsic && name === "style" && !isStaticExpr(inner) && !ts.isArrowFunction(inner)) {
+      const wrapReactiveProp =
+        (isIntrinsic && (name === "style" || (tag === "input" && name === "value"))) ||
+        (tag === "Show" && (name === "when" || name === "fallback")) ||
+        (tag === "For" && name === "each");
+      if (wrapReactiveProp && !isStaticExpr(inner) && !ts.isArrowFunction(inner)) {
         value = wrapGetter(factory, inner);
       } else {
         value = inner;
@@ -118,6 +123,7 @@ function createApusTransformer(options) {
     return (sourceFile) => {
       let usedView = false;
       let usedText = false;
+      let usedInput = false;
       let defaultExportName = null;
 
       function transformChildren(children, visit) {
@@ -146,14 +152,13 @@ function createApusTransformer(options) {
 
       function transformJsx(tagNameNode, attributes, children, visit) {
         const tag = tagNameNode.getText();
-        const isIntrinsic = INTRINSICS.has(tag);
 
         if (tag === "text") {
           usedText = true;
           const contentExpr = buildTextContentExpr(factory, children, visit);
           const args = [contentExpr];
           if (attributes.properties.length > 0) {
-            args.push(buildPropsObject(factory, attributes, visit, true));
+            args.push(buildPropsObject(factory, attributes, visit, tag));
           }
           return factory.createCallExpression(
             factory.createIdentifier("__apus_text"),
@@ -162,9 +167,19 @@ function createApusTransformer(options) {
           );
         }
 
+        if (tag === "input") {
+          usedInput = true;
+          const propsObj = buildPropsObject(factory, attributes, visit, tag);
+          return factory.createCallExpression(
+            factory.createIdentifier("__apus_input"),
+            undefined,
+            [propsObj]
+          );
+        }
+
         if (tag === "view") {
           usedView = true;
-          const propsObj = buildPropsObject(factory, attributes, visit, true);
+          const propsObj = buildPropsObject(factory, attributes, visit, tag);
           const childExprs = transformChildren(children, visit);
           return factory.createCallExpression(
             factory.createIdentifier("__apus_view"),
@@ -173,21 +188,29 @@ function createApusTransformer(options) {
           );
         }
 
-        const propsObj = buildPropsObject(factory, attributes, visit, isIntrinsic);
+        const propsObj = buildPropsObject(factory, attributes, visit, tag);
         const childExprs = transformChildren(children, visit);
-        const callProps =
-          childExprs.length > 0
-            ? factory.createObjectLiteralExpression(
-                [
-                  ...propsObj.properties,
-                  factory.createPropertyAssignment(
-                    factory.createIdentifier("children"),
-                    factory.createArrayLiteralExpression(childExprs, false)
-                  ),
-                ],
-                false
-              )
-            : propsObj;
+        let childrenValue = null;
+        if (childExprs.length > 0) {
+          if (tag === "Show") {
+            const arr = factory.createArrayLiteralExpression(childExprs, false);
+            childrenValue = wrapGetter(factory, arr);
+          } else {
+            childrenValue = factory.createArrayLiteralExpression(childExprs, false);
+          }
+        }
+        const callProps = childrenValue
+          ? factory.createObjectLiteralExpression(
+              [
+                ...propsObj.properties,
+                factory.createPropertyAssignment(
+                  factory.createIdentifier("children"),
+                  childrenValue
+                ),
+              ],
+              false
+            )
+          : propsObj;
 
         return factory.createCallExpression(
           factory.createIdentifier(tag),
@@ -246,6 +269,15 @@ function createApusTransformer(options) {
             false,
             factory.createIdentifier("text"),
             factory.createIdentifier("__apus_text")
+          )
+        );
+      }
+      if (usedInput) {
+        specifiers.push(
+          factory.createImportSpecifier(
+            false,
+            factory.createIdentifier("input"),
+            factory.createIdentifier("__apus_input")
           )
         );
       }

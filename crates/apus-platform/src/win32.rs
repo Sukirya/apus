@@ -8,24 +8,42 @@ use windows_sys::Win32::Foundation::{
     GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, InvalidateRect, ScreenToClient, UpdateWindow, PAINTSTRUCT,
+    BeginPaint, EndPaint, GetDC, InvalidateRect, ReleaseDC, ScreenToClient, StretchDIBits,
+    UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, PAINTSTRUCT, SRCCOPY,
+};
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForWindow, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows_sys::Win32::UI::Input::Ime::{
+    ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR, GCS_RESULTSTR,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN,
+    VK_RIGHT,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetWindowLongPtrW, LoadCursorW, PeekMessageW, PostQuitMessage, RegisterClassExW,
+    GetWindowLongPtrW, LoadCursorW, PeekMessageW, PostQuitMessage, RegisterClassExW, SetCursor,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-    CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE,
-    SW_SHOW, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SIZE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW, IDC_HAND, IDC_IBEAM, MSG, PM_REMOVE, SWP_NOACTIVATE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 
-use crate::{ButtonState, ControlFlow, PlatformError, PointerButton, WindowConfig, WindowEvent};
+use crate::{
+    ButtonState, ControlFlow, CursorKind, Key, PlatformError, PointerButton, WindowConfig,
+    WindowEvent,
+};
+
+const CF_UNICODETEXT: u32 = 13;
 
 static REGISTER_CLASS: Once = Once::new();
 const CLASS_NAME: &[u16] = &[
@@ -96,6 +114,8 @@ pub struct WindowHandle {
     hwnd: HWND,
     physical: Cell<PhysicalSize>,
     scale: Cell<ScaleFactor>,
+    cursor: Cell<CursorKind>,
+    bgra_scratch: RefCell<Vec<u8>>,
 }
 
 impl WindowHandle {
@@ -149,6 +169,137 @@ impl WindowHandle {
                 rect.bottom - rect.top,
                 SWP_NOZORDER | SWP_NOACTIVATE | 0x0002,
             );
+        }
+    }
+
+    pub fn present_rgba(&self, width: u32, height: u32, rgba: &[u8]) {
+        let expected = (width as usize) * (height as usize) * 4;
+        if width == 0 || height == 0 || rgba.len() < expected {
+            return;
+        }
+        let mut bgra = self.bgra_scratch.borrow_mut();
+        bgra.clear();
+        let cap = bgra.capacity();
+        if cap < expected {
+            bgra.reserve(expected - cap);
+        }
+        for px in rgba[..expected].as_chunks::<4>().0 {
+            bgra.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                biHeight: -(height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: [unsafe { std::mem::zeroed() }],
+        };
+        let client = self.physical.get();
+        let dst_w = client.width.max(1) as i32;
+        let dst_h = client.height.max(1) as i32;
+        // SAFETY: `self.hwnd` is live; `bgra` has `width * height * 4` bytes matching `bmi`.
+        unsafe {
+            let hdc = GetDC(self.hwnd);
+            if !hdc.is_null() {
+                StretchDIBits(
+                    hdc,
+                    0,
+                    0,
+                    dst_w,
+                    dst_h,
+                    0,
+                    0,
+                    width as i32,
+                    height as i32,
+                    bgra.as_ptr() as *const core::ffi::c_void,
+                    &bmi,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                );
+                ReleaseDC(self.hwnd, hdc);
+            }
+        }
+    }
+
+    pub fn set_cursor(&self, cursor: CursorKind) {
+        if self.cursor.get() == cursor {
+            return;
+        }
+        self.cursor.set(cursor);
+        self.apply_cursor_now(cursor);
+    }
+
+    fn apply_cursor_now(&self, cursor: CursorKind) {
+        let id = match cursor {
+            CursorKind::Default => IDC_ARROW,
+            CursorKind::Pointer => IDC_HAND,
+            CursorKind::Text => IDC_IBEAM,
+        };
+        // SAFETY: Standard Win32 system cursor resource IDs.
+        unsafe {
+            let hcur = LoadCursorW(null_mut(), id);
+            if !hcur.is_null() {
+                SetCursor(hcur);
+            }
+        }
+    }
+
+    pub fn get_clipboard_text(&self) -> Option<String> {
+        // SAFETY: Opening and reading `CF_UNICODETEXT` from the Win32 clipboard.
+        unsafe {
+            if OpenClipboard(self.hwnd) == 0 {
+                return None;
+            }
+            let handle = GetClipboardData(CF_UNICODETEXT);
+            let result = if !handle.is_null() {
+                let ptr = GlobalLock(handle) as *const u16;
+                if !ptr.is_null() {
+                    let mut len = 0usize;
+                    while *ptr.add(len) != 0 {
+                        len += 1;
+                    }
+                    let slice = std::slice::from_raw_parts(ptr, len);
+                    let text = String::from_utf16_lossy(slice);
+                    GlobalUnlock(handle);
+                    Some(text)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            CloseClipboard();
+            result
+        }
+    }
+
+    pub fn set_clipboard_text(&self, text: &str) {
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let byte_len = wide.len() * 2;
+        // SAFETY: Writing null-terminated UTF-16 text into a `GMEM_MOVEABLE` block for Win32 clipboard.
+        unsafe {
+            if OpenClipboard(self.hwnd) == 0 {
+                return;
+            }
+            EmptyClipboard();
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+            if !hmem.is_null() {
+                let ptr = GlobalLock(hmem) as *mut u16;
+                if !ptr.is_null() {
+                    std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+                    GlobalUnlock(hmem);
+                    SetClipboardData(CF_UNICODETEXT, hmem);
+                }
+            }
+            CloseClipboard();
         }
     }
 }
@@ -250,6 +401,8 @@ impl Window {
                 hwnd,
                 physical: Cell::new(physical),
                 scale: Cell::new(scale),
+                cursor: Cell::new(CursorKind::Default),
+                bgra_scratch: RefCell::new(Vec::new()),
             },
             callback: RefCell::new(None),
             callback_invoke: Cell::new(None),
@@ -411,6 +564,39 @@ fn pointer_coords(lparam: LPARAM, scale: ScaleFactor) -> (f32, f32) {
     (x, y)
 }
 
+fn read_ime_string(hwnd: HWND, index: u32) -> Option<String> {
+    // SAFETY: `hwnd` is live; `ImmGetContext` returns a valid HIMC or null.
+    let himc = unsafe { ImmGetContext(hwnd) };
+    if himc.is_null() {
+        return None;
+    }
+    // SAFETY: Querying composition string byte length with null buffer.
+    let byte_len = unsafe { ImmGetCompositionStringW(himc, index, null_mut(), 0) };
+    let result = if byte_len > 0 {
+        let u16_len = (byte_len as usize) / 2;
+        let mut buf = vec![0u16; u16_len];
+        // SAFETY: `buf` has `byte_len` bytes of writable space.
+        let written = unsafe {
+            ImmGetCompositionStringW(
+                himc,
+                index,
+                buf.as_mut_ptr() as *mut core::ffi::c_void,
+                byte_len as u32,
+            )
+        };
+        if written > 0 {
+            Some(String::from_utf16_lossy(&buf[..(written as usize) / 2]))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    // SAFETY: Releasing the HIMC acquired from `ImmGetContext`.
+    unsafe { ImmReleaseContext(hwnd, himc) };
+    result
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -533,6 +719,93 @@ unsafe extern "system" fn wnd_proc(
             );
             0
         }
+        WM_SETCURSOR => {
+            if (lparam & 0xFFFF) as u32 == 1 {
+                state.handle.apply_cursor_now(state.handle.cursor.get());
+                return 1;
+            }
+            // SAFETY: Non-client hit-test areas fall back to default resize cursors.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_KEYDOWN => {
+            // SAFETY: `GetKeyState` queries current thread's virtual key state.
+            let ctrl = (unsafe { GetKeyState(VK_CONTROL as i32) } as u16 & 0x8000) != 0;
+            let key = if ctrl {
+                match wparam as u32 {
+                    0x41 => Some(Key::SelectAll),
+                    0x43 => Some(Key::Copy),
+                    0x58 => Some(Key::Cut),
+                    0x56 => Some(Key::Paste),
+                    _ => None,
+                }
+            } else {
+                match wparam as u16 {
+                    VK_BACK => Some(Key::Backspace),
+                    VK_DELETE => Some(Key::Delete),
+                    VK_RETURN => Some(Key::Enter),
+                    VK_LEFT => Some(Key::Left),
+                    VK_RIGHT => Some(Key::Right),
+                    VK_HOME => Some(Key::Home),
+                    VK_END => Some(Key::End),
+                    VK_ESCAPE => Some(Key::Escape),
+                    _ => None,
+                }
+            };
+            if let Some(k) = key {
+                dispatch_event(state, WindowEvent::KeyDown(k));
+                return 0;
+            }
+            // SAFETY: Forwarding unhandled key messages to `DefWindowProcW`.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_CHAR => {
+            let code = wparam as u32;
+            if code >= 0x20 && code != 0x7F {
+                if let Some(ch) = char::from_u32(code) {
+                    dispatch_event(state, WindowEvent::TextInput(ch.to_string()));
+                }
+            }
+            0
+        }
+        WM_IME_COMPOSITION => {
+            let flags = lparam as u32;
+            if (flags & GCS_RESULTSTR) != 0 {
+                if let Some(text) = read_ime_string(hwnd, GCS_RESULTSTR) {
+                    dispatch_event(
+                        state,
+                        WindowEvent::ImeComposition {
+                            text,
+                            committed: true,
+                        },
+                    );
+                }
+                return 0;
+            }
+            if (flags & GCS_COMPSTR) != 0 {
+                let text = read_ime_string(hwnd, GCS_COMPSTR).unwrap_or_default();
+                dispatch_event(
+                    state,
+                    WindowEvent::ImeComposition {
+                        text,
+                        committed: false,
+                    },
+                );
+                return 0;
+            }
+            // SAFETY: Forwarding other IME composition flags to `DefWindowProcW`.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_IME_ENDCOMPOSITION => {
+            dispatch_event(
+                state,
+                WindowEvent::ImeComposition {
+                    text: String::new(),
+                    committed: false,
+                },
+            );
+            // SAFETY: Forwarding `WM_IME_ENDCOMPOSITION` to `DefWindowProcW`.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_CLOSE => {
             dispatch_event(state, WindowEvent::CloseRequested);
             0
@@ -622,7 +895,10 @@ mod tests {
                 WindowEvent::CloseRequested => return ControlFlow::Exit,
                 WindowEvent::PointerMoved { .. }
                 | WindowEvent::PointerButton { .. }
-                | WindowEvent::PointerWheel { .. } => {}
+                | WindowEvent::PointerWheel { .. }
+                | WindowEvent::KeyDown(_)
+                | WindowEvent::TextInput(_)
+                | WindowEvent::ImeComposition { .. } => {}
             }
             ControlFlow::Continue
         };

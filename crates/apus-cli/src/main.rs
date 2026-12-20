@@ -1,17 +1,21 @@
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use apus_gpu::vulkan::VulkanContext;
+use apus_gpu::vulkan::{OffscreenTarget, VulkanContext, WindowTarget};
 use apus_gpu::{DrawCmd, PhysicalSize, Rect as GpuRect, Renderer, SurfaceDesc, TextAlign as GpuTextAlign};
 use apus_ir::{Document, Node, NodeKind};
 use apus_js::JsEngine;
 use apus_layout::{LayoutKind, LayoutNode, LayoutResult, LayoutTree};
-use apus_platform::{ButtonState, ControlFlow, PointerButton, Window, WindowConfig, WindowEvent};
+use apus_platform::{
+    ButtonState, ControlFlow, CursorKind, Key, PointerButton, Window, WindowConfig, WindowEvent,
+    WindowHandle,
+};
 use apus_render::{
     build_display_list_from_views, encode_png, lower_display_list, Framebuffer, LayoutView,
     NodeKindView, SoftwareRenderer,
 };
-use apus_runtime::UiTree;
+use apus_runtime::{CursorStyle, InputDispatch, KeyAction, UiTree};
 use apus_style::{Color as StyleColor, Style};
 
 const USAGE: &str = "\
@@ -20,19 +24,9 @@ apus — Apus CLI
 USAGE:
     apus render-headless <ir.json> [--backend software|vulkan] [--width <px>] [--height <px>] [--scale <f>] [--out <out.png>] [--stats]
     apus preview <ir.json> [--width <px>] [--height <px>] [--stats]
-    apus run-js <app.js> [--width <px>] [--height <px>] [--stats]
+    apus run-js <app.js> [--backend software|vulkan] [--width <px>] [--height <px>] [--stats]
     apus render-js <app.js> [--backend software|vulkan] [--width <px>] [--height <px>] [--scale <f>] [--click <x,y>]... [--wheel <x,y,dy>]... [--out <out.png>] [--stats]
-    apus bench <app.js> [--width <px>] [--height <px>] [--frames <n>]
-
-OPTIONS:
-    --backend <name> Rendering backend: software (default) or vulkan
-    --width <px>     Viewport width in logical px (default: IR width, else 400 / 720 for JS)
-    --height <px>    Viewport height in logical px (default: IR height, else 300 / 320 for JS)
-    --scale <f>      DPI scale factor for offscreen render (default: 1.0)
-    --click <x,y>    Simulate a primary pointer click at logical (x, y) before capture (repeatable)
-    --out <path>     Output PNG path (default: apus/target/hello-chat.png or ./out.png)
-    --stats          Print timings, device info, and process memory usage
-    -h, --help       Show this help
+    apus bench <app.js> [--backend software|vulkan] [--width <px>] [--height <px>] [--frames <n>]
 ";
 
 const CLEAR_COLOR: [u8; 4] = [236, 238, 242, 255];
@@ -47,245 +41,166 @@ fn main() -> ExitCode {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Backend {
     Software,
     Vulkan,
 }
 
-enum Command {
-    RenderHeadless {
-        ir_path: String,
-        backend: Backend,
-        width: Option<f32>,
-        height: Option<f32>,
-        scale: f32,
-        out: Option<String>,
-        stats: bool,
-    },
-    Preview {
-        ir_path: String,
-        width: Option<f32>,
-        height: Option<f32>,
-        stats: bool,
-    },
-    RunJs {
-        js_path: String,
-        width: Option<f32>,
-        height: Option<f32>,
-        stats: bool,
-    },
-    RenderJs(RenderJsOpts),
-    Bench {
-        js_path: String,
-        width: Option<f32>,
-        height: Option<f32>,
-        frames: usize,
-    },
+#[derive(Clone, Copy)]
+enum Subcommand {
+    RenderHeadless,
+    Preview,
+    RunJs,
+    RenderJs,
+    Bench,
 }
 
-struct RenderJsOpts {
-    js_path: String,
+struct CliArgs {
+    cmd: Subcommand,
+    path: String,
     backend: Backend,
     width: Option<f32>,
     height: Option<f32>,
     scale: f32,
     clicks: Vec<(f32, f32)>,
     wheels: Vec<(f32, f32, f32)>,
+    frames: usize,
     out: Option<String>,
     stats: bool,
 }
 
-fn parse_args() -> Result<Command, String> {
+fn parse_args() -> Result<CliArgs, String> {
     let mut it = std::env::args().skip(1);
-    let Some(cmd) = it.next() else {
+    let Some(raw_cmd) = it.next() else {
         return Err(format!("missing subcommand\n\n{USAGE}"));
     };
-    if cmd == "-h" || cmd == "--help" || cmd == "help" {
+    if matches!(raw_cmd.as_str(), "-h" | "--help" | "help") {
         print!("{USAGE}");
         std::process::exit(0);
     }
+    let cmd = match raw_cmd.as_str() {
+        "render-headless" => Subcommand::RenderHeadless,
+        "preview" => Subcommand::Preview,
+        "run-js" => Subcommand::RunJs,
+        "render-js" => Subcommand::RenderJs,
+        "bench" => Subcommand::Bench,
+        _ => return Err(format!("unknown subcommand `{raw_cmd}`\n\n{USAGE}")),
+    };
 
-    let mut path = String::new();
-    let mut backend = Backend::Software;
-    let mut width = None;
-    let mut height = None;
-    let mut scale = 1.0f32;
-    let mut clicks = Vec::new();
-    let mut wheels = Vec::new();
-    let mut frames = 60usize;
-    let mut out = None;
-    let mut stats = false;
+    let mut args = CliArgs {
+        cmd,
+        path: String::new(),
+        backend: Backend::Software,
+        width: None,
+        height: None,
+        scale: 1.0,
+        clicks: Vec::new(),
+        wheels: Vec::new(),
+        frames: 60,
+        out: None,
+        stats: false,
+    };
 
     while let Some(a) = it.next() {
         match a.as_str() {
             "--backend" => {
-                let val = it.next().ok_or("--backend needs a value")?;
-                backend = match val.as_str() {
+                args.backend = match it.next().ok_or("--backend needs a value")?.as_str() {
                     "software" => Backend::Software,
                     "vulkan" => Backend::Vulkan,
-                    other => {
-                        return Err(format!(
-                            "unknown backend `{other}` (expected software|vulkan)"
-                        ))
-                    }
+                    other => return Err(format!("unknown backend `{other}` (expected software|vulkan)")),
                 };
             }
-            "--width" => width = Some(parse_num(&it.next().ok_or("--width needs a value")?)?),
-            "--height" => height = Some(parse_num(&it.next().ok_or("--height needs a value")?)?),
-            "--scale" => scale = parse_num(&it.next().ok_or("--scale needs a value")?)?,
+            "--width" => args.width = Some(parse_pos(&it.next().ok_or("--width needs a value")?)?),
+            "--height" => args.height = Some(parse_pos(&it.next().ok_or("--height needs a value")?)?),
+            "--scale" => args.scale = parse_pos(&it.next().ok_or("--scale needs a value")?)?,
             "--click" => {
                 let raw = it.next().ok_or("--click needs x,y")?;
-                let (xs, ys) = raw
-                    .split_once(',')
-                    .ok_or_else(|| format!("invalid --click `{raw}` (expected x,y)"))?;
-                let x = xs
-                    .trim()
-                    .parse::<f32>()
-                    .map_err(|_| format!("invalid click x `{xs}`"))?;
-                let y = ys
-                    .trim()
-                    .parse::<f32>()
-                    .map_err(|_| format!("invalid click y `{ys}`"))?;
-                clicks.push((x, y));
+                let (xs, ys) = raw.split_once(',').ok_or_else(|| format!("invalid --click `{raw}`"))?;
+                args.clicks.push((parse_f32(xs)?, parse_f32(ys)?));
             }
             "--wheel" => {
                 let raw = it.next().ok_or("--wheel needs x,y,dy")?;
-                let parts: Vec<&str> = raw.split(',').collect();
-                if parts.len() != 3 {
+                let p: Vec<&str> = raw.split(',').collect();
+                if p.len() != 3 {
                     return Err(format!("invalid --wheel `{raw}` (expected x,y,dy)"));
                 }
-                let x = parts[0]
-                    .trim()
-                    .parse::<f32>()
-                    .map_err(|_| format!("invalid wheel x `{}`", parts[0]))?;
-                let y = parts[1]
-                    .trim()
-                    .parse::<f32>()
-                    .map_err(|_| format!("invalid wheel y `{}`", parts[1]))?;
-                let dy = parts[2]
-                    .trim()
-                    .parse::<f32>()
-                    .map_err(|_| format!("invalid wheel dy `{}`", parts[2]))?;
-                wheels.push((x, y, dy));
+                args.wheels.push((parse_f32(p[0])?, parse_f32(p[1])?, parse_f32(p[2])?));
             }
             "--frames" => {
                 let raw = it.next().ok_or("--frames needs a value")?;
-                frames = raw
+                args.frames = raw
                     .parse::<usize>()
                     .ok()
                     .filter(|&n| n > 0)
                     .ok_or_else(|| format!("invalid frame count `{raw}`"))?;
             }
-            "--out" => out = Some(it.next().ok_or("--out needs a value")?),
-            "--stats" => stats = true,
+            "--out" => args.out = Some(it.next().ok_or("--out needs a value")?),
+            "--stats" => args.stats = true,
             "-h" | "--help" => {
                 print!("{USAGE}");
                 std::process::exit(0);
             }
             other if other.starts_with("--") => return Err(format!("unknown option `{other}`")),
-            other if path.is_empty() => path = other.to_string(),
+            other if args.path.is_empty() => args.path = other.to_string(),
             other => return Err(format!("unexpected argument `{other}`")),
         }
     }
-    if path.is_empty() {
+    if args.path.is_empty() {
         return Err("missing input file argument".into());
     }
-
-    match cmd.as_str() {
-        "render-headless" => Ok(Command::RenderHeadless {
-            ir_path: path,
-            backend,
-            width,
-            height,
-            scale,
-            out,
-            stats,
-        }),
-        "preview" => Ok(Command::Preview {
-            ir_path: path,
-            width,
-            height,
-            stats,
-        }),
-        "run-js" => Ok(Command::RunJs {
-            js_path: path,
-            width,
-            height,
-            stats,
-        }),
-        "render-js" => Ok(Command::RenderJs(RenderJsOpts {
-            js_path: path,
-            backend,
-            width,
-            height,
-            scale,
-            clicks,
-            wheels,
-            out,
-            stats,
-        })),
-        "bench" => Ok(Command::Bench {
-            js_path: path,
-            width,
-            height,
-            frames,
-        }),
-        _ => Err(format!("unknown subcommand `{cmd}`\n\n{USAGE}")),
-    }
+    Ok(args)
 }
 
-fn parse_num(s: &str) -> Result<f32, String> {
-    s.parse::<f32>()
+fn parse_pos(s: &str) -> Result<f32, String> {
+    parse_f32(s)
         .ok()
         .filter(|v| v.is_finite() && *v > 0.0)
         .ok_or_else(|| format!("invalid positive number `{s}`"))
 }
 
+fn parse_f32(s: &str) -> Result<f32, String> {
+    s.trim()
+        .parse::<f32>()
+        .map_err(|_| format!("invalid number `{s}`"))
+}
+
 fn run() -> Result<(), String> {
-    match parse_args()? {
-        Command::RenderHeadless {
-            ir_path,
-            backend,
-            width,
-            height,
-            scale,
-            out,
-            stats,
-        } => run_render_headless(&ir_path, backend, width, height, scale, out, stats),
-        Command::Preview {
-            ir_path,
-            width,
-            height,
-            stats,
-        } => run_preview(&ir_path, width, height, stats),
-        Command::RunJs {
-            js_path,
-            width,
-            height,
-            stats,
-        } => run_js_window(&js_path, width, height, stats),
-        Command::RenderJs(opts) => run_render_js(opts),
-        Command::Bench {
-            js_path,
-            width,
-            height,
-            frames,
-        } => run_bench(&js_path, width, height, frames),
+    let args = parse_args()?;
+    match args.cmd {
+        Subcommand::RenderHeadless => run_render_headless(&args),
+        Subcommand::Preview => run_preview(&args),
+        Subcommand::RunJs => run_js_window(&args),
+        Subcommand::RenderJs => run_render_js(&args),
+        Subcommand::Bench => run_bench(&args),
     }
 }
 
-fn load_document(ir_path: &str) -> Result<Document, String> {
-    let src =
-        std::fs::read_to_string(ir_path).map_err(|e| format!("cannot read `{ir_path}`: {e}"))?;
+fn load_document(path: &str) -> Result<Document, String> {
+    let src = std::fs::read_to_string(path).map_err(|e| format!("cannot read `{path}`: {e}"))?;
     apus_ir::document_from_json(&src).map_err(|e| e.to_string())
 }
 
+fn load_js_app(path: &str) -> Result<(JsEngine, UiTree), String> {
+    let src = std::fs::read_to_string(path).map_err(|e| format!("cannot read `{path}`: {e}"))?;
+    let mut engine = JsEngine::new().map_err(|e| e.to_string())?;
+    let mut tree = UiTree::new();
+    engine.eval_module(path, &src, &mut tree).map_err(|e| e.to_string())?;
+    Ok((engine, tree))
+}
+
+fn write_png(out_path: &str, fb: &Framebuffer) -> Result<usize, String> {
+    let png = encode_png(fb);
+    if let Some(parent) = Path::new(out_path).parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create `{}`: {e}", parent.display()))?;
+    }
+    std::fs::write(out_path, &png).map_err(|e| format!("cannot write `{out_path}`: {e}"))?;
+    Ok(png.len())
+}
+
 fn layout_and_display_list(doc: &Document, width: f32, height: f32) -> (LayoutResult, Vec<DrawCmd>) {
-    let tree = LayoutTree {
-        root: to_layout_node(&doc.root),
-    };
-    let layout = apus_layout::layout(&tree, width, height);
+    let layout = apus_layout::layout(&LayoutTree { root: to_layout_node(&doc.root) }, width, height);
     let views: Vec<LayoutView> = layout
         .flat
         .iter()
@@ -313,12 +228,7 @@ fn layout_and_display_list(doc: &Document, width: f32, height: f32) -> (LayoutRe
                 n.style.padding.bottom,
                 n.style.padding.left,
             ],
-            clip: n.clip.map(|c| GpuRect {
-                x: c.x,
-                y: c.y,
-                w: c.w,
-                h: c.h,
-            }),
+            clip: n.clip.map(|c| GpuRect { x: c.x, y: c.y, w: c.w, h: c.h }),
             text: n.text.clone(),
         })
         .collect();
@@ -326,111 +236,105 @@ fn layout_and_display_list(doc: &Document, width: f32, height: f32) -> (LayoutRe
     (layout, cmds)
 }
 
-fn run_render_headless(
-    ir_path: &str,
+fn render_cmds_to_fb(
     backend: Backend,
-    width: Option<f32>,
-    height: Option<f32>,
+    cmds: &[DrawCmd],
+    lw: f32,
+    lh: f32,
     scale: f32,
-    out: Option<String>,
-    stats: bool,
-) -> Result<(), String> {
-    let total_start = Instant::now();
+) -> Result<(String, Framebuffer), String> {
+    let phys_w = (lw * scale).round().max(1.0) as u32;
+    let phys_h = (lh * scale).round().max(1.0) as u32;
+    match backend {
+        Backend::Software => {
+            let mut r = SoftwareRenderer;
+            let mut fb = r
+                .create_surface(SurfaceDesc { width: phys_w, height: phys_h, scale })
+                .map_err(|e| e.to_string())?;
+            r.submit(&mut fb, cmds).map_err(|e| e.to_string())?;
+            Ok((r.name().to_string(), fb))
+        }
+        Backend::Vulkan => {
+            let mut vk = VulkanContext::new(false).map_err(|e| e.to_string())?;
+            let info = vk.device_info().clone();
+            let target = vk
+                .create_offscreen(PhysicalSize { width: phys_w, height: phys_h })
+                .map_err(|e| e.to_string())?;
+            let scene = lower_display_list(cmds);
+            let pixels = vk
+                .render_offscreen(&target, &scene.as_frame(lw, lh))
+                .map_err(|e| e.to_string())?;
+            let label = format!(
+                "vulkan ({}, {}.{}.{})",
+                info.name, info.api_version.0, info.api_version.1, info.api_version.2
+            );
+            Ok((label, Framebuffer { width: phys_w, height: phys_h, scale, pixels }))
+        }
+    }
+}
 
+fn run_render_headless(args: &CliArgs) -> Result<(), String> {
+    let total_start = Instant::now();
     let t = Instant::now();
-    let doc = load_document(ir_path)?;
+    let doc = load_document(&args.path)?;
     let parse_time = t.elapsed();
 
-    let logical_w = width.or(doc.width).unwrap_or(400.0);
-    let logical_h = height.or(doc.height).unwrap_or(300.0);
-    let phys_w = (logical_w * scale).round().max(1.0) as u32;
-    let phys_h = (logical_h * scale).round().max(1.0) as u32;
+    let lw = args.width.or(doc.width).unwrap_or(400.0);
+    let lh = args.height.or(doc.height).unwrap_or(300.0);
 
     let t = Instant::now();
-    let (layout, cmds) = layout_and_display_list(&doc, logical_w, logical_h);
+    let (layout, cmds) = layout_and_display_list(&doc, lw, lh);
     let layout_time = t.elapsed();
 
     let t = Instant::now();
-    let (backend_label, fb) =
-        render_cmds_to_fb(backend, &cmds, logical_w, logical_h, phys_w, phys_h, scale)?;
-    let png = encode_png(&fb);
+    let (backend_label, fb) = render_cmds_to_fb(args.backend, &cmds, lw, lh, args.scale)?;
+    let out_path = args.out.clone().unwrap_or_else(|| {
+        if Path::new("apus").is_dir() { "apus/target/hello-chat.png" } else { "out.png" }.into()
+    });
+    let png_len = write_png(&out_path, &fb)?;
     let render_time = t.elapsed();
 
-    let out_path = out.unwrap_or_else(|| {
-        if std::path::Path::new("apus").is_dir() {
-            "apus/target/hello-chat.png".to_string()
-        } else {
-            "out.png".to_string()
-        }
-    });
-    if let Some(parent) = std::path::Path::new(&out_path).parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create `{}`: {e}", parent.display()))?;
-        }
-    }
-    std::fs::write(&out_path, &png).map_err(|e| format!("cannot write `{out_path}`: {e}"))?;
-    let total = total_start.elapsed();
-
-    if stats {
-        println!("backend: {backend_label} ({phys_w}x{phys_h} @ {scale}x)");
-        println!(
-            "nodes: {} (layout boxes), draw commands: {}",
-            layout.flat.len(),
-            cmds.len()
-        );
+    if args.stats {
+        println!("backend: {backend_label} ({}x{} @ {}x)", fb.width, fb.height, args.scale);
+        println!("nodes: {} (layout boxes), draw commands: {}", layout.flat.len(), cmds.len());
         println!("parse:   {}", fmt_ms(parse_time));
         println!("layout:  {}", fmt_ms(layout_time));
         println!("render:  {}", fmt_ms(render_time));
-        println!("total:   {}", fmt_ms(total));
-        if let Some(mem) = process_memory() {
+        println!("total:   {}", fmt_ms(total_start.elapsed()));
+        if let Some(m) = process_memory() {
             println!(
                 "memory:  working set {} KiB, peak working set {} KiB",
-                mem.working_set / 1024,
-                mem.peak_working_set / 1024
+                m.working_set / 1024,
+                m.peak_working_set / 1024
             );
         }
     }
-    println!("wrote {out_path} ({} bytes, {phys_w}x{phys_h})", png.len());
+    println!("wrote {out_path} ({png_len} bytes, {}x{})", fb.width, fb.height);
     Ok(())
 }
 
-fn run_preview(
-    ir_path: &str,
-    width: Option<f32>,
-    height: Option<f32>,
-    stats: bool,
-) -> Result<(), String> {
-    let doc = load_document(ir_path)?;
-    let init_w = width.or(doc.width).unwrap_or(400.0).round() as u32;
-    let init_h = height.or(doc.height).unwrap_or(300.0).round() as u32;
+fn run_preview(args: &CliArgs) -> Result<(), String> {
+    let doc = load_document(&args.path)?;
+    let init_w = args.width.or(doc.width).unwrap_or(400.0).round() as u32;
+    let init_h = args.height.or(doc.height).unwrap_or(300.0).round() as u32;
 
-    let window = Window::create(WindowConfig::new(format!("Apus — {ir_path}"), init_w, init_h))
+    let window = Window::create(WindowConfig::new(format!("Apus — {}", args.path), init_w, init_h))
         .map_err(|e| e.to_string())?;
     let mut vk = VulkanContext::new(true).map_err(|e| e.to_string())?;
-    if stats {
-        let info = vk.device_info();
-        println!(
-            "vulkan device: {} ({}.{}.{})",
-            info.name, info.api_version.0, info.api_version.1, info.api_version.2
-        );
-    }
     let mut target = vk
         .create_window_target(window.raw_handle(), window.physical_size())
         .map_err(|e| e.to_string())?;
 
     let mut frame_count = 0u64;
     window.run(|wh, event| match event {
-        WindowEvent::Resized { physical, .. }
-        | WindowEvent::ScaleFactorChanged { physical, .. } => {
+        WindowEvent::Resized { physical, .. } | WindowEvent::ScaleFactorChanged { physical, .. } => {
             target.resize(physical);
             ControlFlow::Continue
         }
         WindowEvent::RedrawRequested => {
             let scale = wh.scale_factor();
             let phys = wh.physical_size();
-            let lw = scale.logical_width(phys);
-            let lh = scale.logical_height(phys);
+            let (lw, lh) = (scale.logical_width(phys), scale.logical_height(phys));
             let (_layout, cmds) = layout_and_display_list(&doc, lw, lh);
             let scene = lower_display_list(&cmds);
             if let Err(err) = vk.render_window(&mut target, &scene.as_frame(lw, lh)) {
@@ -438,175 +342,150 @@ fn run_preview(
                 return ControlFlow::Exit;
             }
             frame_count += 1;
-            if stats {
+            if args.stats {
                 println!(
                     "frame {frame_count}: {}x{} @ {}x ({} quads)",
-                    phys.width,
-                    phys.height,
-                    scale.as_f32(),
-                    scene.quads.len()
+                    phys.width, phys.height, scale.as_f32(), scene.quads.len()
                 );
             }
             ControlFlow::Continue
         }
-        WindowEvent::PointerButton {
-            button,
-            state,
-            x,
-            y,
-        } => {
-            if stats {
-                println!("pointer {button:?} {state:?} at ({x:.1}, {y:.1})");
-            }
-            ControlFlow::Continue
-        }
-        WindowEvent::PointerMoved { .. } | WindowEvent::PointerWheel { .. } => {
-            ControlFlow::Continue
-        }
         WindowEvent::CloseRequested => ControlFlow::Exit,
+        _ => ControlFlow::Continue,
     });
-    if stats {
+    if args.stats {
         println!("exited after {frame_count} rendered frames");
     }
     Ok(())
 }
 
-fn render_cmds_to_fb(
-    backend: Backend,
-    cmds: &[DrawCmd],
-    logical_w: f32,
-    logical_h: f32,
-    phys_w: u32,
-    phys_h: u32,
-    scale: f32,
-) -> Result<(String, Framebuffer), String> {
-    match backend {
-        Backend::Software => {
-            let mut renderer = SoftwareRenderer;
-            let mut surface = renderer
-                .create_surface(SurfaceDesc {
-                    width: phys_w,
-                    height: phys_h,
-                    scale,
-                })
-                .map_err(|e| e.to_string())?;
-            renderer
-                .submit(&mut surface, cmds)
-                .map_err(|e| e.to_string())?;
-            Ok((renderer.name().to_string(), surface))
-        }
-        Backend::Vulkan => {
-            let mut vk = VulkanContext::new(false).map_err(|e| e.to_string())?;
-            let info = vk.device_info().clone();
-            let target = vk
-                .create_offscreen(PhysicalSize {
-                    width: phys_w,
-                    height: phys_h,
-                })
-                .map_err(|e| e.to_string())?;
-            let scene = lower_display_list(cmds);
-            let pixels = vk
-                .render_offscreen(&target, &scene.as_frame(logical_w, logical_h))
-                .map_err(|e| e.to_string())?;
-            let label = format!(
-                "vulkan ({}, {}.{}.{})",
-                info.name, info.api_version.0, info.api_version.1, info.api_version.2
-            );
-            Ok((
-                label,
-                Framebuffer {
-                    width: phys_w,
-                    height: phys_h,
-                    pixels,
-                },
-            ))
-        }
-    }
+enum WindowRenderer {
+    Vulkan {
+        vk: Box<VulkanContext>,
+        target: Box<WindowTarget>,
+    },
+    Software {
+        renderer: SoftwareRenderer,
+        fb: Option<Framebuffer>,
+    },
 }
 
-fn run_js_window(
-    js_path: &str,
-    width: Option<f32>,
-    height: Option<f32>,
-    stats: bool,
-) -> Result<(), String> {
-    let source =
-        std::fs::read_to_string(js_path).map_err(|e| format!("cannot read `{js_path}`: {e}"))?;
-    let mut engine = JsEngine::new().map_err(|e| e.to_string())?;
-    let mut tree = UiTree::new();
-    engine
-        .eval_module(js_path, &source, &mut tree)
+fn run_js_window(args: &CliArgs) -> Result<(), String> {
+    let (mut engine, mut tree) = load_js_app(&args.path)?;
+    let init_w = args.width.unwrap_or(720.0).round() as u32;
+    let init_h = args.height.unwrap_or(320.0).round() as u32;
+    let window = Window::create(WindowConfig::new(format!("Apus — {}", args.path), init_w, init_h))
         .map_err(|e| e.to_string())?;
 
-    let init_w = width.unwrap_or(720.0).round() as u32;
-    let init_h = height.unwrap_or(320.0).round() as u32;
-    let window = Window::create(WindowConfig::new(format!("Apus — {js_path}"), init_w, init_h))
-        .map_err(|e| e.to_string())?;
-    let mut vk = VulkanContext::new(true).map_err(|e| e.to_string())?;
-    if stats {
-        let info = vk.device_info();
-        println!(
-            "vulkan device: {} ({}.{}.{})",
-            info.name, info.api_version.0, info.api_version.1, info.api_version.2
-        );
-    }
-    let mut target = vk
-        .create_window_target(window.raw_handle(), window.physical_size())
-        .map_err(|e| e.to_string())?;
+    let mut win_renderer = match args.backend {
+        Backend::Vulkan => {
+            let vk = VulkanContext::new(true).map_err(|e| e.to_string())?;
+            if args.stats {
+                let info = vk.device_info();
+                println!(
+                    "backend: vulkan ({}, {}.{}.{})",
+                    info.name, info.api_version.0, info.api_version.1, info.api_version.2
+                );
+            }
+            let target = vk
+                .create_window_target(window.raw_handle(), window.physical_size())
+                .map_err(|e| e.to_string())?;
+            WindowRenderer::Vulkan { vk: Box::new(vk), target: Box::new(target) }
+        }
+        Backend::Software => {
+            if args.stats {
+                println!("backend: software (Win32 GDI DIB, zero GPU driver)");
+            }
+            WindowRenderer::Software { renderer: SoftwareRenderer, fb: None }
+        }
+    };
 
     let mut frame_count = 0u64;
     window.run(|wh, event| match event {
-        WindowEvent::Resized { physical, .. }
-        | WindowEvent::ScaleFactorChanged { physical, .. } => {
-            target.resize(physical);
+        WindowEvent::Resized { physical, .. } | WindowEvent::ScaleFactorChanged { physical, .. } => {
+            if let WindowRenderer::Vulkan { ref mut target, .. } = win_renderer {
+                target.resize(physical);
+            }
             ControlFlow::Continue
         }
         WindowEvent::RedrawRequested => {
             let scale = wh.scale_factor();
             let phys = wh.physical_size();
-            let lw = scale.logical_width(phys);
-            let lh = scale.logical_height(phys);
+            let (lw, lh) = (scale.logical_width(phys), scale.logical_height(phys));
             tree.layout(lw, lh);
             let cmds = tree.build_display_list(CLEAR_COLOR);
-            let scene = lower_display_list(&cmds);
-            if let Err(err) = vk.render_window(&mut target, &scene.as_frame(lw, lh)) {
-                eprintln!("render error: {err}");
-                return ControlFlow::Exit;
-            }
+            let (label, count) = match win_renderer {
+                WindowRenderer::Vulkan { ref mut vk, ref mut target } => {
+                    let scene = lower_display_list(&cmds);
+                    if let Err(err) = vk.render_window(target, &scene.as_frame(lw, lh)) {
+                        eprintln!("render error: {err}");
+                        return ControlFlow::Exit;
+                    }
+                    ("quads", scene.quads.len())
+                }
+                WindowRenderer::Software { ref mut renderer, ref mut fb } => {
+                    let (sw, sh, dpi) = (phys.width.max(1), phys.height.max(1), scale.as_f32());
+                    let surface = match fb {
+                        Some(b) if b.width == sw && b.height == sh && (b.scale - dpi).abs() < 0.001 => b,
+                        slot => match renderer.create_surface(SurfaceDesc { width: sw, height: sh, scale: dpi }) {
+                            Ok(new_fb) => slot.insert(new_fb),
+                            Err(_) => return ControlFlow::Continue,
+                        },
+                    };
+                    if let Err(err) = renderer.submit(surface, &cmds) {
+                        eprintln!("render error: {err}");
+                        return ControlFlow::Exit;
+                    }
+                    wh.present_rgba(surface.width, surface.height, &surface.pixels);
+                    ("cmds", cmds.len())
+                }
+            };
             frame_count += 1;
-            if stats {
+            if args.stats {
+                let ws = process_memory()
+                    .map(|m| format!(", ws={} KiB", m.working_set / 1024))
+                    .unwrap_or_default();
                 println!(
-                    "frame {frame_count}: {}x{} @ {}x ({} nodes, {} quads)",
-                    phys.width,
-                    phys.height,
-                    scale.as_f32(),
-                    tree.node_count(),
-                    scene.quads.len()
+                    "frame {frame_count}: {}x{} @ {}x ({} nodes, {count} {label}{ws})",
+                    phys.width, phys.height, scale.as_f32(), tree.node_count()
                 );
             }
             ControlFlow::Continue
         }
-        WindowEvent::PointerButton {
-            button: PointerButton::Primary,
-            state: ButtonState::Pressed,
-            x,
-            y,
-        } => {
+        WindowEvent::PointerButton { button: PointerButton::Primary, state: ButtonState::Pressed, x, y } => {
+            let focus_before = tree.focused();
+            let mut redraw = false;
             if let Some((node_id, handler_id)) = tree.dispatch_click(x, y) {
                 match engine.dispatch_handler(handler_id, &mut tree) {
                     Ok(changed) => {
-                        if stats {
-                            println!(
-                                "click ({x:.1}, {y:.1}) -> node {}, handler {}, dirty={changed}",
-                                node_id.0, handler_id.0
-                            );
+                        if args.stats {
+                            println!("click ({x:.1}, {y:.1}) -> node {}, handler {}, dirty={changed}", node_id.0, handler_id.0);
                         }
-                        if changed {
-                            wh.request_redraw();
-                        }
+                        redraw = changed;
                     }
                     Err(err) => eprintln!("js handler error: {err}"),
                 }
+            }
+            if redraw || tree.focused() != focus_before || tree.is_dirty() {
+                wh.request_redraw();
+            }
+            ControlFlow::Continue
+        }
+        WindowEvent::PointerButton { button: PointerButton::Primary, state: ButtonState::Released, .. } => {
+            if tree.dispatch_pointer_up() {
+                wh.request_redraw();
+            }
+            ControlFlow::Continue
+        }
+        WindowEvent::PointerMoved { x, y } => {
+            let (changed, cursor) = tree.dispatch_pointer_move(x, y);
+            wh.set_cursor(match cursor {
+                CursorStyle::Default => CursorKind::Default,
+                CursorStyle::Pointer => CursorKind::Pointer,
+                CursorStyle::Text => CursorKind::Text,
+            });
+            if changed {
+                wh.request_redraw();
             }
             ControlFlow::Continue
         }
@@ -616,168 +495,200 @@ fn run_js_window(
             }
             ControlFlow::Continue
         }
-        WindowEvent::PointerButton { .. } | WindowEvent::PointerMoved { .. } => {
+        WindowEvent::KeyDown(key) => {
+            let (label, dispatch) = match key {
+                Key::Copy => {
+                    if let Some(sel) = tree.selected_text() {
+                        wh.set_clipboard_text(&sel);
+                    }
+                    return ControlFlow::Continue;
+                }
+                Key::Cut => {
+                    let (cut, d) = tree.cut_selection();
+                    if let Some(sel) = cut {
+                        wh.set_clipboard_text(&sel);
+                    }
+                    ("cut", d)
+                }
+                Key::Paste => (
+                    "paste",
+                    wh.get_clipboard_text()
+                        .map(|c| tree.dispatch_text(&c.replace(['\r', '\n'], " ")))
+                        .unwrap_or(InputDispatch::None),
+                ),
+                Key::Backspace => ("key", tree.dispatch_key(KeyAction::Backspace)),
+                Key::Delete => ("key", tree.dispatch_key(KeyAction::Delete)),
+                Key::Enter => ("key", tree.dispatch_key(KeyAction::Enter)),
+                Key::Left => ("key", tree.dispatch_key(KeyAction::Left)),
+                Key::Right => ("key", tree.dispatch_key(KeyAction::Right)),
+                Key::Home => ("key", tree.dispatch_key(KeyAction::Home)),
+                Key::End => ("key", tree.dispatch_key(KeyAction::End)),
+                Key::Escape => ("key", tree.dispatch_key(KeyAction::Escape)),
+                Key::SelectAll => ("key", tree.dispatch_key(KeyAction::SelectAll)),
+            };
+            handle_input_dispatch(dispatch, label, &mut engine, &mut tree, wh);
             ControlFlow::Continue
         }
+        WindowEvent::TextInput(text) => {
+            handle_input_dispatch(tree.dispatch_text(&text), "input", &mut engine, &mut tree, wh);
+            ControlFlow::Continue
+        }
+        WindowEvent::ImeComposition { text, committed } => {
+            handle_input_dispatch(tree.dispatch_ime(&text, committed), "ime", &mut engine, &mut tree, wh);
+            ControlFlow::Continue
+        }
+        WindowEvent::PointerButton { .. } => ControlFlow::Continue,
         WindowEvent::CloseRequested => ControlFlow::Exit,
     });
-    if stats {
+    if args.stats {
         println!("exited after {frame_count} rendered frames");
     }
     Ok(())
 }
 
-fn run_render_js(opts: RenderJsOpts) -> Result<(), String> {
+fn handle_input_dispatch(
+    dispatch: InputDispatch,
+    label: &str,
+    engine: &mut JsEngine,
+    tree: &mut UiTree,
+    wh: &WindowHandle,
+) {
+    match dispatch {
+        InputDispatch::None => {}
+        InputDispatch::RedrawOnly => wh.request_redraw(),
+        InputDispatch::Callback { handler, value, .. } => {
+            if let Err(err) = engine.dispatch_handler_arg(handler, Some(&value), tree) {
+                eprintln!("js {label} handler error: {err}");
+            }
+            wh.request_redraw();
+        }
+    }
+}
+
+fn run_render_js(args: &CliArgs) -> Result<(), String> {
     let total_start = Instant::now();
-    let source = std::fs::read_to_string(&opts.js_path)
-        .map_err(|e| format!("cannot read `{}`: {e}", opts.js_path))?;
-    let mut engine = JsEngine::new().map_err(|e| e.to_string())?;
-    let mut tree = UiTree::new();
-    engine
-        .eval_module(&opts.js_path, &source, &mut tree)
-        .map_err(|e| e.to_string())?;
+    let (mut engine, mut tree) = load_js_app(&args.path)?;
+    let (lw, lh) = (args.width.unwrap_or(720.0), args.height.unwrap_or(320.0));
 
-    let logical_w = opts.width.unwrap_or(720.0);
-    let logical_h = opts.height.unwrap_or(320.0);
-    let phys_w = (logical_w * opts.scale).round().max(1.0) as u32;
-    let phys_h = (logical_h * opts.scale).round().max(1.0) as u32;
-
-    tree.layout(logical_w, logical_h);
+    tree.layout(lw, lh);
     let mut dispatched = 0usize;
-    for &(cx, cy) in &opts.clicks {
+    for &(cx, cy) in &args.clicks {
         if let Some((_node, handler)) = tree.dispatch_click(cx, cy) {
-            engine
-                .dispatch_handler(handler, &mut tree)
-                .map_err(|e| e.to_string())?;
-            tree.layout(logical_w, logical_h);
+            engine.dispatch_handler(handler, &mut tree).map_err(|e| e.to_string())?;
+            tree.layout(lw, lh);
             dispatched += 1;
         }
     }
     let mut scrolled = 0usize;
-    for &(wx, wy, dy) in &opts.wheels {
+    for &(wx, wy, dy) in &args.wheels {
         if tree.dispatch_wheel(wx, wy, dy) {
-            tree.layout(logical_w, logical_h);
+            tree.layout(lw, lh);
             scrolled += 1;
         }
     }
 
     let cmds = tree.build_display_list(CLEAR_COLOR);
-    let (backend_label, fb) = render_cmds_to_fb(
-        opts.backend,
-        &cmds,
-        logical_w,
-        logical_h,
-        phys_w,
-        phys_h,
-        opts.scale,
-    )?;
-    let png = encode_png(&fb);
+    let (backend_label, fb) = render_cmds_to_fb(args.backend, &cmds, lw, lh, args.scale)?;
+    let out_path = args.out.clone().unwrap_or_else(|| "out.png".into());
+    let png_len = write_png(&out_path, &fb)?;
 
-    let out_path = opts.out.unwrap_or_else(|| "out.png".to_string());
-    if let Some(parent) = std::path::Path::new(&out_path).parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create `{}`: {e}", parent.display()))?;
-        }
-    }
-    std::fs::write(&out_path, &png).map_err(|e| format!("cannot write `{out_path}`: {e}"))?;
-    let total = total_start.elapsed();
-
-    if opts.stats {
-        println!("backend: {backend_label} ({phys_w}x{phys_h} @ {}x)", opts.scale);
+    if args.stats {
+        println!("backend: {backend_label} ({}x{} @ {}x)", fb.width, fb.height, args.scale);
         println!(
             "nodes: {}, draw commands: {}, clicks: {dispatched}/{}, wheels: {scrolled}/{}",
-            tree.node_count(),
-            cmds.len(),
-            opts.clicks.len(),
-            opts.wheels.len()
+            tree.node_count(), cmds.len(), args.clicks.len(), args.wheels.len()
         );
-        println!("total:   {}", fmt_ms(total));
+        println!("total:   {}", fmt_ms(total_start.elapsed()));
     }
-    println!("wrote {out_path} ({} bytes, {phys_w}x{phys_h})", png.len());
+    println!("wrote {out_path} ({png_len} bytes, {}x{})", fb.width, fb.height);
     Ok(())
 }
 
-fn run_bench(
-    js_path: &str,
-    width: Option<f32>,
-    height: Option<f32>,
-    frames: usize,
-) -> Result<(), String> {
+fn run_bench(args: &CliArgs) -> Result<(), String> {
     let mem_baseline = process_memory();
-    let source =
-        std::fs::read_to_string(js_path).map_err(|e| format!("cannot read `{js_path}`: {e}"))?;
-
     let t_js = Instant::now();
-    let mut engine = JsEngine::new().map_err(|e| e.to_string())?;
-    let mut tree = UiTree::new();
-    engine
-        .eval_module(js_path, &source, &mut tree)
-        .map_err(|e| e.to_string())?;
+    let (_engine, mut tree) = load_js_app(&args.path)?;
     let js_init_ms = t_js.elapsed();
     let mem_after_js = process_memory();
 
-    let logical_w = width.unwrap_or(760.0);
-    let logical_h = height.unwrap_or(480.0);
-    let phys = PhysicalSize {
-        width: logical_w.round() as u32,
-        height: logical_h.round() as u32,
+    let (lw, lh) = (args.width.unwrap_or(760.0), args.height.unwrap_or(480.0));
+    let phys = PhysicalSize { width: lw.round() as u32, height: lh.round() as u32 };
+
+    enum BenchTarget {
+        Software { renderer: SoftwareRenderer, fb: Framebuffer },
+        Vulkan { vk: Box<VulkanContext>, target: OffscreenTarget },
+    }
+
+    let t_init = Instant::now();
+    let (mut target, backend_label) = match args.backend {
+        Backend::Software => {
+            let mut r = SoftwareRenderer;
+            let fb = r
+                .create_surface(SurfaceDesc { width: phys.width, height: phys.height, scale: 1.0 })
+                .map_err(|e| e.to_string())?;
+            (BenchTarget::Software { renderer: r, fb }, "software (CPU scanline)".to_string())
+        }
+        Backend::Vulkan => {
+            let vk = VulkanContext::new(false).map_err(|e| e.to_string())?;
+            let info = vk.device_info().clone();
+            let off = vk.create_offscreen(phys).map_err(|e| e.to_string())?;
+            let label = format!(
+                "vulkan ({}, {}.{}.{})",
+                info.name, info.api_version.0, info.api_version.1, info.api_version.2
+            );
+            (BenchTarget::Vulkan { vk: Box::new(vk), target: off }, label)
+        }
     };
+    let init_ms = t_init.elapsed();
+    let mem_after_backend = process_memory();
 
-    let t_vk = Instant::now();
-    let mut vk = VulkanContext::new(false).map_err(|e| e.to_string())?;
-    let info = vk.device_info().clone();
-    let target = vk.create_offscreen(phys).map_err(|e| e.to_string())?;
-    let vk_init_ms = t_vk.elapsed();
-    let mem_after_vk = process_memory();
-
-    let mut layout_us = Vec::with_capacity(frames);
-    let mut lower_us = Vec::with_capacity(frames);
-    let mut gpu_us = Vec::with_capacity(frames);
-    let mut total_us = Vec::with_capacity(frames);
+    let (mut layout_us, mut render_us, mut total_us) = (
+        Vec::with_capacity(args.frames),
+        Vec::with_capacity(args.frames),
+        Vec::with_capacity(args.frames),
+    );
     let mut last_hash = 0u64;
-    let mut last_quads = 0usize;
 
-    for i in 0..frames {
+    for i in 0..args.frames {
         let t0 = Instant::now();
-        tree.layout(logical_w, logical_h);
+        tree.layout(lw, lh);
         let t1 = Instant::now();
         let cmds = tree.build_display_list(CLEAR_COLOR);
-        let scene = lower_display_list(&cmds);
+        let (len, first) = match target {
+            BenchTarget::Software { ref mut renderer, ref mut fb } => {
+                renderer.submit(fb, &cmds).map_err(|e| e.to_string())?;
+                (fb.pixels.len(), fb.pixels[0])
+            }
+            BenchTarget::Vulkan { ref mut vk, ref target } => {
+                let scene = lower_display_list(&cmds);
+                let px = vk.render_offscreen(target, &scene.as_frame(lw, lh)).map_err(|e| e.to_string())?;
+                (px.len(), px[0])
+            }
+        };
         let t2 = Instant::now();
-        let pixels = vk
-            .render_offscreen(&target, &scene.as_frame(logical_w, logical_h))
-            .map_err(|e| e.to_string())?;
-        let t3 = Instant::now();
-
-        last_quads = scene.quads.len();
-        last_hash ^= std::hint::black_box(pixels.len() as u64 ^ pixels[0] as u64 ^ i as u64);
+        last_hash ^= std::hint::black_box(len as u64 ^ first as u64 ^ i as u64);
         layout_us.push(t1.duration_since(t0).as_micros() as f64);
-        lower_us.push(t2.duration_since(t1).as_micros() as f64);
-        gpu_us.push(t3.duration_since(t2).as_micros() as f64);
-        total_us.push(t3.duration_since(t0).as_micros() as f64);
+        render_us.push(t2.duration_since(t1).as_micros() as f64);
+        total_us.push(t2.duration_since(t0).as_micros() as f64);
     }
 
     let mem_final = process_memory();
     let stats_line = |label: &str, samples: &mut Vec<f64>| {
         samples.sort_by(|a, b| a.total_cmp(b));
-        let min = samples[0] / 1000.0;
-        let med = samples[samples.len() / 2] / 1000.0;
-        let max = samples[samples.len() - 1] / 1000.0;
+        let (min, med, max) = (samples[0] / 1000.0, samples[samples.len() / 2] / 1000.0, samples[samples.len() - 1] / 1000.0);
         println!("{label:<14} median {med:.3} ms  (range {min:.3} .. {max:.3} ms, n={})", samples.len());
     };
 
-    println!("device:        {} ({}.{}.{})", info.name, info.api_version.0, info.api_version.1, info.api_version.2);
-    println!("scene:         {}x{}, {} nodes, {} quads (checksum {})", phys.width, phys.height, tree.node_count(), last_quads, last_hash);
+    println!("backend:       {backend_label}");
+    println!("scene:         {}x{}, {} nodes (checksum {last_hash})", phys.width, phys.height, tree.node_count());
     println!("js+mount init: {}", fmt_ms(js_init_ms));
-    println!("vulkan init:   {}", fmt_ms(vk_init_ms));
+    println!("backend init:  {}", fmt_ms(init_ms));
     stats_line("layout:", &mut layout_us);
-    stats_line("lower+dl:", &mut lower_us);
-    stats_line("gpu+readback:", &mut gpu_us);
+    stats_line("render:", &mut render_us);
     stats_line("frame total:", &mut total_us);
-    if let (Some(b), Some(j), Some(v), Some(f)) = (mem_baseline, mem_after_js, mem_after_vk, mem_final) {
+    if let (Some(b), Some(j), Some(v), Some(f)) = (mem_baseline, mem_after_js, mem_after_backend, mem_final) {
         println!(
-            "memory (KiB):  baseline={} -> +quickjs={} (+{}) -> +vulkan={} (+{}) -> after_frames={} (peak={})",
+            "memory (KiB):  baseline={} -> +quickjs={} (+{}) -> +backend={} (+{}) -> after_frames={} (peak={})",
             b.working_set / 1024,
             j.working_set / 1024,
             j.working_set.saturating_sub(b.working_set) / 1024,
@@ -801,19 +712,9 @@ fn to_layout_node(node: &Node) -> LayoutNode {
     }
     let (kind, children) = match node.kind {
         NodeKind::Text => (LayoutKind::Text, Vec::new()),
-        NodeKind::View => (
-            LayoutKind::View,
-            node.children.iter().map(to_layout_node).collect(),
-        ),
+        NodeKind::View => (LayoutKind::View, node.children.iter().map(to_layout_node).collect()),
     };
-    LayoutNode {
-        id: node.id.clone(),
-        kind,
-        style,
-        text: node.text.clone(),
-        scroll_y: 0.0,
-        children,
-    }
+    LayoutNode { id: node.id.clone(), kind, style, text: node.text.clone(), scroll_y: 0.0, children }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -825,6 +726,7 @@ struct MemInfo {
 #[cfg(windows)]
 fn process_memory() -> Option<MemInfo> {
     #[repr(C)]
+    #[derive(Default)]
     struct ProcessMemoryCounters {
         cb: u32,
         page_fault_count: u32,
@@ -839,35 +741,18 @@ fn process_memory() -> Option<MemInfo> {
     }
     extern "system" {
         fn GetCurrentProcess() -> *mut core::ffi::c_void;
-        fn K32GetProcessMemoryInfo(
-            process: *mut core::ffi::c_void,
-            counters: *mut ProcessMemoryCounters,
-            cb: u32,
-        ) -> i32;
+        fn K32GetProcessMemoryInfo(p: *mut core::ffi::c_void, c: *mut ProcessMemoryCounters, cb: u32) -> i32;
     }
     let mut c = ProcessMemoryCounters {
         cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
-        page_fault_count: 0,
-        peak_working_set_size: 0,
-        working_set_size: 0,
-        quota_peak_paged_pool_usage: 0,
-        quota_paged_pool_usage: 0,
-        quota_peak_non_paged_pool_usage: 0,
-        quota_non_paged_pool_usage: 0,
-        pagefile_usage: 0,
-        peak_pagefile_usage: 0,
+        ..Default::default()
     };
-    // SAFETY: `GetCurrentProcess` returns a pseudo-handle; `c` is a valid
-    // PROCESS_MEMORY_COUNTERS with `cb` set to its size.
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle; `c` is a valid PROCESS_MEMORY_COUNTERS.
     let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-    if ok == 0 {
-        None
-    } else {
-        Some(MemInfo {
-            working_set: c.working_set_size,
-            peak_working_set: c.peak_working_set_size,
-        })
-    }
+    (ok != 0).then_some(MemInfo {
+        working_set: c.working_set_size,
+        peak_working_set: c.peak_working_set_size,
+    })
 }
 
 #[cfg(not(windows))]

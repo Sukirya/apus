@@ -37,7 +37,30 @@ pub enum ButtonState {
     Released,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorKind {
+    Default,
+    Pointer,
+    Text,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    Backspace,
+    Delete,
+    Enter,
+    Left,
+    Right,
+    Home,
+    End,
+    Escape,
+    SelectAll,
+    Copy,
+    Cut,
+    Paste,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum WindowEvent {
     Resized {
         physical: PhysicalSize,
@@ -61,6 +84,12 @@ pub enum WindowEvent {
         x: f32,
         y: f32,
         delta_y: f32,
+    },
+    KeyDown(Key),
+    TextInput(String),
+    ImeComposition {
+        text: String,
+        committed: bool,
     },
     RedrawRequested,
     CloseRequested,
@@ -112,6 +141,16 @@ impl WindowHandle {
     pub fn request_redraw(&self) {}
 
     pub fn close(&self) {}
+
+    pub fn present_rgba(&self, _width: u32, _height: u32, _rgba: &[u8]) {}
+
+    pub fn set_cursor(&self, _cursor: CursorKind) {}
+
+    pub fn get_clipboard_text(&self) -> Option<String> {
+        None
+    }
+
+    pub fn set_clipboard_text(&self, _text: &str) {}
 }
 
 #[cfg(not(windows))]

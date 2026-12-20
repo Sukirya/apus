@@ -76,6 +76,7 @@ pub struct JsEngine {
 impl JsEngine {
     pub fn new() -> Result<Self, JsError> {
         let runtime = Runtime::new().map_err(|e| JsError::Init(e.to_string()))?;
+        runtime.set_gc_threshold(256 * 1024);
         runtime.set_loader(BuiltinResolver, BuiltinLoader);
         let context = Context::full(&runtime).map_err(|e| JsError::Init(e.to_string()))?;
 
@@ -126,6 +127,7 @@ impl JsEngine {
                 .map_err(|e| JsError::Eval(e.to_string()))?;
             Ok(())
         })?;
+        self._runtime.run_gc();
         self.flush_to_tree(tree)
     }
 
@@ -134,16 +136,27 @@ impl JsEngine {
         handler: HandlerId,
         tree: &mut UiTree,
     ) -> Result<bool, JsError> {
+        self.dispatch_handler_arg(handler, None, tree)
+    }
+
+    pub fn dispatch_handler_arg(
+        &mut self,
+        handler: HandlerId,
+        arg: Option<&str>,
+        tree: &mut UiTree,
+    ) -> Result<bool, JsError> {
         self.last_bridge_error.borrow_mut().take();
         self.context.with(|ctx| -> Result<(), JsError> {
             let dispatch: Function<'_> = ctx
                 .globals()
                 .get("__apus_dispatch")
                 .map_err(|e| JsError::Eval(format!("missing __apus_dispatch: {e}")))?;
-            dispatch
-                .call::<_, ()>((handler.0,))
-                .catch(&ctx)
-                .map_err(|e| JsError::Eval(e.to_string()))?;
+            match arg {
+                Some(s) => dispatch.call::<_, ()>((handler.0, s)),
+                None => dispatch.call::<_, ()>((handler.0,)),
+            }
+            .catch(&ctx)
+            .map_err(|e| JsError::Eval(e.to_string()))?;
             Ok(())
         })?;
         self.flush_to_tree(tree)
@@ -177,6 +190,7 @@ fn parse_ops_array(arr: &Array<'_>) -> Result<Vec<TreeOp>, String> {
                 let kind = match node_kind.as_str() {
                     "view" => NodeKind::View,
                     "text" => NodeKind::Text,
+                    "input" => NodeKind::Input,
                     other => return Err(format!("unknown node kind `{other}`")),
                 };
                 TreeOp::Create {
@@ -242,6 +256,18 @@ fn parse_ops_array(arr: &Array<'_>) -> Result<Vec<TreeOp>, String> {
                     text,
                 }
             }
+            "setPlaceholder" => {
+                let id: u32 = obj
+                    .get("id")
+                    .map_err(|e| format!("setPlaceholder.id: {e}"))?;
+                let text: String = obj
+                    .get("text")
+                    .map_err(|e| format!("setPlaceholder.text: {e}"))?;
+                TreeOp::SetPlaceholder {
+                    id: NodeId(id),
+                    text,
+                }
+            }
             "setEvent" => {
                 let id: u32 = obj.get("id").map_err(|e| format!("setEvent.id: {e}"))?;
                 let event: String = obj
@@ -249,6 +275,8 @@ fn parse_ops_array(arr: &Array<'_>) -> Result<Vec<TreeOp>, String> {
                     .map_err(|e| format!("setEvent.event: {e}"))?;
                 let event = match event.as_str() {
                     "click" => EventKind::Click,
+                    "input" => EventKind::Input,
+                    "submit" => EventKind::Submit,
                     other => return Err(format!("unknown event `{other}`")),
                 };
                 let handler: Option<u32> = obj
@@ -318,5 +346,57 @@ mod tests {
 
         assert!(engine.dispatch_handler(handler, &mut tree).unwrap());
         assert_eq!(tree.node_text(label_id), Some("Count: 2 (x2 = 4)"));
+    }
+
+    #[test]
+    fn quickjs_show_and_for_reconcile_rust_ui_tree() {
+        let mut engine = JsEngine::new().expect("create JsEngine");
+        let mut tree = UiTree::new();
+
+        let script = r#"
+            import { For, Show, mount, signal, text, view } from "@apus/runtime";
+
+            const open = signal(false);
+            const items = signal([
+                { id: "a", title: "First" },
+                { id: "b", title: "Second" },
+            ]);
+
+            mount(() =>
+                view(
+                    { style: "padding: 10px" },
+                    view(
+                        {
+                            style: "width: 100px; height: 30px",
+                            onClick: () => {
+                                open.set(true);
+                                items.set([
+                                    { id: "b", title: "Second-Updated" },
+                                    { id: "c", title: "Third" },
+                                ]);
+                            },
+                        },
+                        text("Mutate")
+                    ),
+                    Show({
+                        when: () => open(),
+                        children: () => [text("Panel Open")],
+                    }),
+                    For({
+                        each: () => items(),
+                        key: (x) => x.id,
+                        children: (item) => text(() => item().title),
+                    })
+                )
+            );
+        "#;
+
+        assert!(engine.eval_module("list.js", script, &mut tree).unwrap());
+        tree.layout(400.0, 300.0).unwrap();
+        let before_nodes = tree.node_count();
+
+        let (_btn, handler) = tree.dispatch_click(20.0, 20.0).expect("click Mutate");
+        assert!(engine.dispatch_handler(handler, &mut tree).unwrap());
+        assert_eq!(tree.node_count(), before_nodes + 1);
     }
 }

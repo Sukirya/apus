@@ -84,6 +84,27 @@ pub enum DrawCmd {
         color: Color,
         radius: f32,
     },
+    FillGradientRect {
+        rect: Rect,
+        start_color: Color,
+        end_color: Color,
+        angle_deg: f32,
+        radius: f32,
+    },
+    StrokeRect {
+        rect: Rect,
+        color: Color,
+        width: f32,
+        radius: f32,
+    },
+    BoxShadow {
+        rect: Rect,
+        offset_x: f32,
+        offset_y: f32,
+        blur: f32,
+        color: Color,
+        radius: f32,
+    },
     Text(TextRun),
 }
 

@@ -2,6 +2,7 @@
 name = "apus-text"
 version.workspace = true
 edition.workspace = true
-description = "Apus text metrics, shaping, and line breaking"
+description = "Apus text shaping, line breaking, measurement, and glyph rasterization"
 
 [dependencies]
+cosmic-text = { version = "0.13", default-features = false, features = ["std", "swash"] }

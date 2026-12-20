@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { batch, createRoot, effect, memo, mount, signal, text, view } from "./runtime.js";
+import { batch, createRoot, effect, For, memo, mount, onCleanup, Show, signal, text, view } from "./runtime.js";
 
 {
   const a = signal(1);
@@ -63,6 +63,89 @@ import { batch, createRoot, effect, memo, mount, signal, text, view } from "./ru
   assert.equal(committed[1][0].text, "Count: 1 (x2=2)");
 
   dispose();
+  delete globalThis.__apus_commit;
+}
+
+{
+  const committed = [];
+  globalThis.__apus_commit = (ops) => committed.push(ops);
+
+  const visible = signal(false);
+  let branchMounts = 0;
+  let branchCleanups = 0;
+
+  const dispose = mount(() =>
+    Show({
+      when: () => visible(),
+      fallback: () => text("Hidden"),
+      children: () => {
+        branchMounts += 1;
+        onCleanup(() => {
+          branchCleanups += 1;
+        });
+        return text("Shown");
+      },
+    })
+  );
+
+  assert.equal(branchMounts, 0);
+  assert.equal(branchCleanups, 0);
+
+  visible.set(true);
+  assert.equal(branchMounts, 1);
+  assert.equal(branchCleanups, 0);
+
+  visible.set(true);
+  assert.equal(branchMounts, 1);
+
+  visible.set(false);
+  assert.equal(branchCleanups, 1);
+
+  dispose();
+  delete globalThis.__apus_commit;
+}
+
+{
+  const committed = [];
+  globalThis.__apus_commit = (ops) => committed.push(ops);
+
+  const items = signal([
+    { id: "a", label: "Alpha" },
+    { id: "b", label: "Beta" },
+  ]);
+  const created = [];
+  const cleaned = [];
+
+  const dispose = mount(() =>
+    For({
+      each: () => items(),
+      key: (m) => m.id,
+      children: (item) => {
+        const id = item().id;
+        created.push(id);
+        onCleanup(() => cleaned.push(id));
+        return text(() => item().label);
+      },
+    })
+  );
+
+  assert.deepEqual(created, ["a", "b"]);
+  assert.deepEqual(cleaned, []);
+
+  items.set([
+    { id: "b", label: "Beta-2" },
+    { id: "c", label: "Gamma" },
+  ]);
+  assert.deepEqual(created, ["a", "b", "c"]);
+  assert.deepEqual(cleaned, ["a"]);
+
+  const lastBatch = committed[committed.length - 1];
+  assert.ok(lastBatch.some((op) => op.op === "remove"));
+  assert.ok(lastBatch.some((op) => op.op === "setText" && op.text === "Beta-2"));
+  assert.ok(lastBatch.some((op) => op.op === "setText" && op.text === "Gamma"));
+
+  dispose();
+  assert.deepEqual(cleaned.sort(), ["a", "b", "c"]);
   delete globalThis.__apus_commit;
 }
 

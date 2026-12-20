@@ -59,7 +59,6 @@ pub struct LayoutBox {
     pub clip: Option<Rect>,
     pub style: Style,
     pub text: Option<String>,
-    pub lines: Vec<String>,
     pub children: Vec<LayoutBox>,
 }
 
@@ -72,7 +71,6 @@ pub struct FlatNode {
     pub clip: Option<Rect>,
     pub style: Style,
     pub text: Option<String>,
-    pub lines: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -92,7 +90,6 @@ impl LayoutResult {
                 clip: b.clip,
                 style: b.style.clone(),
                 text: b.text.clone(),
-                lines: b.lines.clone(),
             });
             for c in &b.children {
                 walk(c, out);
@@ -139,17 +136,12 @@ fn measure(node: &LayoutNode, avail_w: f32) -> (f32, f32) {
             let fs = font_size(style);
             let explicit_w = style.width.and_then(|d| d.px());
             let inner_w = (explicit_w.unwrap_or(avail_w) - pad.horizontal()).max(0.0);
-            let lines = apus_text::wrap_text(text, fs, Some(inner_w));
-            let max_line_w = lines
-                .iter()
-                .map(|l| apus_text::estimate_width(l, fs))
-                .fold(0.0f32, f32::max);
+            let (measured_w, content_h) = apus_text::measure_text(text, fs, Some(inner_w));
             let content_w = if explicit_w.is_some() {
                 inner_w
             } else {
-                max_line_w.min(inner_w)
+                measured_w.min(inner_w)
             };
-            let content_h = apus_text::block_height(lines.len(), fs);
             let w = explicit_w.unwrap_or(content_w + pad.horizontal());
             let h = style
                 .height
@@ -242,7 +234,6 @@ fn arrange(
         clip: parent_clip,
         style: style.clone(),
         text: node.text.clone(),
-        lines: Vec::new(),
         children: Vec::new(),
     };
     if style.display == Display::None {
@@ -256,10 +247,6 @@ fn arrange(
         return out;
     }
     if node.kind == LayoutKind::Text {
-        let text = node.text.as_deref().unwrap_or("");
-        let fs = font_size(style);
-        let inner_w = (w - pad.horizontal()).max(0.0);
-        out.lines = apus_text::wrap_text(text, fs, Some(inner_w));
         return out;
     }
 
@@ -519,11 +506,10 @@ mod tests {
         let msg = find(&res, "msg");
         assert_eq!(title.rect.x, 66.0);
         assert_eq!(title.rect.w, 268.0);
-        assert_eq!(title.rect.h, 24.0);
-        assert_eq!(msg.rect.h, 48.0);
-        assert_eq!(msg.lines, vec!["Hello from the", "headless", "renderer"]);
+        assert_eq!(title.rect.h, apus_text::line_height(24.0));
+        assert!(msg.rect.h >= apus_text::line_height(16.0));
         assert_eq!(msg.rect.y, title.rect.bottom() + 8.0);
-        assert_eq!(card.rect.h, 112.0);
+        assert_eq!(card.rect.h, 32.0 + title.rect.h + 8.0 + msg.rect.h);
     }
 
     #[test]

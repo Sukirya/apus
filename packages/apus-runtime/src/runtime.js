@@ -261,27 +261,44 @@ function applyStyleProps(id, style) {
   }
 }
 
+function bindStyle(id, style) {
+  if (!style) return;
+  if (typeof style === "function") {
+    effect(() => {
+      applyStyleProps(id, style());
+      flushOps();
+    });
+  } else {
+    applyStyleProps(id, style);
+  }
+}
+
+function bindText(id, content) {
+  if (typeof content === "function") {
+    effect(() => {
+      enqueueOp({ op: "setText", id, text: String(content()) });
+      flushOps();
+    });
+  } else {
+    enqueueOp({ op: "setText", id, text: String(content) });
+  }
+}
+
+function bindEvent(id, event, fn) {
+  if (typeof fn !== "function") return;
+  const handlerId = nextHandlerId++;
+  handlers.set(handlerId, fn);
+  enqueueOp({ op: "setEvent", id, event, handler: handlerId });
+  onCleanup(() => {
+    handlers.delete(handlerId);
+  });
+}
+
 export function view(props = {}, ...children) {
   const id = nextNodeId++;
   enqueueOp({ op: "create", id, kind: "view" });
-  if (props && props.style) {
-    if (typeof props.style === "function") {
-      effect(() => {
-        applyStyleProps(id, props.style());
-        flushOps();
-      });
-    } else {
-      applyStyleProps(id, props.style);
-    }
-  }
-  if (props && typeof props.onClick === "function") {
-    const handlerId = nextHandlerId++;
-    handlers.set(handlerId, props.onClick);
-    enqueueOp({ op: "setEvent", id, event: "click", handler: handlerId });
-    onCleanup(() => {
-      handlers.delete(handlerId);
-    });
-  }
+  bindStyle(id, props?.style);
+  bindEvent(id, "click", props?.onClick);
   for (const child of children.flat()) {
     if (typeof child === "number") {
       enqueueOp({ op: "appendChild", parent: id, child });
@@ -293,17 +310,161 @@ export function view(props = {}, ...children) {
 export function text(content, props = {}) {
   const id = nextNodeId++;
   enqueueOp({ op: "create", id, kind: "text" });
-  if (props && props.style) {
-    applyStyleProps(id, props.style);
+  bindStyle(id, props?.style);
+  bindText(id, content);
+  return id;
+}
+
+function collectNodeIds(value) {
+  if (typeof value === "number") return [value];
+  if (Array.isArray(value)) return value.flatMap(collectNodeIds);
+  return [];
+}
+
+export function Show(props = {}) {
+  const containerId = nextNodeId++;
+  enqueueOp({ op: "create", id: containerId, kind: "view" });
+  if (props.style) {
+    applyStyleProps(containerId, props.style);
   }
-  if (typeof content === "function") {
-    effect(() => {
-      enqueueOp({ op: "setText", id, text: String(content()) });
-      flushOps();
+
+  const whenFn = typeof props.when === "function" ? props.when : () => props.when;
+  let activeBranch = null;
+  let activeDispose = null;
+  let activeNodes = [];
+
+  const clearBranch = () => {
+    if (activeDispose) {
+      activeDispose();
+      activeDispose = null;
+    }
+    for (const nid of activeNodes) {
+      enqueueOp({ op: "remove", id: nid });
+    }
+    activeNodes = [];
+  };
+
+  effect(() => {
+    const cond = Boolean(whenFn());
+    const nextBranch = cond ? "then" : "else";
+    if (nextBranch === activeBranch) return;
+    activeBranch = nextBranch;
+
+    batch(() => {
+      clearBranch();
+      const source = cond ? props.children : props.fallback;
+      if (!source) return;
+      createRoot((dispose) => {
+        activeDispose = dispose;
+        const rendered =
+          typeof source === "function"
+            ? source()
+            : Array.isArray(source)
+              ? source.map((c) => (typeof c === "function" ? c() : c))
+              : source;
+        activeNodes = collectNodeIds(rendered);
+        for (const nid of activeNodes) {
+          enqueueOp({ op: "appendChild", parent: containerId, child: nid });
+        }
+      });
     });
-  } else {
-    enqueueOp({ op: "setText", id, text: String(content) });
+  });
+
+  onCleanup(() => {
+    clearBranch();
+  });
+
+  return containerId;
+}
+
+export function For(props = {}) {
+  const containerId = nextNodeId++;
+  enqueueOp({ op: "create", id: containerId, kind: "view" });
+  if (props.style) {
+    applyStyleProps(containerId, props.style);
   }
+
+  const eachFn = typeof props.each === "function" ? props.each : () => props.each ?? [];
+  const keyFn =
+    typeof props.key === "function" ? props.key : (item, idx) => (item && item.id != null ? item.id : idx);
+  const renderFn = Array.isArray(props.children) ? props.children[0] : props.children;
+
+  const entries = new Map();
+  let currentOrder = [];
+
+  effect(() => {
+    const list = eachFn() ?? [];
+    const nextKeys = [];
+    const nextKeySet = new Set();
+    for (let i = 0; i < list.length; i++) {
+      const k = keyFn(list[i], i);
+      nextKeys.push(k);
+      nextKeySet.add(k);
+    }
+
+    batch(() => {
+      for (const [k, entry] of entries.entries()) {
+        if (!nextKeySet.has(k)) {
+          entry.dispose();
+          enqueueOp({ op: "remove", id: entry.nodeId });
+          entries.delete(k);
+        }
+      }
+
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i];
+        const k = nextKeys[i];
+        let entry = entries.get(k);
+        if (!entry) {
+          const itemSig = signal(item);
+          const indexSig = signal(i);
+          let nodeId = null;
+          let disposeFn = null;
+          createRoot((dispose) => {
+            disposeFn = dispose;
+            nodeId = typeof renderFn === "function" ? renderFn(itemSig, indexSig) : null;
+          });
+          if (typeof nodeId === "number") {
+            entry = { nodeId, dispose: disposeFn, itemSig, indexSig };
+            entries.set(k, entry);
+            enqueueOp({ op: "insertChild", parent: containerId, child: nodeId, index: i });
+          }
+        } else {
+          entry.itemSig.set(item);
+          entry.indexSig.set(i);
+          if (currentOrder[i] !== k) {
+            enqueueOp({ op: "insertChild", parent: containerId, child: entry.nodeId, index: i });
+          }
+        }
+      }
+    });
+
+    currentOrder = nextKeys;
+  });
+
+  onCleanup(() => {
+    for (const entry of entries.values()) {
+      entry.dispose();
+      enqueueOp({ op: "remove", id: entry.nodeId });
+    }
+    entries.clear();
+  });
+
+  return containerId;
+}
+
+export function input(props = {}) {
+  const id = nextNodeId++;
+  enqueueOp({ op: "create", id, kind: "input" });
+  bindStyle(id, props?.style);
+  if (props && props.placeholder !== undefined) {
+    enqueueOp({ op: "setPlaceholder", id, text: String(props.placeholder) });
+  }
+  if (props && props.value !== undefined) {
+    bindText(id, props.value);
+  }
+  bindEvent(id, "input", props?.onInput);
+  bindEvent(id, "submit", props?.onSubmit);
   return id;
 }
 
@@ -317,10 +478,10 @@ export function mount(rootFn) {
   });
 }
 
-globalThis.__apus_dispatch = (handlerId) => {
+globalThis.__apus_dispatch = (handlerId, arg) => {
   const fn = handlers.get(handlerId);
   if (!fn) return;
   batch(() => {
-    fn();
+    fn(arg);
   });
 };

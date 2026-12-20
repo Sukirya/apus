@@ -18,14 +18,14 @@ function Button(props: ButtonProps) {
 }
 
 const LOG_ENTRIES = [
-  "01. Vulkan 1.3 dynamic_rendering active",
-  "02. Pure-Rust naga SPIR-V shader loaded",
-  "03. QuickJS-NG @apus/runtime mounted",
-  "04. Retained UiTree atomic batch ready",
-  "05. Flex row + column + clip verified",
-  "06. Scroll container mouse-wheel enabled",
-  "07. Absolute overlay layer supported",
-  "08. Idle mode emits 0 frames",
+  "01. Vulkan 1.3 dynamic_rendering 已激活",
+  "02. 纯 Rust naga SPIR-V 着色器已加载",
+  "03. QuickJS-NG @apus/runtime 响应式已挂载",
+  "04. 真实系统字体（Segoe UI + 微软雅黑）抗锯齿渲染",
+  "05. Flex 行/列布局 + 像素级裁剪已验证",
+  "06. 滚动容器鼠标滚轮输入已就绪",
+  "07. 绝对定位覆盖层支持动态切换",
+  "08. 静止空闲 0 帧零 CPU 占用",
 ];
 
 export default function Counter() {
@@ -39,7 +39,7 @@ export default function Counter() {
   return (
     <view style="padding: 20px; gap: 14px; background: #0f172a">
       <view style="flex-direction: row; align-items: center; justify-content: space-between; padding: 12px 16px; background: #1e293b; border-radius: 12px">
-        <text style="font-size: 20px; color: #f8fafc">Apus Vertical Slice</text>
+        <text style="font-size: 20px; color: #f8fafc">Apus 原生 UI · Vertical Slice</text>
         <view style="padding: 6px 12px; background: #10b981; border-radius: 10px">
           <text style="font-size: 12px; color: #052e16">TSX + Vulkan</text>
         </view>

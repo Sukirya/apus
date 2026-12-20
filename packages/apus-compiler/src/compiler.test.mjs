@@ -41,4 +41,28 @@ import { compileTsx } from "./compiler.mjs";
   assert.ok(diagnostics[0].line > 0);
 }
 
+{
+  const src = `
+    import { For, Show, signal } from "@apus/runtime";
+    export default function ListDemo() {
+      const open = signal(false);
+      const items = signal([{ id: 1, name: "A" }]);
+      return (
+        <view>
+          <Show when={open()} fallback={<text>Off</text>}>
+            <text>On</text>
+          </Show>
+          <For each={items()} key={(x) => x.id}>
+            {(item) => <text>{item().name}</text>}
+          </For>
+        </view>
+      );
+    }
+  `;
+  const { code, diagnostics } = compileTsx(src, { filename: "ListDemo.tsx" });
+  assert.equal(diagnostics.length, 0);
+  assert.match(code, /Show\(\{ when: \(\) => open\(\), fallback: \(\) => __apus_text\("Off"\), children: \(\) => \[__apus_text\("On"\)\] \}\)/);
+  assert.match(code, /For\(\{ each: \(\) => items\(\),/);
+}
+
 console.log("[ok] @apus/compiler TSX transformer tests passed");

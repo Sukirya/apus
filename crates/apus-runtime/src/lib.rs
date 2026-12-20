@@ -3,10 +3,9 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use apus_gpu::{Color, DrawCmd, Rect as GpuRect, TextAlign as GpuTextAlign};
+use apus_gpu::{Color, DrawCmd, Rect as GpuRect, TextAlign as GpuTextAlign, TextRun};
 use apus_layout::{LayoutBox, LayoutKind, LayoutNode, LayoutResult, LayoutTree, Rect};
-use apus_render::{build_display_list_from_views, LayoutView, NodeKindView};
-use apus_style::{Color as StyleColor, Overflow, Style};
+use apus_style::{Color as StyleColor, Cursor, Overflow, Style, UserSelect};
 
 const MAX_NODES: usize = 65_536;
 const MAX_BATCH_OPS: usize = 16_384;
@@ -21,11 +20,45 @@ pub struct HandlerId(pub u32);
 pub enum NodeKind {
     View,
     Text,
+    Input,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EventKind {
     Click,
+    Input,
+    Submit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorStyle {
+    Default,
+    Pointer,
+    Text,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyAction {
+    Backspace,
+    Delete,
+    Enter,
+    Left,
+    Right,
+    Home,
+    End,
+    Escape,
+    SelectAll,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InputDispatch {
+    None,
+    RedrawOnly,
+    Callback {
+        node: NodeId,
+        handler: HandlerId,
+        value: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +88,10 @@ pub enum TreeOp {
         value: String,
     },
     SetText {
+        id: NodeId,
+        text: String,
+    },
+    SetPlaceholder {
         id: NodeId,
         text: String,
     },
@@ -103,8 +140,75 @@ struct UiNode {
     children: Vec<NodeId>,
     style: Style,
     text: Option<String>,
+    placeholder: Option<String>,
+    caret: usize,
+    selection_anchor: Option<usize>,
+    composing: Option<String>,
     scroll_y: f32,
     events: BTreeMap<EventKind, HandlerId>,
+}
+
+impl UiNode {
+    fn set_text(&mut self, text: &str) -> bool {
+        if self.text.as_deref() == Some(text) {
+            return false;
+        }
+        self.caret = self.caret.min(text.len());
+        while !text.is_char_boundary(self.caret) {
+            self.caret = self.caret.saturating_sub(1);
+        }
+        self.selection_anchor = None;
+        self.text = Some(text.to_string());
+        true
+    }
+
+    fn set_placeholder(&mut self, text: &str) -> bool {
+        if self.placeholder.as_deref() == Some(text) {
+            return false;
+        }
+        self.placeholder = Some(text.to_string());
+        true
+    }
+
+    fn set_event(&mut self, event: EventKind, handler: Option<HandlerId>) {
+        match handler {
+            Some(h) => {
+                self.events.insert(event, h);
+            }
+            None => {
+                self.events.remove(&event);
+            }
+        }
+    }
+
+    fn selection_range(&self) -> Option<(usize, usize)> {
+        let len = self.text.as_deref().map_or(0, str::len);
+        let a = self.selection_anchor?.min(len);
+        let c = self.caret.min(len);
+        let (lo, hi) = if a <= c { (a, c) } else { (c, a) };
+        (lo < hi).then_some((lo, hi))
+    }
+
+    fn drain_selection(&mut self) -> Option<String> {
+        let (lo, hi) = self.selection_range()?;
+        self.selection_anchor = None;
+        self.caret = lo;
+        self.text.as_mut().map(|t| t.drain(lo..hi).collect())
+    }
+}
+
+fn prev_char_boundary(text: &str, caret: usize) -> usize {
+    text[..caret]
+        .char_indices()
+        .next_back()
+        .map_or(0, |(idx, _)| idx)
+}
+
+fn next_char_boundary(text: &str, caret: usize) -> usize {
+    text[caret..]
+        .chars()
+        .next()
+        .map_or(caret, |ch| caret + ch.len_utf8())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -118,10 +222,19 @@ struct HitBox {
 pub struct UiTree {
     nodes: BTreeMap<NodeId, UiNode>,
     root: Option<NodeId>,
+    focused: Option<NodeId>,
+    hovered: Option<NodeId>,
+    active: Option<NodeId>,
+    selected_text_node: Option<NodeId>,
     dirty: bool,
     last_layout: Option<LayoutResult>,
     hit_boxes: Vec<HitBox>,
     max_scroll: BTreeMap<NodeId, f32>,
+}
+
+fn scale_alpha(c: Color, opacity: f32) -> Color {
+    let a = (c[3] as f32 * opacity.clamp(0.0, 1.0) + 0.5).clamp(0.0, 255.0) as u8;
+    [c[0], c[1], c[2], a]
 }
 
 impl UiTree {
@@ -153,6 +266,36 @@ impl UiTree {
         self.nodes.get(&id).map_or(0.0, |n| n.scroll_y)
     }
 
+    pub fn focused(&self) -> Option<NodeId> {
+        self.focused
+    }
+
+    pub fn set_focus(&mut self, id: Option<NodeId>) -> bool {
+        let next = id.filter(|nid| {
+            self.nodes
+                .get(nid)
+                .is_some_and(|n| n.kind == NodeKind::Input)
+        });
+        if self.focused == next {
+            return false;
+        }
+        if let Some(prev) = self.focused {
+            if let Some(node) = self.nodes.get_mut(&prev) {
+                node.composing = None;
+                node.selection_anchor = None;
+            }
+        }
+        if let Some(nid) = next {
+            if let Some(node) = self.nodes.get_mut(&nid) {
+                node.caret = node.text.as_deref().map_or(0, str::len);
+                node.selection_anchor = None;
+            }
+        }
+        self.focused = next;
+        self.dirty = true;
+        true
+    }
+
     pub fn apply_batch(&mut self, ops: &[TreeOp]) -> Result<bool, RuntimeError> {
         if ops.len() > MAX_BATCH_OPS {
             return Err(RuntimeError::QuotaExceeded {
@@ -162,39 +305,66 @@ impl UiTree {
         if ops.is_empty() {
             return Ok(false);
         }
-        let all_leaf_updates = ops
-            .iter()
-            .all(|op| matches!(op, TreeOp::SetText { .. } | TreeOp::SetEvent { .. }));
+        let all_leaf_updates = ops.iter().all(|op| {
+            matches!(
+                op,
+                TreeOp::SetStyle { .. }
+                    | TreeOp::SetText { .. }
+                    | TreeOp::SetPlaceholder { .. }
+                    | TreeOp::SetEvent { .. }
+            )
+        });
         if all_leaf_updates {
-            for op in ops {
-                let id = match op {
-                    TreeOp::SetText { id, .. } | TreeOp::SetEvent { id, .. } => *id,
-                    _ => unreachable!(),
-                };
-                if !self.nodes.contains_key(&id) {
-                    return Err(RuntimeError::UnknownNode(id));
-                }
-            }
-            let mut changed = false;
+            let mut staged_styles: BTreeMap<NodeId, Style> = BTreeMap::new();
             for op in ops {
                 match op {
+                    TreeOp::SetStyle { id, key, value } => {
+                        let style = match staged_styles.entry(*id) {
+                            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                            std::collections::btree_map::Entry::Vacant(e) => {
+                                let node = self
+                                    .nodes
+                                    .get(id)
+                                    .ok_or(RuntimeError::UnknownNode(*id))?;
+                                e.insert(node.style.clone())
+                            }
+                        };
+                        style
+                            .set(key, value)
+                            .map_err(|_| RuntimeError::InvalidStyle {
+                                id: *id,
+                                key: key.clone(),
+                                value: value.clone(),
+                            })?;
+                    }
+                    TreeOp::SetText { id, .. }
+                    | TreeOp::SetPlaceholder { id, .. }
+                    | TreeOp::SetEvent { id, .. } => {
+                        if !self.nodes.contains_key(id) {
+                            return Err(RuntimeError::UnknownNode(*id));
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            let mut changed = !staged_styles.is_empty();
+            for (id, style) in staged_styles {
+                self.nodes.get_mut(&id).expect("validated node").style = style;
+            }
+            for op in ops {
+                match op {
+                    TreeOp::SetStyle { .. } => {}
                     TreeOp::SetText { id, text } => {
                         let node = self.nodes.get_mut(id).expect("validated node");
-                        if node.text.as_deref() != Some(text.as_str()) {
-                            node.text = Some(text.clone());
-                            changed = true;
-                        }
+                        changed |= node.set_text(text);
+                    }
+                    TreeOp::SetPlaceholder { id, text } => {
+                        let node = self.nodes.get_mut(id).expect("validated node");
+                        changed |= node.set_placeholder(text);
                     }
                     TreeOp::SetEvent { id, event, handler } => {
                         let node = self.nodes.get_mut(id).expect("validated node");
-                        match handler {
-                            Some(h) => {
-                                node.events.insert(*event, *h);
-                            }
-                            None => {
-                                node.events.remove(event);
-                            }
-                        }
+                        node.set_event(*event, *handler);
                     }
                     _ => unreachable!(),
                 }
@@ -226,6 +396,10 @@ impl UiTree {
                             children: Vec::new(),
                             style: Style::default(),
                             text: None,
+                            placeholder: None,
+                            caret: 0,
+                            selection_anchor: None,
+                            composing: None,
                             scroll_y: 0.0,
                             events: BTreeMap::new(),
                         },
@@ -282,29 +456,30 @@ impl UiTree {
                     let node = next_nodes
                         .get_mut(id)
                         .ok_or(RuntimeError::UnknownNode(*id))?;
-                    if node.text.as_deref() != Some(text.as_str()) {
-                        node.text = Some(text.clone());
-                        changed = true;
-                    }
+                    changed |= node.set_text(text);
+                }
+                TreeOp::SetPlaceholder { id, text } => {
+                    let node = next_nodes
+                        .get_mut(id)
+                        .ok_or(RuntimeError::UnknownNode(*id))?;
+                    changed |= node.set_placeholder(text);
                 }
                 TreeOp::SetEvent { id, event, handler } => {
                     let node = next_nodes
                         .get_mut(id)
                         .ok_or(RuntimeError::UnknownNode(*id))?;
-                    match handler {
-                        Some(h) => {
-                            node.events.insert(*event, *h);
-                        }
-                        None => {
-                            node.events.remove(event);
-                        }
-                    }
+                    node.set_event(*event, *handler);
                 }
             }
         }
 
         self.nodes = next_nodes;
         self.root = next_root;
+        if let Some(f) = self.focused {
+            if !self.nodes.contains_key(&f) {
+                self.focused = None;
+            }
+        }
         if changed {
             self.dirty = true;
         }
@@ -332,43 +507,75 @@ impl UiTree {
         let Some(ref layout) = self.last_layout else {
             return vec![DrawCmd::Clear(clear)];
         };
-        let views: Vec<LayoutView> = layout
-            .flat
-            .iter()
-            .map(|n| LayoutView {
-                kind: match n.kind {
-                    LayoutKind::View => NodeKindView::View,
-                    LayoutKind::Text => NodeKindView::Text,
-                },
+        let mut cmds = vec![DrawCmd::Clear(clear)];
+        let mut active_clip: Option<GpuRect> = None;
+
+        for n in &layout.flat {
+            let clip = n.clip.map(|c| GpuRect {
+                x: c.x,
+                y: c.y,
+                w: c.w,
+                h: c.h,
+            });
+            if clip != active_clip {
+                if active_clip.is_some() {
+                    cmds.push(DrawCmd::PopClip);
+                }
+                if let Some(c) = clip {
+                    cmds.push(DrawCmd::PushClip(c));
+                }
+                active_clip = clip;
+            }
+
+            let opacity = n.style.opacity;
+            if opacity <= 0.0 {
+                continue;
+            }
+            let rect = GpuRect {
                 x: n.rect.x,
                 y: n.rect.y,
                 w: n.rect.w,
                 h: n.rect.h,
-                background: n.style.background.map(StyleColor::to_array),
-                border_radius: n.style.border_radius,
-                color: n.style.color.map(StyleColor::to_array),
-                font_size: n.style.font_size,
-                text_align: match n.style.text_align {
-                    apus_style::TextAlign::Start => GpuTextAlign::Start,
-                    apus_style::TextAlign::Center => GpuTextAlign::Center,
-                    apus_style::TextAlign::End => GpuTextAlign::End,
-                },
-                padding: [
-                    n.style.padding.top,
-                    n.style.padding.right,
-                    n.style.padding.bottom,
-                    n.style.padding.left,
-                ],
-                clip: n.clip.map(|c| GpuRect {
-                    x: c.x,
-                    y: c.y,
-                    w: c.w,
-                    h: c.h,
-                }),
-                text: n.text.clone(),
-            })
-            .collect();
-        build_display_list_from_views(&views, clear)
+            };
+
+            if let Some(sh) = n.style.box_shadow {
+                cmds.push(DrawCmd::BoxShadow {
+                    rect,
+                    offset_x: sh.offset_x,
+                    offset_y: sh.offset_y,
+                    blur: sh.blur,
+                    color: scale_alpha(sh.color.to_array(), opacity),
+                    radius: n.style.border_radius,
+                });
+            }
+
+            let node_id = n.id.parse::<u32>().ok().map(NodeId);
+            let ui_node = node_id.and_then(|id| self.nodes.get(&id));
+
+            if let Some(u) = ui_node.filter(|u| u.kind == NodeKind::Input) {
+                let focused = node_id.is_some() && self.focused == node_id;
+                emit_input_cmds(&mut cmds, n, u, rect, opacity, focused);
+                continue;
+            }
+
+            let is_hovered = node_id.is_some() && self.hovered == node_id;
+            let is_active = node_id.is_some() && self.active == node_id;
+            let is_selected_text = node_id.is_some() && self.selected_text_node == node_id;
+
+            match n.kind {
+                LayoutKind::View => {
+                    emit_view_cmds(&mut cmds, n, rect, opacity, is_hovered, is_active);
+                }
+                LayoutKind::Text => {
+                    emit_text_cmds(&mut cmds, n, rect, opacity, is_selected_text);
+                }
+            }
+        }
+
+        if active_clip.is_some() {
+            cmds.push(DrawCmd::PopClip);
+        }
+        cmds
     }
 
     pub fn hit_test(&self, x: f32, y: f32) -> Option<NodeId> {
@@ -389,16 +596,280 @@ impl UiTree {
         None
     }
 
-    pub fn dispatch_click(&self, x: f32, y: f32) -> Option<(NodeId, HandlerId)> {
-        let mut cur = self.hit_test(x, y);
+    pub fn dispatch_pointer_move(&mut self, x: f32, y: f32) -> (bool, CursorStyle) {
+        let hit = self.hit_test(x, y);
+        let mut cursor = CursorStyle::Default;
+        let mut hover_target = None;
+        let mut cur = hit;
+        while let Some(id) = cur {
+            let Some(node) = self.nodes.get(&id) else {
+                break;
+            };
+            if hover_target.is_none()
+                && (node.style.hover_background.is_some()
+                    || node.events.contains_key(&EventKind::Click))
+            {
+                hover_target = Some(id);
+            }
+            if cursor == CursorStyle::Default {
+                cursor = match node.style.cursor {
+                    Cursor::Default => CursorStyle::Default,
+                    Cursor::Pointer => CursorStyle::Pointer,
+                    Cursor::Text => CursorStyle::Text,
+                    Cursor::Auto => {
+                        if node.kind == NodeKind::Input
+                            || node.style.user_select == UserSelect::Text
+                        {
+                            CursorStyle::Text
+                        } else if node.events.contains_key(&EventKind::Click) {
+                            CursorStyle::Pointer
+                        } else {
+                            CursorStyle::Default
+                        }
+                    }
+                };
+            }
+            cur = node.parent;
+        }
+        let changed = self.hovered != hover_target;
+        self.hovered = hover_target;
+        if changed {
+            self.dirty = true;
+        }
+        (changed, cursor)
+    }
+
+    pub fn dispatch_pointer_up(&mut self) -> bool {
+        if self.active.take().is_some() {
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        if let Some(id) = self.focused {
+            let node = self.nodes.get(&id)?;
+            let (lo, hi) = node.selection_range()?;
+            return Some(node.text.as_deref()?[lo..hi].to_string());
+        }
+        self.selected_text_node
+            .and_then(|id| self.nodes.get(&id))
+            .and_then(|n| n.text.clone())
+    }
+
+    pub fn cut_selection(&mut self) -> (Option<String>, InputDispatch) {
+        let Some(id) = self.focused else {
+            return (None, InputDispatch::None);
+        };
+        let cut = self.nodes.get_mut(&id).and_then(UiNode::drain_selection);
+        let Some(selected) = cut else {
+            return (None, InputDispatch::None);
+        };
+        let dispatch = self.finish_input_edit(id);
+        (Some(selected), dispatch)
+    }
+
+    fn finish_input_edit(&mut self, id: NodeId) -> InputDispatch {
+        self.dirty = true;
+        let Some(node) = self.nodes.get(&id) else {
+            return InputDispatch::RedrawOnly;
+        };
+        match node.events.get(&EventKind::Input).copied() {
+            Some(handler) => InputDispatch::Callback {
+                node: id,
+                handler,
+                value: node.text.clone().unwrap_or_default(),
+            },
+            None => InputDispatch::RedrawOnly,
+        }
+    }
+
+    pub fn dispatch_click(&mut self, x: f32, y: f32) -> Option<(NodeId, HandlerId)> {
+        let hit = self.hit_test(x, y);
+        let mut focus_target = None;
+        let mut selectable_target = None;
+        let mut cur = hit;
+        while let Some(id) = cur {
+            let Some(node) = self.nodes.get(&id) else {
+                break;
+            };
+            if node.kind == NodeKind::Input {
+                focus_target = Some(id);
+                break;
+            }
+            if selectable_target.is_none()
+                && node.kind == NodeKind::Text
+                && node.style.user_select == UserSelect::Text
+            {
+                selectable_target = Some(id);
+            }
+            cur = node.parent;
+        }
+        self.set_focus(focus_target);
+        if self.selected_text_node != selectable_target {
+            self.selected_text_node = selectable_target;
+            self.dirty = true;
+        }
+
+        let mut cur = hit;
         while let Some(id) = cur {
             let node = self.nodes.get(&id)?;
             if let Some(&handler) = node.events.get(&EventKind::Click) {
+                self.active = Some(id);
+                self.dirty = true;
                 return Some((id, handler));
             }
             cur = node.parent;
         }
         None
+    }
+
+    pub fn dispatch_text(&mut self, incoming: &str) -> InputDispatch {
+        let Some(id) = self.focused else {
+            return InputDispatch::None;
+        };
+        if incoming.is_empty() {
+            return InputDispatch::None;
+        }
+        let Some(node) = self.nodes.get_mut(&id) else {
+            return InputDispatch::None;
+        };
+        node.drain_selection();
+        let text = node.text.get_or_insert_with(String::new);
+        let caret = node.caret.min(text.len());
+        text.insert_str(caret, incoming);
+        node.caret = caret + incoming.len();
+        node.composing = None;
+        self.finish_input_edit(id)
+    }
+
+    pub fn dispatch_ime(&mut self, text: &str, committed: bool) -> InputDispatch {
+        if committed {
+            return self.dispatch_text(text);
+        }
+        let Some(id) = self.focused else {
+            return InputDispatch::None;
+        };
+        let Some(node) = self.nodes.get_mut(&id) else {
+            return InputDispatch::None;
+        };
+        let next = (!text.is_empty()).then(|| text.to_string());
+        if node.composing == next {
+            return InputDispatch::None;
+        }
+        node.composing = next;
+        self.dirty = true;
+        InputDispatch::RedrawOnly
+    }
+
+    pub fn dispatch_key(&mut self, key: KeyAction) -> InputDispatch {
+        let Some(id) = self.focused else {
+            return InputDispatch::None;
+        };
+        if key == KeyAction::Escape {
+            self.set_focus(None);
+            return InputDispatch::RedrawOnly;
+        }
+        let Some(node) = self.nodes.get_mut(&id) else {
+            return InputDispatch::None;
+        };
+        if node.composing.is_some() {
+            return InputDispatch::None;
+        }
+        match key {
+            KeyAction::Enter => {
+                let value = node.text.clone().unwrap_or_default();
+                match node.events.get(&EventKind::Submit).copied() {
+                    Some(h) => InputDispatch::Callback {
+                        node: id,
+                        handler: h,
+                        value,
+                    },
+                    None => InputDispatch::None,
+                }
+            }
+            KeyAction::SelectAll => {
+                let len = node.text.as_deref().map_or(0, str::len);
+                if len == 0 {
+                    return InputDispatch::None;
+                }
+                node.selection_anchor = Some(0);
+                node.caret = len;
+                self.dirty = true;
+                InputDispatch::RedrawOnly
+            }
+            KeyAction::Backspace => {
+                if node.drain_selection().is_some() {
+                    return self.finish_input_edit(id);
+                }
+                let text = node.text.get_or_insert_with(String::new);
+                let caret = node.caret.min(text.len());
+                if caret == 0 {
+                    return InputDispatch::None;
+                }
+                let prev = prev_char_boundary(text, caret);
+                text.drain(prev..caret);
+                node.caret = prev;
+                self.finish_input_edit(id)
+            }
+            KeyAction::Delete => {
+                if node.drain_selection().is_some() {
+                    return self.finish_input_edit(id);
+                }
+                let text = node.text.get_or_insert_with(String::new);
+                let caret = node.caret.min(text.len());
+                if caret >= text.len() {
+                    return InputDispatch::None;
+                }
+                let next = next_char_boundary(text, caret);
+                text.drain(caret..next);
+                self.finish_input_edit(id)
+            }
+            KeyAction::Left => {
+                node.selection_anchor = None;
+                let text = node.text.as_deref().unwrap_or("");
+                let caret = node.caret.min(text.len());
+                if caret == 0 {
+                    return InputDispatch::None;
+                }
+                node.caret = prev_char_boundary(text, caret);
+                self.dirty = true;
+                InputDispatch::RedrawOnly
+            }
+            KeyAction::Right => {
+                node.selection_anchor = None;
+                let text = node.text.as_deref().unwrap_or("");
+                let caret = node.caret.min(text.len());
+                if caret >= text.len() {
+                    return InputDispatch::None;
+                }
+                node.caret = next_char_boundary(text, caret);
+                self.dirty = true;
+                InputDispatch::RedrawOnly
+            }
+            KeyAction::Home => {
+                node.selection_anchor = None;
+                if node.caret == 0 {
+                    return InputDispatch::None;
+                }
+                node.caret = 0;
+                self.dirty = true;
+                InputDispatch::RedrawOnly
+            }
+            KeyAction::End => {
+                node.selection_anchor = None;
+                let len = node.text.as_deref().map_or(0, str::len);
+                if node.caret >= len {
+                    return InputDispatch::None;
+                }
+                node.caret = len;
+                self.dirty = true;
+                InputDispatch::RedrawOnly
+            }
+            KeyAction::Escape => unreachable!(),
+        }
     }
 
     pub fn dispatch_wheel(&mut self, x: f32, y: f32, delta_y: f32) -> bool {
@@ -436,25 +907,236 @@ impl UiTree {
 
     fn to_layout_node(&self, id: NodeId) -> Option<LayoutNode> {
         let node = self.nodes.get(&id)?;
-        let (kind, children) = match node.kind {
-            NodeKind::Text => (LayoutKind::Text, Vec::new()),
+        let (kind, children, style) = match node.kind {
+            NodeKind::Text => (LayoutKind::Text, Vec::new(), node.style.clone()),
+            NodeKind::Input => {
+                let mut s = node.style.clone();
+                if s.padding.horizontal() == 0.0 && s.padding.vertical() == 0.0 {
+                    s.padding = apus_style::Edges::xy(10.0, 8.0);
+                }
+                if s.height.is_none() {
+                    let fs = s.font_size.unwrap_or(14.0);
+                    let h = apus_text::line_height(fs) + s.padding.vertical();
+                    s.height = Some(apus_style::Dimension::Px(h));
+                }
+                (LayoutKind::View, Vec::new(), s)
+            }
             NodeKind::View => (
                 LayoutKind::View,
                 node.children
                     .iter()
                     .filter_map(|&cid| self.to_layout_node(cid))
                     .collect(),
+                node.style.clone(),
             ),
         };
         Some(LayoutNode {
             id: id.0.to_string(),
             kind,
-            style: node.style.clone(),
+            style,
             text: node.text.clone(),
             scroll_y: node.scroll_y,
             children,
         })
     }
+}
+
+fn push_border(cmds: &mut Vec<DrawCmd>, rect: GpuRect, color: Option<Color>, width: f32, radius: f32, opacity: f32) {
+    if let Some(bc) = color {
+        if width > 0.0 {
+            cmds.push(DrawCmd::StrokeRect {
+                rect,
+                color: scale_alpha(bc, opacity),
+                width,
+                radius,
+            });
+        }
+    }
+}
+
+fn emit_input_cmds(
+    cmds: &mut Vec<DrawCmd>,
+    n: &apus_layout::FlatNode,
+    u: &UiNode,
+    rect: GpuRect,
+    opacity: f32,
+    focused: bool,
+) {
+    let bg = n.style.background.map(StyleColor::to_array).unwrap_or(if focused {
+        [30, 41, 59, 255]
+    } else {
+        [15, 23, 42, 255]
+    });
+    cmds.push(DrawCmd::FillRect {
+        rect,
+        color: scale_alpha(bg, opacity),
+        radius: n.style.border_radius,
+    });
+    let border_color = if focused {
+        Some([56, 189, 248, 255])
+    } else {
+        n.style.border_color.map(StyleColor::to_array)
+    };
+    let border_w = if focused {
+        n.style.border_width.max(1.5)
+    } else {
+        n.style.border_width
+    };
+    push_border(cmds, rect, border_color, border_w, n.style.border_radius, opacity);
+
+    let font_size = n.style.font_size.unwrap_or(14.0);
+    let text_x = n.rect.x + n.style.padding.left;
+    let text_y = n.rect.y + n.style.padding.top;
+    let inner_w = (n.rect.w - n.style.padding.horizontal()).max(0.0);
+
+    let value = u.text.as_deref().unwrap_or("");
+    let comp = u.composing.as_deref().unwrap_or("");
+    let (display_text, color) = if !value.is_empty() || !comp.is_empty() {
+        let caret = u.caret.min(value.len());
+        let combined = if comp.is_empty() {
+            value.to_string()
+        } else {
+            let mut s = String::with_capacity(value.len() + comp.len());
+            s.push_str(&value[..caret]);
+            s.push_str(comp);
+            s.push_str(&value[caret..]);
+            s
+        };
+        (
+            combined,
+            n.style
+                .color
+                .map(StyleColor::to_array)
+                .unwrap_or([248, 250, 252, 255]),
+        )
+    } else {
+        (u.placeholder.clone().unwrap_or_default(), [100, 116, 139, 255])
+    };
+
+    if !display_text.is_empty() {
+        cmds.push(DrawCmd::Text(TextRun {
+            x: text_x,
+            y: text_y,
+            text: display_text,
+            font_size,
+            color: scale_alpha(color, opacity),
+            max_width: Some(inner_w),
+            align: GpuTextAlign::Start,
+        }));
+    }
+
+    if focused {
+        let caret = u.caret.min(value.len());
+        if let Some((lo, hi)) = u.selection_range() {
+            let (sx, _) = apus_text::measure_text(&value[..lo], font_size, None);
+            let (ex, _) = apus_text::measure_text(&value[..hi], font_size, None);
+            let sel_h = apus_text::line_height(font_size);
+            cmds.push(DrawCmd::FillRect {
+                rect: GpuRect {
+                    x: text_x + sx,
+                    y: text_y,
+                    w: (ex - sx).max(2.0),
+                    h: sel_h,
+                },
+                color: scale_alpha([59, 130, 246, 110], opacity),
+                radius: 3.0,
+            });
+        }
+        let caret_dx = if comp.is_empty() {
+            apus_text::measure_text(&value[..caret], font_size, None).0
+        } else {
+            let mut prefix = String::with_capacity(caret + comp.len());
+            prefix.push_str(&value[..caret]);
+            prefix.push_str(comp);
+            apus_text::measure_text(&prefix, font_size, None).0
+        };
+        let caret_h = apus_text::line_height(font_size);
+        cmds.push(DrawCmd::FillRect {
+            rect: GpuRect {
+                x: text_x + caret_dx,
+                y: text_y + 1.0,
+                w: 2.0,
+                h: (caret_h - 2.0).max(8.0),
+            },
+            color: scale_alpha([56, 189, 248, 255], opacity),
+            radius: 1.0,
+        });
+    }
+}
+
+fn emit_view_cmds(
+    cmds: &mut Vec<DrawCmd>,
+    n: &apus_layout::FlatNode,
+    rect: GpuRect,
+    opacity: f32,
+    is_hovered: bool,
+    is_active: bool,
+) {
+    if let Some(bg) = n.style.hover_background.filter(|_| is_hovered) {
+        cmds.push(DrawCmd::FillRect {
+            rect,
+            color: scale_alpha(bg.to_array(), opacity),
+            radius: n.style.border_radius,
+        });
+    } else if let Some(grad) = n.style.background_gradient {
+        let eff_op = if is_active { opacity * 0.85 } else { opacity };
+        cmds.push(DrawCmd::FillGradientRect {
+            rect,
+            start_color: scale_alpha(grad.start.to_array(), eff_op),
+            end_color: scale_alpha(grad.end.to_array(), eff_op),
+            angle_deg: grad.angle_deg,
+            radius: n.style.border_radius,
+        });
+    } else if let Some(bg) = n.style.background {
+        let eff_op = if is_active { opacity * 0.85 } else { opacity };
+        cmds.push(DrawCmd::FillRect {
+            rect,
+            color: scale_alpha(bg.to_array(), eff_op),
+            radius: n.style.border_radius,
+        });
+    }
+    push_border(
+        cmds,
+        rect,
+        n.style.border_color.map(StyleColor::to_array),
+        n.style.border_width,
+        n.style.border_radius,
+        opacity,
+    );
+}
+
+fn emit_text_cmds(
+    cmds: &mut Vec<DrawCmd>,
+    n: &apus_layout::FlatNode,
+    rect: GpuRect,
+    opacity: f32,
+    is_selected_text: bool,
+) {
+    if is_selected_text {
+        cmds.push(DrawCmd::FillRect {
+            rect,
+            color: scale_alpha([59, 130, 246, 90], opacity),
+            radius: 4.0,
+        });
+    }
+    let color = n
+        .style
+        .color
+        .map(StyleColor::to_array)
+        .unwrap_or([17, 24, 39, 255]);
+    cmds.push(DrawCmd::Text(TextRun {
+        x: n.rect.x + n.style.padding.left,
+        y: n.rect.y + n.style.padding.top,
+        text: n.text.clone().unwrap_or_default(),
+        font_size: n.style.font_size.unwrap_or(14.0),
+        color: scale_alpha(color, opacity),
+        max_width: Some((n.rect.w - n.style.padding.horizontal()).max(0.0)),
+        align: match n.style.text_align {
+            apus_style::TextAlign::Start => GpuTextAlign::Start,
+            apus_style::TextAlign::Center => GpuTextAlign::Center,
+            apus_style::TextAlign::End => GpuTextAlign::End,
+        },
+    }));
 }
 
 fn attach_child(
@@ -536,62 +1218,26 @@ fn collect_hit_boxes(b: &LayoutBox, out: &mut Vec<HitBox>, max_scroll: &mut BTre
 mod tests {
     use super::*;
 
+    fn create(id: u32, kind: NodeKind) -> TreeOp { TreeOp::Create { id: NodeId(id), kind } }
+    fn style(id: u32, k: &str, v: &str) -> TreeOp { TreeOp::SetStyle { id: NodeId(id), key: k.into(), value: v.into() } }
+    fn append(p: u32, c: u32) -> TreeOp { TreeOp::AppendChild { parent: NodeId(p), child: NodeId(c) } }
+    fn event(id: u32, ev: EventKind, h: u32) -> TreeOp { TreeOp::SetEvent { id: NodeId(id), event: ev, handler: Some(HandlerId(h)) } }
+    fn set_text(id: u32, t: &str) -> TreeOp { TreeOp::SetText { id: NodeId(id), text: t.into() } }
+
     #[test]
     fn builds_tree_hit_tests_and_bubbles_click_to_ancestor_button() {
         let mut tree = UiTree::new();
         tree.apply_batch(&[
-            TreeOp::Create {
-                id: NodeId(1),
-                kind: NodeKind::View,
-            },
-            TreeOp::SetStyle {
-                id: NodeId(1),
-                key: "padding".into(),
-                value: "20px".into(),
-            },
-            TreeOp::Create {
-                id: NodeId(2),
-                kind: NodeKind::View,
-            },
-            TreeOp::SetStyle {
-                id: NodeId(2),
-                key: "width".into(),
-                value: "120px".into(),
-            },
-            TreeOp::SetStyle {
-                id: NodeId(2),
-                key: "height".into(),
-                value: "40px".into(),
-            },
-            TreeOp::SetEvent {
-                id: NodeId(2),
-                event: EventKind::Click,
-                handler: Some(HandlerId(7)),
-            },
-            TreeOp::Create {
-                id: NodeId(3),
-                kind: NodeKind::Text,
-            },
-            TreeOp::SetText {
-                id: NodeId(3),
-                text: "+1".into(),
-            },
-            TreeOp::AppendChild {
-                parent: NodeId(2),
-                child: NodeId(3),
-            },
-            TreeOp::AppendChild {
-                parent: NodeId(1),
-                child: NodeId(2),
-            },
-            TreeOp::SetRoot { id: NodeId(1) },
-        ])
-        .unwrap();
+            create(1, NodeKind::View), style(1, "padding", "20px"),
+            create(2, NodeKind::View), style(2, "width", "120px"), style(2, "height", "40px"),
+            event(2, EventKind::Click, 7),
+            create(3, NodeKind::Text), set_text(3, "+1"),
+            append(2, 3), append(1, 2), TreeOp::SetRoot { id: NodeId(1) },
+        ]).unwrap();
 
         assert!(tree.is_dirty());
         tree.layout(400.0, 300.0).unwrap();
         assert!(!tree.is_dirty());
-
         assert_eq!(tree.dispatch_click(25.0, 25.0), Some((NodeId(2), HandlerId(7))));
         assert_eq!(tree.dispatch_click(200.0, 200.0), None);
     }
@@ -599,27 +1245,8 @@ mod tests {
     #[test]
     fn invalid_batch_rolls_back_atomically() {
         let mut tree = UiTree::new();
-        tree.apply_batch(&[
-            TreeOp::Create {
-                id: NodeId(1),
-                kind: NodeKind::View,
-            },
-            TreeOp::SetRoot { id: NodeId(1) },
-        ])
-        .unwrap();
-
-        let err = tree
-            .apply_batch(&[
-                TreeOp::Create {
-                    id: NodeId(2),
-                    kind: NodeKind::View,
-                },
-                TreeOp::AppendChild {
-                    parent: NodeId(99),
-                    child: NodeId(2),
-                },
-            ])
-            .unwrap_err();
+        tree.apply_batch(&[create(1, NodeKind::View), TreeOp::SetRoot { id: NodeId(1) }]).unwrap();
+        let err = tree.apply_batch(&[create(2, NodeKind::View), append(99, 2)]).unwrap_err();
         assert_eq!(err, RuntimeError::UnknownNode(NodeId(99)));
         assert_eq!(tree.node_count(), 1);
     }
@@ -628,31 +1255,10 @@ mod tests {
     fn removes_subtree_recursively() {
         let mut tree = UiTree::new();
         tree.apply_batch(&[
-            TreeOp::Create {
-                id: NodeId(1),
-                kind: NodeKind::View,
-            },
-            TreeOp::Create {
-                id: NodeId(2),
-                kind: NodeKind::View,
-            },
-            TreeOp::Create {
-                id: NodeId(3),
-                kind: NodeKind::Text,
-            },
-            TreeOp::AppendChild {
-                parent: NodeId(2),
-                child: NodeId(3),
-            },
-            TreeOp::AppendChild {
-                parent: NodeId(1),
-                child: NodeId(2),
-            },
-            TreeOp::SetRoot { id: NodeId(1) },
-        ])
-        .unwrap();
+            create(1, NodeKind::View), create(2, NodeKind::View), create(3, NodeKind::Text),
+            append(2, 3), append(1, 2), TreeOp::SetRoot { id: NodeId(1) },
+        ]).unwrap();
         assert_eq!(tree.node_count(), 3);
-
         tree.apply_batch(&[TreeOp::Remove { id: NodeId(2) }]).unwrap();
         assert_eq!(tree.node_count(), 1);
     }
@@ -661,44 +1267,66 @@ mod tests {
     fn wheel_scrolls_and_clamps_within_scrollable_container() {
         let mut tree = UiTree::new();
         tree.apply_batch(&[
-            TreeOp::Create {
-                id: NodeId(1),
-                kind: NodeKind::View,
-            },
-            TreeOp::SetStyle {
-                id: NodeId(1),
-                key: "overflow".into(),
-                value: "scroll".into(),
-            },
-            TreeOp::SetStyle {
-                id: NodeId(1),
-                key: "height".into(),
-                value: "100px".into(),
-            },
-            TreeOp::Create {
-                id: NodeId(2),
-                kind: NodeKind::View,
-            },
-            TreeOp::SetStyle {
-                id: NodeId(2),
-                key: "height".into(),
-                value: "250px".into(),
-            },
-            TreeOp::AppendChild {
-                parent: NodeId(1),
-                child: NodeId(2),
-            },
-            TreeOp::SetRoot { id: NodeId(1) },
-        ])
-        .unwrap();
+            create(1, NodeKind::View), style(1, "overflow", "scroll"), style(1, "height", "100px"),
+            create(2, NodeKind::View), style(2, "height", "250px"),
+            append(1, 2), TreeOp::SetRoot { id: NodeId(1) },
+        ]).unwrap();
 
         tree.layout(200.0, 100.0).unwrap();
         assert!(tree.dispatch_wheel(50.0, 50.0, 60.0));
         assert_eq!(tree.scroll_y(NodeId(1)), 60.0);
-
         assert!(tree.dispatch_wheel(50.0, 50.0, 500.0));
         assert_eq!(tree.scroll_y(NodeId(1)), 150.0);
-
         assert!(!tree.dispatch_wheel(50.0, 50.0, 30.0));
+    }
+
+    #[test]
+    fn input_focus_utf8_editing_ime_and_submit() {
+        let mut tree = UiTree::new();
+        tree.apply_batch(&[
+            create(1, NodeKind::View),
+            create(2, NodeKind::Input), style(2, "width", "240px"), style(2, "height", "36px"),
+            TreeOp::SetPlaceholder { id: NodeId(2), text: "输入消息...".into() },
+            event(2, EventKind::Input, 10), event(2, EventKind::Submit, 11),
+            append(1, 2), TreeOp::SetRoot { id: NodeId(1) },
+        ]).unwrap();
+
+        tree.layout(400.0, 200.0).unwrap();
+        assert_eq!(tree.focused(), None);
+        tree.dispatch_click(50.0, 18.0);
+        assert_eq!(tree.focused(), Some(NodeId(2)));
+
+        let cb = |h: u32, v: &str| InputDispatch::Callback { node: NodeId(2), handler: HandlerId(h), value: v.into() };
+        assert_eq!(tree.dispatch_ime("nihao", false), InputDispatch::RedrawOnly);
+        assert_eq!(tree.dispatch_ime("你好", true), cb(10, "你好"));
+        assert_eq!(tree.dispatch_text("!"), cb(10, "你好!"));
+        assert_eq!(tree.dispatch_key(KeyAction::Backspace), cb(10, "你好"));
+        assert_eq!(tree.dispatch_key(KeyAction::Enter), cb(11, "你好"));
+        assert_eq!(tree.dispatch_key(KeyAction::SelectAll), InputDispatch::RedrawOnly);
+        assert_eq!(tree.selected_text().as_deref(), Some("你好"));
+        let (cut, dispatch) = tree.cut_selection();
+        assert_eq!(cut.as_deref(), Some("你好"));
+        assert_eq!(dispatch, cb(10, ""));
+    }
+
+    #[test]
+    fn user_select_is_opt_in_and_hover_resolves_cursor() {
+        let mut tree = UiTree::new();
+        tree.apply_batch(&[
+            create(1, NodeKind::View),
+            create(2, NodeKind::Text), set_text(2, "Non-selectable title"),
+            create(3, NodeKind::Text), style(3, "user-select", "text"), set_text(3, "Copyable message"),
+            append(1, 2), append(1, 3), TreeOp::SetRoot { id: NodeId(1) },
+        ]).unwrap();
+
+        tree.layout(300.0, 200.0).unwrap();
+        let (r2, r3) = (tree.node_rect(NodeId(2)).unwrap(), tree.node_rect(NodeId(3)).unwrap());
+        tree.dispatch_click(r2.x + 5.0, r2.y + 5.0);
+        assert_eq!(tree.selected_text(), None);
+        assert_eq!(tree.dispatch_pointer_move(r2.x + 5.0, r2.y + 5.0).1, CursorStyle::Default);
+
+        tree.dispatch_click(r3.x + 5.0, r3.y + 5.0);
+        assert_eq!(tree.selected_text().as_deref(), Some("Copyable message"));
+        assert_eq!(tree.dispatch_pointer_move(r3.x + 5.0, r3.y + 5.0).1, CursorStyle::Text);
     }
 }

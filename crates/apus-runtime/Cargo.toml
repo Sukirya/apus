@@ -7,5 +7,5 @@ description = "Apus runtime: retained tree, reactive update entry, frame schedul
 [dependencies]
 apus-gpu = { path = "../apus-gpu" }
 apus-layout = { path = "../apus-layout" }
-apus-render = { path = "../apus-render" }
 apus-style = { path = "../apus-style" }
+apus-text = { path = "../apus-text" }

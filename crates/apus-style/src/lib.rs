@@ -130,6 +130,35 @@ pub enum Overflow {
     Scroll,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cursor {
+    Auto,
+    Default,
+    Pointer,
+    Text,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UserSelect {
+    None,
+    Text,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LinearGradient {
+    pub angle_deg: f32,
+    pub start: Color,
+    pub end: Color,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BoxShadow {
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub blur: f32,
+    pub color: Color,
+}
+
 /// Four-sided edge lengths (padding/margin), in logical pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Edges {
@@ -180,8 +209,16 @@ pub struct Style {
     pub margin: Edges,
     pub gap: f32,
     pub background: Option<Color>,
+    pub hover_background: Option<Color>,
+    pub background_gradient: Option<LinearGradient>,
     pub color: Option<Color>,
     pub border_radius: f32,
+    pub border_width: f32,
+    pub border_color: Option<Color>,
+    pub box_shadow: Option<BoxShadow>,
+    pub opacity: f32,
+    pub cursor: Cursor,
+    pub user_select: UserSelect,
     pub font_size: Option<f32>,
     pub text_align: TextAlign,
     pub flex_grow: f32,
@@ -217,8 +254,16 @@ impl Default for Style {
             margin: Edges::default(),
             gap: 0.0,
             background: None,
+            hover_background: None,
+            background_gradient: None,
             color: None,
             border_radius: 0.0,
+            border_width: 0.0,
+            border_color: None,
+            box_shadow: None,
+            opacity: 1.0,
+            cursor: Cursor::Auto,
+            user_select: UserSelect::None,
             font_size: None,
             text_align: TextAlign::Start,
             flex_grow: 0.0,
@@ -354,10 +399,63 @@ impl Style {
             "margin" => self.margin = parse_edges(property, value)?,
             "gap" => self.gap = parse_px(property, value)?,
             "background" | "background-color" => {
-                self.background = Some(parse_color(property, value)?)
+                if let Some(grad) = parse_linear_gradient(value) {
+                    self.background_gradient = Some(grad);
+                    self.background = None;
+                } else {
+                    self.background = Some(parse_color(property, value)?);
+                    self.background_gradient = None;
+                }
             }
             "color" => self.color = Some(parse_color(property, value)?),
             "border-radius" => self.border_radius = parse_px(property, value)?,
+            "border-width" => self.border_width = parse_px(property, value)?.max(0.0),
+            "border-color" => self.border_color = Some(parse_color(property, value)?),
+            "border" => {
+                let parts: Vec<&str> = value.split_whitespace().collect();
+                match parts.as_slice() {
+                    ["none"] | ["0"] => {
+                        self.border_width = 0.0;
+                        self.border_color = None;
+                    }
+                    [w, "solid", c] => {
+                        self.border_width = parse_px(property, w)?.max(0.0);
+                        self.border_color = Some(parse_color(property, c)?);
+                    }
+                    [w, c] => {
+                        self.border_width = parse_px(property, w)?.max(0.0);
+                        self.border_color = Some(parse_color(property, c)?);
+                    }
+                    _ => return Err(err(property, format!("invalid border `{value}`"))),
+                }
+            }
+            "box-shadow" => {
+                if value == "none" {
+                    self.box_shadow = None;
+                } else {
+                    self.box_shadow = Some(parse_box_shadow(property, value)?);
+                }
+            }
+            "hover-background" => {
+                self.hover_background = Some(parse_color(property, value)?);
+            }
+            "cursor" => {
+                self.cursor = match value {
+                    "auto" => Cursor::Auto,
+                    "default" => Cursor::Default,
+                    "pointer" => Cursor::Pointer,
+                    "text" => Cursor::Text,
+                    _ => return Err(err(property, format!("unsupported cursor `{value}`"))),
+                }
+            }
+            "user-select" => {
+                self.user_select = match value {
+                    "none" => UserSelect::None,
+                    "text" => UserSelect::Text,
+                    _ => return Err(err(property, format!("unsupported user-select `{value}`"))),
+                }
+            }
+            "opacity" => self.opacity = parse_f32(property, value)?.clamp(0.0, 1.0),
             "font-size" => self.font_size = Some(parse_px(property, value)?),
             "text-align" => {
                 self.text_align = match value {
@@ -398,6 +496,49 @@ fn parse_dim(property: &str, value: &str) -> Result<Dimension, StyleError> {
     Dimension::parse(value).ok_or_else(|| err(property, format!("invalid size `{value}`")))
 }
 
+fn parse_linear_gradient(value: &str) -> Option<LinearGradient> {
+    let inner = value.strip_prefix("linear-gradient(")?.strip_suffix(')')?;
+    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+    match parts.as_slice() {
+        [c1, c2] => Some(LinearGradient {
+            angle_deg: 180.0,
+            start: Color::parse_hex(c1)?,
+            end: Color::parse_hex(c2)?,
+        }),
+        [dir, c1, c2] => {
+            let angle_deg = match *dir {
+                "to top" => 0.0,
+                "to right" => 90.0,
+                "to bottom" => 180.0,
+                "to left" => 270.0,
+                other => other.strip_suffix("deg")?.trim().parse::<f32>().ok()?,
+            };
+            Some(LinearGradient {
+                angle_deg,
+                start: Color::parse_hex(c1)?,
+                end: Color::parse_hex(c2)?,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn parse_box_shadow(property: &str, value: &str) -> Result<BoxShadow, StyleError> {
+    let parts: Vec<&str> = value.split_whitespace().collect();
+    if parts.len() != 4 {
+        return Err(err(
+            property,
+            format!("expected `<ox> <oy> <blur> <color>`, got `{value}`"),
+        ));
+    }
+    Ok(BoxShadow {
+        offset_x: parse_px(property, parts[0])?,
+        offset_y: parse_px(property, parts[1])?,
+        blur: parse_px(property, parts[2])?.max(0.0),
+        color: parse_color(property, parts[3])?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -423,6 +564,29 @@ mod tests {
             })
         );
         assert_eq!(Color::parse_hex("nope"), None);
+    }
+
+    #[test]
+    fn parses_border_gradient_shadow_and_opacity() {
+        let mut s = Style::default();
+        s.set("border", "2px solid #334155").unwrap();
+        assert_eq!(s.border_width, 2.0);
+        assert_eq!(s.border_color, Color::parse_hex("#334155"));
+
+        s.set("background", "linear-gradient(135deg, #2563eb, #7c3aed)")
+            .unwrap();
+        let g = s.background_gradient.unwrap();
+        assert_eq!(g.angle_deg, 135.0);
+        assert_eq!(g.start, Color::parse_hex("#2563eb").unwrap());
+        assert_eq!(g.end, Color::parse_hex("#7c3aed").unwrap());
+
+        s.set("box-shadow", "0px 4px 12px #00000044").unwrap();
+        let sh = s.box_shadow.unwrap();
+        assert_eq!(sh.offset_y, 4.0);
+        assert_eq!(sh.blur, 12.0);
+
+        s.set("opacity", "0.5").unwrap();
+        assert_eq!(s.opacity, 0.5);
     }
 
     #[test]

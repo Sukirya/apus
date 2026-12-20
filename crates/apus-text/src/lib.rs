@@ -1,219 +1,378 @@
-/// Glyph cell width in font pixels (unscaled).
-pub const GLYPH_W: u32 = 8;
-/// Glyph cell height in font pixels (unscaled).
-pub const GLYPH_H: u32 = 8;
+#![forbid(unsafe_code)]
 
-/// Integer scale factor used for a given logical font size.
-///
-/// `font_size / 8` rounded to the nearest integer, clamped to `1..=16`.
-pub fn glyph_scale(font_size: f32) -> u32 {
-    let s = (font_size / GLYPH_H as f32).round();
-    if !s.is_finite() || s < 1.0 {
-        1
-    } else if s > 16.0 {
-        16
-    } else {
-        s as u32
-    }
+use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use cosmic_text::{
+    Align, Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent,
+    Wrap,
+};
+
+const MAX_MEASURE_CACHE: usize = 4096;
+const MAX_SHAPE_CACHE: usize = 2048;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TextAlign {
+    Start,
+    Center,
+    End,
 }
 
-/// Advance width of one glyph cell in logical pixels.
-pub fn advance(font_size: f32) -> f32 {
-    (GLYPH_W * glyph_scale(font_size)) as f32
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GlyphKey {
+    pub font_id: u64,
+    pub glyph_id: u16,
+    pub font_size_bits: u32,
 }
 
-/// Line height in logical pixels.
-pub fn line_height(font_size: f32) -> f32 {
-    (GLYPH_H * glyph_scale(font_size)) as f32
+#[derive(Clone, Debug)]
+pub struct PositionedGlyph {
+    pub key: GlyphKey,
+    pub x: f32,
+    pub y: f32,
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Arc<[u8]>,
 }
 
-/// Simple char-width estimate: every character occupies one glyph cell.
-pub fn estimate_width(text: &str, font_size: f32) -> f32 {
-    text.chars().count() as f32 * advance(font_size)
+#[derive(Clone, Debug)]
+pub struct ShapedText {
+    pub width: f32,
+    pub height: f32,
+    pub line_count: usize,
+    pub glyphs: Vec<PositionedGlyph>,
 }
 
-/// Greedy word wrap. Breaks on ASCII spaces; overlong words are split by character.
-/// `max_width == None` returns the text split on explicit newlines only.
-pub fn wrap_text(text: &str, font_size: f32, max_width: Option<f32>) -> Vec<String> {
-    let adv = advance(font_size).max(1.0);
-    let mut lines = Vec::new();
-    for paragraph in text.split('\n') {
-        let Some(max_w) = max_width else {
-            lines.push(paragraph.to_string());
-            continue;
-        };
-        let max_chars = ((max_w / adv).floor() as usize).max(1);
-        let mut line = String::new();
-        let mut line_chars = 0usize;
-        for word in paragraph.split(' ') {
-            let word_chars = word.chars().count();
-            if line_chars > 0 && line_chars + 1 + word_chars > max_chars {
-                lines.push(std::mem::take(&mut line));
-                line_chars = 0;
-            }
-            if word_chars > max_chars {
-                if line_chars > 0 {
-                    lines.push(std::mem::take(&mut line));
-                    line_chars = 0;
+struct CachedBitmap {
+    left: i32,
+    top: i32,
+    width: u32,
+    height: u32,
+    pixels: Arc<[u8]>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct MeasureBucketKey {
+    font_size_bits: u32,
+    max_width_bits: Option<u32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ShapeBucketKey {
+    font_size_bits: u32,
+    max_width_bits: Option<u32>,
+    align: TextAlign,
+    scale_bits: u32,
+}
+
+struct TextEngine {
+    font_system: FontSystem,
+    swash_cache: SwashCache,
+    bitmap_cache: HashMap<CacheKey, Option<CachedBitmap>>,
+    measure_cache: HashMap<MeasureBucketKey, HashMap<String, (f32, f32)>>,
+    measure_count: usize,
+    shape_cache: HashMap<ShapeBucketKey, HashMap<String, Arc<ShapedText>>>,
+    shape_count: usize,
+}
+
+impl TextEngine {
+    fn new() -> Self {
+        let mut db = cosmic_text::fontdb::Database::new();
+        let mut loaded = 0usize;
+
+        #[cfg(windows)]
+        {
+            const WIN_FONTS: &[&str] = &[
+                r"C:\Windows\Fonts\segoeui.ttf",
+                r"C:\Windows\Fonts\msyh.ttc",
+                r"C:\Windows\Fonts\consola.ttf",
+            ];
+            for path in WIN_FONTS {
+                if db.load_font_file(path).is_ok() {
+                    loaded += 1;
                 }
-                for ch in word.chars() {
-                    line.push(ch);
-                    line_chars += 1;
-                    if line_chars == max_chars {
-                        lines.push(std::mem::take(&mut line));
-                        line_chars = 0;
-                    }
-                }
-            } else {
-                if line_chars > 0 {
-                    line.push(' ');
-                    line_chars += 1;
-                }
-                line.push_str(word);
-                line_chars += word_chars;
             }
         }
-        lines.push(line);
+
+        if loaded == 0 {
+            db.load_system_fonts();
+        }
+
+        let font_system = FontSystem::new_with_locale_and_db("zh-CN".into(), db);
+        Self {
+            font_system,
+            swash_cache: SwashCache::new(),
+            bitmap_cache: HashMap::new(),
+            measure_cache: HashMap::new(),
+            measure_count: 0,
+            shape_cache: HashMap::new(),
+            shape_count: 0,
+        }
     }
-    lines
+
+    fn rasterize(&mut self, cache_key: CacheKey) -> Option<&CachedBitmap> {
+        if !self.bitmap_cache.contains_key(&cache_key) {
+            let entry = self
+                .swash_cache
+                .get_image_uncached(&mut self.font_system, cache_key)
+                .and_then(|img| {
+                    let w = img.placement.width;
+                    let h = img.placement.height;
+                    if w == 0 || h == 0 {
+                        return None;
+                    }
+                    let pixels: Arc<[u8]> = match img.content {
+                        SwashContent::Mask => Arc::from(img.data),
+                        SwashContent::Color => {
+                            let alpha: Vec<u8> =
+                                img.data.as_chunks::<4>().0.iter().map(|c| c[3]).collect();
+                            Arc::from(alpha)
+                        }
+                        SwashContent::SubpixelMask => {
+                            let alpha: Vec<u8> = img
+                                .data
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .map(|c| ((c[0] as u16 + c[1] as u16 + c[2] as u16) / 3) as u8)
+                                .collect();
+                            Arc::from(alpha)
+                        }
+                    };
+                    Some(CachedBitmap {
+                        left: img.placement.left,
+                        top: img.placement.top,
+                        width: w,
+                        height: h,
+                        pixels,
+                    })
+                });
+            self.bitmap_cache.insert(cache_key, entry);
+        }
+        self.bitmap_cache.get(&cache_key).and_then(|o| o.as_ref())
+    }
 }
 
-/// Height of a wrapped text block in logical pixels.
-pub fn block_height(lines: usize, font_size: f32) -> f32 {
-    lines as f32 * line_height(font_size)
+static ENGINE: OnceLock<Mutex<TextEngine>> = OnceLock::new();
+
+fn with_engine<R>(f: impl FnOnce(&mut TextEngine) -> R) -> R {
+    let lock = ENGINE.get_or_init(|| Mutex::new(TextEngine::new()));
+    let mut guard = lock.lock().expect("text engine lock");
+    f(&mut guard)
 }
 
-/// Returns the 8 row bitmaps of a printable ASCII glyph (MSB = leftmost pixel).
-/// Unknown characters map to `'?'`.
-pub fn glyph(ch: char) -> [u8; 8] {
-    let idx = if (' '..='~').contains(&ch) {
-        ch as usize - 32
-    } else {
-        '?' as usize - 32
+pub fn line_height(font_size: f32) -> f32 {
+    (font_size.max(6.0) * 1.35).ceil()
+}
+
+fn layout_buffer(
+    font_system: &mut FontSystem,
+    text: &str,
+    font_size: f32,
+    max_width: Option<f32>,
+    align: TextAlign,
+) -> Buffer {
+    let fs = font_size.max(6.0);
+    let lh = line_height(fs);
+    let mut buffer = Buffer::new(font_system, Metrics::new(fs, lh));
+    buffer.set_wrap(font_system, Wrap::WordOrGlyph);
+    buffer.set_size(font_system, max_width.map(|w| w.max(1.0)), None);
+    let attrs = Attrs::new().family(Family::SansSerif);
+    let ct_align = match align {
+        TextAlign::Start => Some(Align::Left),
+        TextAlign::Center => Some(Align::Center),
+        TextAlign::End => Some(Align::Right),
     };
-    FONT_8X8[idx]
+    buffer.set_text(font_system, text, attrs, Shaping::Advanced);
+    for line in buffer.lines.iter_mut() {
+        line.set_align(ct_align);
+    }
+    buffer.shape_until_scroll(font_system, false);
+    buffer
 }
 
-/// Built-in 8x8 bitmap font, printable ASCII 0x20..=0x7E (95 glyphs).
-/// Rows are top to bottom; bit 7 of each row is the leftmost pixel.
-#[rustfmt::skip]
-pub const FONT_8X8: [[u8; 8]; 95] = [
-    [0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00],
-    [0x18,0x3C,0x3C,0x18,0x18,0x00,0x18,0x00],
-    [0x6C,0x6C,0x24,0x00,0x00,0x00,0x00,0x00],
-    [0x6C,0x6C,0xFE,0x6C,0xFE,0x6C,0x6C,0x00],
-    [0x18,0x3E,0x60,0x3C,0x06,0x7C,0x18,0x00],
-    [0x00,0xC6,0xCC,0x18,0x30,0x66,0xC6,0x00],
-    [0x38,0x6C,0x38,0x76,0xDC,0xCC,0x76,0x00],
-    [0x18,0x18,0x30,0x00,0x00,0x00,0x00,0x00],
-    [0x0C,0x18,0x30,0x30,0x30,0x18,0x0C,0x00],
-    [0x30,0x18,0x0C,0x0C,0x0C,0x18,0x30,0x00],
-    [0x00,0x66,0x3C,0xFF,0x3C,0x66,0x00,0x00],
-    [0x00,0x18,0x18,0x7E,0x18,0x18,0x00,0x00],
-    [0x00,0x00,0x00,0x00,0x00,0x18,0x18,0x30],
-    [0x00,0x00,0x00,0x7E,0x00,0x00,0x00,0x00],
-    [0x00,0x00,0x00,0x00,0x00,0x18,0x18,0x00],
-    [0x06,0x0C,0x18,0x30,0x60,0xC0,0x80,0x00],
-    [0x7C,0xC6,0xCE,0xDE,0xF6,0xE6,0x7C,0x00],
-    [0x18,0x38,0x18,0x18,0x18,0x18,0x7E,0x00],
-    [0x7C,0xC6,0x06,0x1C,0x30,0x66,0xFE,0x00],
-    [0x7C,0xC6,0x06,0x3C,0x06,0xC6,0x7C,0x00],
-    [0x1C,0x3C,0x6C,0xCC,0xFE,0x0C,0x1E,0x00],
-    [0xFE,0xC0,0xFC,0x06,0x06,0xC6,0x7C,0x00],
-    [0x38,0x60,0xC0,0xFC,0xC6,0xC6,0x7C,0x00],
-    [0xFE,0xC6,0x0C,0x18,0x30,0x30,0x30,0x00],
-    [0x7C,0xC6,0xC6,0x7C,0xC6,0xC6,0x7C,0x00],
-    [0x7C,0xC6,0xC6,0x7E,0x06,0x0C,0x78,0x00],
-    [0x00,0x18,0x18,0x00,0x00,0x18,0x18,0x00],
-    [0x00,0x18,0x18,0x00,0x00,0x18,0x18,0x30],
-    [0x0C,0x18,0x30,0x60,0x30,0x18,0x0C,0x00],
-    [0x00,0x00,0x7E,0x00,0x7E,0x00,0x00,0x00],
-    [0x60,0x30,0x18,0x0C,0x18,0x30,0x60,0x00],
-    [0x7C,0xC6,0x0C,0x18,0x18,0x00,0x18,0x00],
-    [0x7C,0xC6,0xDE,0xDE,0xDE,0xC0,0x78,0x00],
-    [0x38,0x6C,0xC6,0xFE,0xC6,0xC6,0xC6,0x00],
-    [0xFC,0x66,0x66,0x7C,0x66,0x66,0xFC,0x00],
-    [0x3C,0x66,0xC0,0xC0,0xC0,0x66,0x3C,0x00],
-    [0xF8,0x6C,0x66,0x66,0x66,0x6C,0xF8,0x00],
-    [0xFE,0x62,0x68,0x78,0x68,0x62,0xFE,0x00],
-    [0xFE,0x62,0x68,0x78,0x68,0x60,0xF0,0x00],
-    [0x3C,0x66,0xC0,0xC0,0xCE,0x66,0x3E,0x00],
-    [0xC6,0xC6,0xC6,0xFE,0xC6,0xC6,0xC6,0x00],
-    [0x3C,0x18,0x18,0x18,0x18,0x18,0x3C,0x00],
-    [0x1E,0x0C,0x0C,0x0C,0xCC,0xCC,0x78,0x00],
-    [0xE6,0x66,0x6C,0x78,0x6C,0x66,0xE6,0x00],
-    [0xF0,0x60,0x60,0x60,0x62,0x66,0xFE,0x00],
-    [0xC6,0xEE,0xFE,0xFE,0xD6,0xC6,0xC6,0x00],
-    [0xC6,0xE6,0xF6,0xDE,0xCE,0xC6,0xC6,0x00],
-    [0x7C,0xC6,0xC6,0xC6,0xC6,0xC6,0x7C,0x00],
-    [0xFC,0x66,0x66,0x7C,0x60,0x60,0xF0,0x00],
-    [0x7C,0xC6,0xC6,0xC6,0xD6,0xDE,0x7C,0x06],
-    [0xFC,0x66,0x66,0x7C,0x6C,0x66,0xE6,0x00],
-    [0x3C,0x66,0x60,0x3C,0x06,0x66,0x3C,0x00],
-    [0x7E,0x5A,0x18,0x18,0x18,0x18,0x3C,0x00],
-    [0xC6,0xC6,0xC6,0xC6,0xC6,0xC6,0x7C,0x00],
-    [0xC6,0xC6,0xC6,0xC6,0xC6,0x6C,0x38,0x00],
-    [0xC6,0xC6,0xC6,0xD6,0xFE,0xEE,0xC6,0x00],
-    [0xC6,0xC6,0x6C,0x38,0x6C,0xC6,0xC6,0x00],
-    [0x66,0x66,0x66,0x3C,0x18,0x18,0x3C,0x00],
-    [0xFE,0xC6,0x8C,0x18,0x32,0x66,0xFE,0x00],
-    [0x3C,0x30,0x30,0x30,0x30,0x30,0x3C,0x00],
-    [0xC0,0x60,0x30,0x18,0x0C,0x06,0x02,0x00],
-    [0x3C,0x0C,0x0C,0x0C,0x0C,0x0C,0x3C,0x00],
-    [0x10,0x38,0x6C,0xC6,0x00,0x00,0x00,0x00],
-    [0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xFF],
-    [0x30,0x18,0x0C,0x00,0x00,0x00,0x00,0x00],
-    [0x00,0x00,0x78,0x0C,0x7C,0xCC,0x76,0x00],
-    [0xE0,0x60,0x7C,0x66,0x66,0x66,0xDC,0x00],
-    [0x00,0x00,0x7C,0xC6,0xC0,0xC6,0x7C,0x00],
-    [0x1C,0x0C,0x7C,0xCC,0xCC,0xCC,0x76,0x00],
-    [0x00,0x00,0x7C,0xC6,0xFE,0xC0,0x7C,0x00],
-    [0x38,0x6C,0x60,0xF0,0x60,0x60,0xF0,0x00],
-    [0x00,0x00,0x76,0xCC,0xCC,0x7C,0x0C,0xF8],
-    [0xE0,0x60,0x6C,0x76,0x66,0x66,0xE6,0x00],
-    [0x18,0x00,0x38,0x18,0x18,0x18,0x3C,0x00],
-    [0x06,0x00,0x0E,0x06,0x06,0x66,0x66,0x3C],
-    [0xE0,0x60,0x66,0x6C,0x78,0x6C,0xE6,0x00],
-    [0x38,0x18,0x18,0x18,0x18,0x18,0x3C,0x00],
-    [0x00,0x00,0xCC,0xFE,0xFE,0xD6,0xC6,0x00],
-    [0x00,0x00,0xDC,0x66,0x66,0x66,0x66,0x00],
-    [0x00,0x00,0x7C,0xC6,0xC6,0xC6,0x7C,0x00],
-    [0x00,0x00,0xDC,0x66,0x66,0x7C,0x60,0xF0],
-    [0x00,0x00,0x76,0xCC,0xCC,0x7C,0x0C,0x1E],
-    [0x00,0x00,0xDC,0x76,0x60,0x60,0xF0,0x00],
-    [0x00,0x00,0x7C,0xC0,0x7C,0x06,0xFC,0x00],
-    [0x30,0x30,0xFC,0x30,0x30,0x36,0x1C,0x00],
-    [0x00,0x00,0xCC,0xCC,0xCC,0xCC,0x76,0x00],
-    [0x00,0x00,0xC6,0xC6,0xC6,0x6C,0x38,0x00],
-    [0x00,0x00,0xC6,0xD6,0xFE,0xFE,0x6C,0x00],
-    [0x00,0x00,0xC6,0x6C,0x38,0x6C,0xC6,0x00],
-    [0x00,0x00,0xC6,0xC6,0xC6,0x7E,0x06,0xFC],
-    [0x00,0x00,0xFE,0x8C,0x18,0x32,0xFE,0x00],
-    [0x0E,0x18,0x18,0x70,0x18,0x18,0x0E,0x00],
-    [0x18,0x18,0x18,0x00,0x18,0x18,0x18,0x00],
-    [0x70,0x18,0x18,0x0E,0x18,0x18,0x70,0x00],
-    [0x76,0xDC,0x00,0x00,0x00,0x00,0x00,0x00],
-];
+pub fn measure_text(text: &str, font_size: f32, max_width: Option<f32>) -> (f32, f32) {
+    let fs = font_size.max(6.0);
+    let lh = line_height(fs);
+    if text.is_empty() {
+        return (0.0, lh);
+    }
+    let bucket_key = MeasureBucketKey {
+        font_size_bits: fs.to_bits(),
+        max_width_bits: max_width.map(|w| w.max(1.0).round().to_bits()),
+    };
+    with_engine(|eng| {
+        if let Some(hit) = eng
+            .measure_cache
+            .get(&bucket_key)
+            .and_then(|bucket| bucket.get(text))
+        {
+            return *hit;
+        }
+        let buffer = layout_buffer(&mut eng.font_system, text, fs, max_width, TextAlign::Start);
+        let mut width = 0.0f32;
+        let mut lines = 0usize;
+        for run in buffer.layout_runs() {
+            width = width.max(run.line_w);
+            lines += 1;
+        }
+        let out = (width.ceil(), (lines.max(1) as f32) * lh);
+        if eng.measure_count >= MAX_MEASURE_CACHE {
+            eng.measure_cache.clear();
+            eng.measure_count = 0;
+        }
+        eng.measure_cache
+            .entry(bucket_key)
+            .or_default()
+            .insert(text.to_string(), out);
+        eng.measure_count += 1;
+        out
+    })
+}
+
+pub fn shape_text(
+    text: &str,
+    font_size: f32,
+    max_width: Option<f32>,
+    align: TextAlign,
+) -> Arc<ShapedText> {
+    shape_text_scaled(text, font_size, max_width, align, 1.0)
+}
+
+pub fn shape_text_scaled(
+    text: &str,
+    font_size: f32,
+    max_width: Option<f32>,
+    align: TextAlign,
+    scale: f32,
+) -> Arc<ShapedText> {
+    let fs = font_size.max(6.0);
+    let lh = line_height(fs);
+    let scale = scale.clamp(0.5, 4.0);
+    if text.is_empty() {
+        return Arc::new(ShapedText {
+            width: 0.0,
+            height: lh,
+            line_count: 1,
+            glyphs: Vec::new(),
+        });
+    }
+
+    let bucket_key = ShapeBucketKey {
+        font_size_bits: fs.to_bits(),
+        max_width_bits: max_width.map(|w| w.max(1.0).round().to_bits()),
+        align,
+        scale_bits: scale.to_bits(),
+    };
+
+    with_engine(|eng| {
+        if let Some(hit) = eng
+            .shape_cache
+            .get(&bucket_key)
+            .and_then(|bucket| bucket.get(text))
+        {
+            return Arc::clone(hit);
+        }
+
+        let buffer = layout_buffer(&mut eng.font_system, text, fs, max_width, align);
+        let mut width = 0.0f32;
+        let mut line_count = 0usize;
+        let mut raw_glyphs: Vec<(CacheKey, GlyphKey, f32, f32)> = Vec::new();
+
+        for run in buffer.layout_runs() {
+            width = width.max(run.line_w);
+            line_count += 1;
+            for glyph in run.glyphs.iter() {
+                let physical = glyph.physical((0.0, run.line_y), scale);
+                let mut hasher = DefaultHasher::new();
+                physical.cache_key.font_id.hash(&mut hasher);
+                let key = GlyphKey {
+                    font_id: hasher.finish(),
+                    glyph_id: physical.cache_key.glyph_id,
+                    font_size_bits: physical.cache_key.font_size_bits,
+                };
+                raw_glyphs.push((
+                    physical.cache_key,
+                    key,
+                    physical.x as f32,
+                    physical.y as f32,
+                ));
+            }
+        }
+
+        let mut glyphs = Vec::with_capacity(raw_glyphs.len());
+        for (cache_key, key, px, py) in raw_glyphs {
+            if let Some(bmp) = eng.rasterize(cache_key) {
+                glyphs.push(PositionedGlyph {
+                    key,
+                    x: px + bmp.left as f32,
+                    y: py - bmp.top as f32,
+                    width: bmp.width,
+                    height: bmp.height,
+                    pixels: Arc::clone(&bmp.pixels),
+                });
+            }
+        }
+
+        let shaped = Arc::new(ShapedText {
+            width: width.ceil(),
+            height: (line_count.max(1) as f32) * lh,
+            line_count: line_count.max(1),
+            glyphs,
+        });
+        if eng.shape_count >= MAX_SHAPE_CACHE {
+            eng.shape_cache.clear();
+            eng.shape_count = 0;
+        }
+        eng.shape_cache
+            .entry(bucket_key)
+            .or_default()
+            .insert(text.to_string(), Arc::clone(&shaped));
+        eng.shape_count += 1;
+        shaped
+    })
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn metrics_are_deterministic() {
-        assert_eq!(glyph_scale(8.0), 1);
-        assert_eq!(glyph_scale(14.0), 2);
-        assert_eq!(glyph_scale(20.0), 3);
-        assert_eq!(advance(14.0), 16.0);
-        assert_eq!(line_height(20.0), 24.0);
-        assert_eq!(estimate_width("Hello", 14.0), 80.0);
+    fn measures_and_shapes_latin_text() {
+        let (w, h) = measure_text("Apus UI", 16.0, None);
+        assert!(w > 20.0 && w < 200.0, "unexpected width {w}");
+        assert_eq!(h, line_height(16.0));
+
+        let shaped = shape_text("Apus UI", 16.0, None, TextAlign::Start);
+        assert!(shaped.glyphs.len() >= 5);
+        assert!(shaped
+            .glyphs
+            .iter()
+            .any(|g| g.pixels.iter().any(|&a| a > 0 && a < 255)));
+
+        let hidpi = shape_text_scaled("Apus UI", 16.0, None, TextAlign::Start, 2.0);
+        assert!(hidpi.glyphs[0].height > shaped.glyphs[0].height);
     }
 
     #[test]
-    fn wrap_respects_width() {
-        let lines = wrap_text("Hello from Apus", 14.0, Some(80.0));
-        assert_eq!(lines, vec!["Hello", "from", "Apus"]);
-        let lines = wrap_text("Hi there", 14.0, Some(1000.0));
-        assert_eq!(lines, vec!["Hi there"]);
+    fn wraps_and_rasterizes_mixed_chinese_and_english() {
+        let sample = "Apus 原生中文渲染测试，支持中英文混排与自动换行";
+        let (unwrapped_w, unwrapped_h) = measure_text(sample, 16.0, None);
+        let (wrapped_w, wrapped_h) = measure_text(sample, 16.0, Some(120.0));
+        assert!(unwrapped_w > 150.0);
+        assert!(
+            wrapped_w <= 125.0,
+            "wrapped width {wrapped_w} exceeded constraint"
+        );
+        assert!(
+            wrapped_h > unwrapped_h,
+            "expected CJK text to wrap onto multiple lines"
+        );
+
+        let shaped = shape_text(sample, 16.0, Some(120.0), TextAlign::Start);
+        assert!(shaped.line_count >= 2);
+        assert!(shaped.glyphs.len() >= 15);
     }
 }
