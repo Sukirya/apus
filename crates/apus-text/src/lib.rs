@@ -392,7 +392,8 @@ pub fn shape_text_scaled(
     shape_text_styled(text, font_size, max_width, align, scale, FontStyle::default())
 }
 
-pub fn shape_text_styled(
+fn shape_text_in_engine(
+    eng: &mut TextEngine,
     text: &str,
     font_size: f32,
     max_width: Option<f32>,
@@ -415,60 +416,92 @@ pub fn shape_text_styled(
         style,
     };
 
+    if let Some(hit) = eng.shape_cache.get(&bucket_key).and_then(|bucket| bucket.get(text)) {
+        return Arc::clone(hit);
+    }
+
+    eng.ensure_fonts(style, text);
+    let buffer = layout_buffer(&mut eng.font_system, text, fs, max_width, align, style);
+    let mut width = 0.0f32;
+    let mut line_count = 0usize;
+    let mut raw_glyphs: Vec<(CacheKey, GlyphKey, f32, f32)> = Vec::new();
+
+    for run in buffer.layout_runs() {
+        width = width.max(run.line_w);
+        line_count += 1;
+        for glyph in run.glyphs.iter() {
+            let physical = glyph.physical((0.0, run.line_y), scale);
+            let mut hasher = DefaultHasher::new();
+            physical.cache_key.font_id.hash(&mut hasher);
+            let key = GlyphKey {
+                font_id: hasher.finish(),
+                glyph_id: physical.cache_key.glyph_id,
+                font_size_bits: physical.cache_key.font_size_bits,
+            };
+            raw_glyphs.push((physical.cache_key, key, physical.x as f32, physical.y as f32));
+        }
+    }
+
+    let mut glyphs = Vec::with_capacity(raw_glyphs.len());
+    for (cache_key, key, px, py) in raw_glyphs {
+        if let Some(bmp) = eng.rasterize(cache_key) {
+            glyphs.push(PositionedGlyph {
+                key,
+                x: px + bmp.left as f32,
+                y: py - bmp.top as f32,
+                width: bmp.width,
+                height: bmp.height,
+                pixels: Arc::clone(&bmp.pixels),
+            });
+        }
+    }
+
+    let shaped = Arc::new(ShapedText {
+        width: width.ceil(),
+        height: (line_count.max(1) as f32) * lh,
+        line_count: line_count.max(1),
+        glyphs,
+    });
+    if eng.shape_count >= MAX_SHAPE_CACHE {
+        eng.shape_cache.clear();
+        eng.shape_count = 0;
+    }
+    eng.shape_cache.entry(bucket_key).or_default().insert(text.to_string(), Arc::clone(&shaped));
+    eng.shape_count += 1;
+    shaped
+}
+
+pub fn shape_text_styled(
+    text: &str,
+    font_size: f32,
+    max_width: Option<f32>,
+    align: TextAlign,
+    scale: f32,
+    style: FontStyle,
+) -> Arc<ShapedText> {
+    with_engine(|eng| shape_text_in_engine(eng, text, font_size, max_width, align, scale, style))
+}
+
+pub struct ShapeBatchScope<'a>(&'a mut TextEngine);
+
+impl ShapeBatchScope<'_> {
+    pub fn shape_styled(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        max_width: Option<f32>,
+        align: TextAlign,
+        scale: f32,
+        style: FontStyle,
+    ) -> Arc<ShapedText> {
+        shape_text_in_engine(self.0, text, font_size, max_width, align, scale, style)
+    }
+}
+
+pub fn with_shape_batch<R>(f: impl FnOnce(&mut ShapeBatchScope<'_>) -> R) -> R {
     with_engine(|eng| {
-        if let Some(hit) = eng.shape_cache.get(&bucket_key).and_then(|bucket| bucket.get(text)) {
-            return Arc::clone(hit);
-        }
-
-        eng.ensure_fonts(style, text);
-        let buffer = layout_buffer(&mut eng.font_system, text, fs, max_width, align, style);
-        let mut width = 0.0f32;
-        let mut line_count = 0usize;
-        let mut raw_glyphs: Vec<(CacheKey, GlyphKey, f32, f32)> = Vec::new();
-
-        for run in buffer.layout_runs() {
-            width = width.max(run.line_w);
-            line_count += 1;
-            for glyph in run.glyphs.iter() {
-                let physical = glyph.physical((0.0, run.line_y), scale);
-                let mut hasher = DefaultHasher::new();
-                physical.cache_key.font_id.hash(&mut hasher);
-                let key = GlyphKey {
-                    font_id: hasher.finish(),
-                    glyph_id: physical.cache_key.glyph_id,
-                    font_size_bits: physical.cache_key.font_size_bits,
-                };
-                raw_glyphs.push((physical.cache_key, key, physical.x as f32, physical.y as f32));
-            }
-        }
-
-        let mut glyphs = Vec::with_capacity(raw_glyphs.len());
-        for (cache_key, key, px, py) in raw_glyphs {
-            if let Some(bmp) = eng.rasterize(cache_key) {
-                glyphs.push(PositionedGlyph {
-                    key,
-                    x: px + bmp.left as f32,
-                    y: py - bmp.top as f32,
-                    width: bmp.width,
-                    height: bmp.height,
-                    pixels: Arc::clone(&bmp.pixels),
-                });
-            }
-        }
-
-        let shaped = Arc::new(ShapedText {
-            width: width.ceil(),
-            height: (line_count.max(1) as f32) * lh,
-            line_count: line_count.max(1),
-            glyphs,
-        });
-        if eng.shape_count >= MAX_SHAPE_CACHE {
-            eng.shape_cache.clear();
-            eng.shape_count = 0;
-        }
-        eng.shape_cache.entry(bucket_key).or_default().insert(text.to_string(), Arc::clone(&shaped));
-        eng.shape_count += 1;
-        shaped
+        let mut scope = ShapeBatchScope(eng);
+        f(&mut scope)
     })
 }
 

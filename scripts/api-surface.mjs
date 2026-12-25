@@ -24,12 +24,12 @@ const GLOBAL_NOTES = {
 };
 
 const LIMITATIONS = [
-  "Styling is inline only: `style` takes a declaration string or object map. There are no CSS classes, stylesheets, media queries, CSS variables, or theme tokens.",
+  "Styling uses a compile-time Tailwind utility subset (`class`), semantic theme tokens (`tokens` + `var(--name)`), and state/data/group variants (`hover:`, `active:`, `focus:`, `focus-visible:`, `disabled:`, `data-[...]:`, `group-hover:`, `group-data-[...]:`), with inline `style` as an escape hatch. There are no external `.css` stylesheets, media queries, or browser CSS cascade.",
   "Layout covers flexbox plus a basic grid (`grid-template-columns`/`grid-template-rows`, `span <n>` placement). There is no `transform`, `animation`/`@keyframes`, `display: block`, floats, or container queries.",
-  "Colors are hex only (`#rgb`, `#rrggbb`, `#rrggbbaa`); `background` accepts one color or a two-stop `linear-gradient`, and only `px`/`%`/`auto`/`fr` units exist.",
-  "JSX exposes only `view`, `text`, `input`, `image`/`img`, `Show`, and `For`. There is no DOM (`document`, `window`, `localStorage`), portal, or routing layer.",
-  "Text selection is per node: a drag selection cannot span separate text nodes or containers. Keyboard handlers receive the key name and click handlers receive no event object.",
-  "The tree is single-root (`mount` once); handlers do not expose `preventDefault`/`stopPropagation`, and there is no accessibility tree or focus trap.",
+  "Colors are `transparent` or hex (`#rgb`, `#rrggbb`, `#rrggbbaa`), or `var(--token)`; `background` accepts one color or a two-stop `linear-gradient`, and only `px`/`%`/`auto`/`fr` units exist.",
+  "JSX components are PascalCase imports from `@apus/runtime` (`View`, `ScrollView`, `Portal`, `Text`, `Input`, `Image`, `Show`, `For`) plus the optional headless `@apus/base` library (`Button`, `Checkbox`, `Switch`, `Tabs`, `Dialog`, `Popover`, `DropdownMenu`, `Select`, `Tooltip`); relative TSX/TS/JS modules and `@apus/base` imports are bundled by the compiler. There is no browser DOM (`document`, `window`, `localStorage`) or routing layer.",
+  "Text selection is per node: a drag selection cannot span separate text nodes or containers.",
+  "Semantic `role` and `aria-*` attributes are retained on `UiTree` and exported via `--dump-tree`, but OS-native accessibility bridges (Win32 UI Automation / Android AccessibilityNodeInfo) are not yet wired.",
 ];
 
 function readText(relativePath) {
@@ -83,39 +83,35 @@ function parseFields(body) {
 
 function parseInterfaces(dtsSource) {
   const interfaces = new Map();
-  const ifaceRe = /export interface (\w+)(?:<[^>]*>)?(?:\s+extends\s+[^{]+)?\s*\{([\s\S]*?)\n\}/g;
+  const extendsMap = new Map();
+  const ifaceRe = /export interface (\w+)(?:<[^>]*>)?(?:\s+extends\s+([^{]+))?\s*\{([\s\S]*?)\n\}/g;
   for (const match of dtsSource.matchAll(ifaceRe)) {
-    interfaces.set(match[1], parseFields(match[2]));
+    const name = match[1];
+    const parents = match[2]
+      ? match[2]
+          .split(",")
+          .map((p) => p.trim().replace(/<.*$/, ""))
+          .filter(Boolean)
+      : [];
+    extendsMap.set(name, parents);
+    interfaces.set(name, parseFields(match[3]));
   }
-  return interfaces;
-}
-
-function parseIntrinsics(compilerSource, interfaces) {
-  const shimMatch = compilerSource.match(/const JSX_SHIM_SOURCE = `([\s\S]*?)`;/);
-  if (!shimMatch) throw new Error("cannot locate JSX_SHIM_SOURCE in compiler.mjs");
-  const intrinsicRe = /^\s*(\w+): import\("@apus\/runtime"\)\.(\w+)/gm;
-  const intrinsics = [];
-  for (const match of shimMatch[1].matchAll(intrinsicRe)) {
-    const fields = interfaces.get(match[2]);
-    if (!fields) throw new Error(`missing interface ${match[2]} in index.d.ts`);
-    intrinsics.push({ tag: match[1], iface: match[2], props: fields });
-  }
-  if (intrinsics.length === 0) {
-    throw new Error("no intrinsic elements found in compiler.mjs JSX shim");
-  }
-  const setMatch = compilerSource.match(/const INTRINSICS = new Set\(\[([^\]]*)\]\)/);
-  if (setMatch) {
-    const declared = [
-      ...new Set([...setMatch[1].matchAll(/"(\w+)"/g)].map((match) => match[1])),
-    ].sort();
-    const shimmed = [...new Set(intrinsics.map((intrinsic) => intrinsic.tag))].sort();
-    if (declared.join(",") !== shimmed.join(",")) {
-      throw new Error(
-        `compiler.mjs INTRINSICS (${declared.join(", ")}) and JSX shim (${shimmed.join(", ")}) diverge`
-      );
+  const resolveFields = (name, seen = new Set()) => {
+    if (seen.has(name)) return [];
+    seen.add(name);
+    const inherited = (extendsMap.get(name) ?? []).flatMap((p) => resolveFields(p, seen));
+    const own = interfaces.get(name) ?? [];
+    const byName = new Map();
+    for (const f of [...inherited, ...own]) {
+      byName.set(f.name, f);
     }
+    return [...byName.values()];
+  };
+  const resolved = new Map();
+  for (const name of interfaces.keys()) {
+    resolved.set(name, resolveFields(name));
   }
-  return intrinsics;
+  return resolved;
 }
 
 function extractExportBlocks(source) {
@@ -143,16 +139,18 @@ function extractExportBlocks(source) {
 }
 
 function parseRuntimeExports(blocks) {
-  return blocks.map((block) => {
-    if (block.kind === "class") {
-      return { name: block.name, signature: `class ${block.name}` };
-    }
-    const match = block.firstLine.match(/^export function (\w+)\(([^)]*)\)/);
-    return {
-      name: block.name,
-      signature: match ? `${block.name}(${match[2]})` : `${block.name}(...)`,
-    };
-  });
+  return blocks
+    .filter((block) => !block.name.startsWith("__"))
+    .map((block) => {
+      if (block.kind === "class") {
+        return { name: block.name, signature: `class ${block.name}` };
+      }
+      const match = block.firstLine.match(/^export function (\w+)\(([^)]*)\)/);
+      return {
+        name: block.name,
+        signature: match ? `${block.name}(${match[2]})` : `${block.name}(...)`,
+      };
+    });
 }
 
 function parseHostBridges(blocks) {
@@ -223,31 +221,23 @@ function formatProps(props) {
     .join(", ");
 }
 
-function buildMarkdown({ manifest, intrinsics, components, runtimeExports, hostGlobals, bridges, cli }) {
+function buildMarkdown({ manifest, components, runtimeExports, hostGlobals, bridges, cli }) {
   const lines = [
     "# Apus API Surface",
     "",
     "Generated by `node scripts/api-surface.mjs`; do not edit by hand. Verify with `node scripts/api-surface.mjs --check`.",
     "",
-    "## Intrinsic JSX elements",
+    "## JSX Components (`@apus/runtime`)",
     "",
-    "| Element | Props | Events |",
+    "PascalCase components imported from `@apus/runtime` (run-once initialization; reactive expressions compile to getters; `data-*` attributes supported on UI primitives).",
+    "",
+    "| Component | Props | Events |",
     "|---|---|---|",
   ];
-  for (const intrinsic of intrinsics) {
-    const events = intrinsic.props.filter((prop) => /^on[A-Z]/.test(prop.name));
-    const props = intrinsic.props.filter((prop) => !/^on[A-Z]/.test(prop.name));
-    lines.push(`| \`${intrinsic.tag}\` | ${formatProps(props)} | ${formatProps(events)} |`);
-  }
-  lines.push(
-    "",
-    "Runtime components (PascalCase, run-once initialization):",
-    "",
-    "| Component | Props |",
-    "|---|---|"
-  );
   for (const component of components) {
-    lines.push(`| \`<${component.name}>\` | ${formatProps(component.props)} |`);
+    const events = component.props.filter((prop) => /^on[A-Z]/.test(prop.name));
+    const props = component.props.filter((prop) => !/^on[A-Z]/.test(prop.name));
+    lines.push(`| \`<${component.name}>\` | ${formatProps(props)} | ${formatProps(events)} |`);
   }
   lines.push(
     "",
@@ -309,7 +299,6 @@ function buildMarkdown({ manifest, intrinsics, components, runtimeExports, hostG
 }
 
 function buildOutputs() {
-  const compilerSource = readText("packages/apus-compiler/src/compiler.mjs");
   const runtimeSource = readText("packages/apus-runtime/src/runtime.js");
   const dtsSource = readText("packages/apus-runtime/src/index.d.ts");
   const apusJsSource = readText("crates/apus-js/src/lib.rs");
@@ -317,19 +306,16 @@ function buildOutputs() {
 
   const manifest = loadStyleManifest();
   const interfaces = parseInterfaces(dtsSource);
-  const intrinsics = parseIntrinsics(compilerSource, interfaces);
   const blocks = extractExportBlocks(runtimeSource);
-  const intrinsicTags = new Set(intrinsics.map((intrinsic) => intrinsic.tag));
   const components = [];
   for (const block of blocks) {
-    if (block.kind !== "function" || intrinsicTags.has(block.name)) continue;
+    if (block.kind !== "function") continue;
     const fields = interfaces.get(`${block.name}Props`);
     if (fields) components.push({ name: block.name, props: fields });
   }
 
   const apiMd = buildMarkdown({
     manifest,
-    intrinsics,
     components,
     runtimeExports: parseRuntimeExports(blocks),
     hostGlobals: parseHostGlobals(runtimeSource, apusJsSource),

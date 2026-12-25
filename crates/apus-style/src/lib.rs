@@ -299,8 +299,6 @@ pub struct Style {
     pub grid_column_span: u32,
     pub grid_row_span: u32,
     pub background: Option<Color>,
-    pub hover_background: Option<Color>,
-    pub active_background: Option<Color>,
     pub background_gradient: Option<LinearGradient>,
     pub color: Option<Color>,
     pub border_radius: f32,
@@ -311,7 +309,6 @@ pub struct Style {
     pub opacity: f32,
     pub cursor: Cursor,
     pub z_index: i32,
-    pub disabled: bool,
     pub user_select: UserSelect,
     pub font_size: Option<f32>,
     pub font_family: FontFamily,
@@ -359,8 +356,6 @@ impl Default for Style {
             grid_column_span: 1,
             grid_row_span: 1,
             background: None,
-            hover_background: None,
-            active_background: None,
             background_gradient: None,
             color: None,
             border_radius: 0.0,
@@ -371,7 +366,6 @@ impl Default for Style {
             opacity: 1.0,
             cursor: Cursor::Auto,
             z_index: 0,
-            disabled: false,
             user_select: UserSelect::None,
             font_size: None,
             font_family: FontFamily::SansSerif,
@@ -390,6 +384,29 @@ impl Default for Style {
             overflow: Overflow::Visible,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StyleCondition {
+    Hover,
+    Active,
+    Focus,
+    FocusVisible,
+    Disabled,
+    DataPresent(String),
+    DataEquals { key: String, value: String },
+    GroupHover,
+    GroupActive,
+    GroupFocus,
+    GroupDataPresent(String),
+    GroupDataEquals { key: String, value: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VariantRule {
+    pub conditions: Vec<StyleCondition>,
+    pub key: String,
+    pub value: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -429,21 +446,35 @@ pub const STYLE_PROPERTIES: &[StyleProperty] = &[
     StyleProperty { name: "max-width", syntax: "<n>px | <n>% | auto | 0", example: "480px" },
     StyleProperty { name: "max-height", syntax: "<n>px | <n>% | auto | 0", example: "240px" },
     StyleProperty { name: "padding", syntax: "<px> | <vertical> <horizontal> | <top> <right> <bottom> <left>", example: "8px 16px" },
+    StyleProperty { name: "padding-top", syntax: "<px>", example: "8px" },
+    StyleProperty { name: "padding-right", syntax: "<px>", example: "12px" },
+    StyleProperty { name: "padding-bottom", syntax: "<px>", example: "8px" },
+    StyleProperty { name: "padding-left", syntax: "<px>", example: "12px" },
     StyleProperty { name: "margin", syntax: "<px> | <vertical> <horizontal> | <top> <right> <bottom> <left>", example: "0px 8px" },
+    StyleProperty { name: "margin-top", syntax: "<px>", example: "4px" },
+    StyleProperty { name: "margin-right", syntax: "<px>", example: "8px" },
+    StyleProperty { name: "margin-bottom", syntax: "<px>", example: "4px" },
+    StyleProperty { name: "margin-left", syntax: "<px>", example: "8px" },
     StyleProperty { name: "gap", syntax: "<px>", example: "12px" },
-    StyleProperty { name: "background", syntax: "#rgb | #rrggbb | #rrggbbaa | linear-gradient([<angle>deg | to <side>,] <color>, <color>); alias: background-color", example: "linear-gradient(135deg, #2563eb, #7c3aed)" },
-    StyleProperty { name: "color", syntax: "#rgb | #rrggbb | #rrggbbaa", example: "#ffffff" },
+    StyleProperty { name: "background", syntax: "transparent | #rgb | #rrggbb | #rrggbbaa | linear-gradient([<angle>deg | to <side>,] <color>, <color>); alias: background-color", example: "linear-gradient(135deg, #2563eb, #7c3aed)" },
+    StyleProperty { name: "color", syntax: "transparent | #rgb | #rrggbb | #rrggbbaa", example: "#ffffff" },
     StyleProperty { name: "border-radius", syntax: "<px>", example: "12px" },
     StyleProperty { name: "border-width", syntax: "<px>", example: "1px" },
-    StyleProperty { name: "border-color", syntax: "#rgb | #rrggbb | #rrggbbaa", example: "#334155" },
+    StyleProperty { name: "border-top-width", syntax: "<px>", example: "1px" },
+    StyleProperty { name: "border-right-width", syntax: "<px>", example: "1px" },
+    StyleProperty { name: "border-bottom-width", syntax: "<px>", example: "1px" },
+    StyleProperty { name: "border-left-width", syntax: "<px>", example: "2px" },
+    StyleProperty { name: "border-color", syntax: "transparent | #rgb | #rrggbb | #rrggbbaa", example: "#334155" },
+    StyleProperty { name: "border-top-color", syntax: "transparent | #rgb | #rrggbb | #rrggbbaa", example: "#334155" },
+    StyleProperty { name: "border-right-color", syntax: "transparent | #rgb | #rrggbb | #rrggbbaa", example: "#334155" },
+    StyleProperty { name: "border-bottom-color", syntax: "transparent | #rgb | #rrggbb | #rrggbbaa", example: "#334155" },
+    StyleProperty { name: "border-left-color", syntax: "transparent | #rgb | #rrggbb | #rrggbbaa", example: "#334155" },
     StyleProperty { name: "border", syntax: "none | 0 | <px> <color> | <px> solid <color>", example: "1px solid #334155" },
     StyleProperty { name: "border-top", syntax: "none | 0 | <px> <color> | <px> solid <color>", example: "1px solid #334155" },
     StyleProperty { name: "border-right", syntax: "none | 0 | <px> <color> | <px> solid <color>", example: "1px solid #334155" },
     StyleProperty { name: "border-bottom", syntax: "none | 0 | <px> <color> | <px> solid <color>", example: "1px solid #334155" },
     StyleProperty { name: "border-left", syntax: "none | 0 | <px> <color> | <px> solid <color>", example: "1px solid #334155" },
     StyleProperty { name: "box-shadow", syntax: "none | <ox> <oy> <blur> <color>", example: "0px 4px 12px #00000044" },
-    StyleProperty { name: "hover-background", syntax: "#rgb | #rrggbb | #rrggbbaa", example: "#1e293b" },
-    StyleProperty { name: "active-background", syntax: "#rgb | #rrggbb | #rrggbbaa", example: "#334155" },
     StyleProperty { name: "cursor", syntax: "auto | default | pointer | text", example: "pointer" },
     StyleProperty { name: "user-select", syntax: "none | text", example: "text" },
     StyleProperty { name: "opacity", syntax: "<number 0..1>", example: "0.5" },
@@ -469,8 +500,7 @@ pub const STYLE_PROPERTIES: &[StyleProperty] = &[
     StyleProperty { name: "z-index", syntax: "<integer>", example: "10" },
     StyleProperty { name: "outline", syntax: "none | <px> <color> | <px> solid <color>", example: "2px solid #ff8800" },
     StyleProperty { name: "outline-width", syntax: "<px>", example: "2px" },
-    StyleProperty { name: "outline-color", syntax: "#rgb | #rrggbb | #rrggbbaa", example: "#ff8800" },
-    StyleProperty { name: "disabled", syntax: "true | false", example: "true" },
+    StyleProperty { name: "outline-color", syntax: "transparent | #rgb | #rrggbb | #rrggbbaa", example: "#ff8800" },
 ];
 
 fn err(property: &str, message: impl Into<String>) -> StyleError {
@@ -494,6 +524,9 @@ fn parse_f32(property: &str, value: &str) -> Result<f32, StyleError> {
 }
 
 fn parse_color(property: &str, value: &str) -> Result<Color, StyleError> {
+    if value.trim() == "transparent" {
+        return Ok(Color::TRANSPARENT);
+    }
     Color::parse_hex(value).ok_or_else(|| err(property, format!("unsupported color `{value}`")))
 }
 
@@ -508,6 +541,10 @@ fn parse_edges(property: &str, value: &str) -> Result<Edges, StyleError> {
 }
 
 impl Style {
+    pub fn is_known_property(property: &str) -> bool {
+        property == "background-color" || STYLE_PROPERTIES.iter().any(|p| p.name == property)
+    }
+
     pub fn set(&mut self, property: &str, value: &str) -> Result<(), StyleError> {
         let value = value.trim();
         match property {
@@ -558,7 +595,15 @@ impl Style {
             "max-width" => self.max_width = Some(parse_dim(property, value)?),
             "max-height" => self.max_height = Some(parse_dim(property, value)?),
             "padding" => self.padding = parse_edges(property, value)?,
+            "padding-top" => self.padding.top = parse_px(property, value)?,
+            "padding-right" => self.padding.right = parse_px(property, value)?,
+            "padding-bottom" => self.padding.bottom = parse_px(property, value)?,
+            "padding-left" => self.padding.left = parse_px(property, value)?,
             "margin" => self.margin = parse_edges(property, value)?,
+            "margin-top" => self.margin.top = parse_px(property, value)?,
+            "margin-right" => self.margin.right = parse_px(property, value)?,
+            "margin-bottom" => self.margin.bottom = parse_px(property, value)?,
+            "margin-left" => self.margin.left = parse_px(property, value)?,
             "gap" => self.gap = parse_px(property, value)?,
             "grid-template-columns" => {
                 self.grid_template_columns = parse_grid_tracks(property, value)?;
@@ -587,6 +632,10 @@ impl Style {
                     edge.width = width;
                 }
             }
+            "border-top-width" => self.borders.top.width = parse_px(property, value)?.max(0.0),
+            "border-right-width" => self.borders.right.width = parse_px(property, value)?.max(0.0),
+            "border-bottom-width" => self.borders.bottom.width = parse_px(property, value)?.max(0.0),
+            "border-left-width" => self.borders.left.width = parse_px(property, value)?.max(0.0),
             "border-color" => {
                 let color = parse_color(property, value)?;
                 for edge in
@@ -595,6 +644,10 @@ impl Style {
                     edge.color = Some(color);
                 }
             }
+            "border-top-color" => self.borders.top.color = Some(parse_color(property, value)?),
+            "border-right-color" => self.borders.right.color = Some(parse_color(property, value)?),
+            "border-bottom-color" => self.borders.bottom.color = Some(parse_color(property, value)?),
+            "border-left-color" => self.borders.left.color = Some(parse_color(property, value)?),
             "border" => self.borders.set_all(parse_border_edge(property, value)?),
             "border-top" => self.borders.top = parse_border_edge(property, value)?,
             "border-right" => self.borders.right = parse_border_edge(property, value)?,
@@ -605,12 +658,6 @@ impl Style {
                     "none" => None,
                     _ => Some(parse_box_shadow(property, value)?),
                 };
-            }
-            "hover-background" => {
-                self.hover_background = Some(parse_color(property, value)?);
-            }
-            "active-background" => {
-                self.active_background = Some(parse_color(property, value)?);
             }
             "outline" => {
                 if value == "none" {
@@ -630,13 +677,6 @@ impl Style {
             }
             "z-index" => {
                 self.z_index = value.parse::<i32>().map_err(|_| err(property, format!("invalid integer `{value}`")))?;
-            }
-            "disabled" => {
-                self.disabled = match value {
-                    "true" => true,
-                    "false" => false,
-                    _ => return Err(err(property, format!("expected `true` or `false`, got `{value}`"))),
-                };
             }
             "cursor" => {
                 self.cursor = match value {
@@ -843,204 +883,4 @@ fn parse_box_shadow(property: &str, value: &str) -> Result<BoxShadow, StyleError
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_colors() {
-        assert_eq!(Color::parse_hex("#fff"), Some(Color { r: 255, g: 255, b: 255, a: 255 }));
-        assert_eq!(Color::parse_hex("#1f2937"), Some(Color { r: 0x1f, g: 0x29, b: 0x37, a: 255 }));
-        assert_eq!(Color::parse_hex("nope"), None);
-    }
-
-    #[test]
-    fn parses_border_gradient_shadow_and_opacity() {
-        let mut s = Style::default();
-        s.set("border", "2px solid #334155").unwrap();
-        let edge = BorderEdge { width: 2.0, color: Color::parse_hex("#334155") };
-        assert_eq!(s.borders.uniform_edge(), Some(edge));
-
-        s.set("border-bottom", "1px solid #0f172a").unwrap();
-        assert_eq!(s.borders.bottom.width, 1.0);
-        assert_eq!(s.borders.bottom.color, Color::parse_hex("#0f172a"));
-        assert_eq!(s.borders.top, edge);
-        assert_eq!(s.borders.uniform_edge(), None);
-
-        s.set("border-right", "none").unwrap();
-        assert_eq!(s.borders.right, BorderEdge::default());
-
-        s.set("background", "linear-gradient(135deg, #2563eb, #7c3aed)").unwrap();
-        let g = s.background_gradient.unwrap();
-        assert_eq!(g.angle_deg, 135.0);
-        assert_eq!(g.start, Color::parse_hex("#2563eb").unwrap());
-        assert_eq!(g.end, Color::parse_hex("#7c3aed").unwrap());
-
-        s.set("box-shadow", "0px 4px 12px #00000044").unwrap();
-        let sh = s.box_shadow.unwrap();
-        assert_eq!(sh.offset_y, 4.0);
-        assert_eq!(sh.blur, 12.0);
-
-        s.set("opacity", "0.5").unwrap();
-        assert_eq!(s.opacity, 0.5);
-    }
-
-    #[test]
-    fn style_properties_table_examples_parse() {
-        let mut names = std::collections::HashSet::new();
-        for prop in STYLE_PROPERTIES {
-            assert!(names.insert(prop.name), "duplicate style property `{}`", prop.name);
-            let mut s = Style::default();
-            if let Err(error) = s.set(prop.name, prop.example) {
-                panic!("STYLE_PROPERTIES `{}` example `{}` rejected: {error}", prop.name, prop.example);
-            }
-        }
-    }
-
-    #[test]
-    fn rejects_unknown_style_property() {
-        let mut s = Style::default();
-        let error = s.set("not-a-property", "1px").unwrap_err();
-        assert_eq!(error.property, "not-a-property");
-        assert!(error.message.contains("unsupported property"));
-    }
-
-    #[test]
-    fn sets_supported_properties_and_rejects_unknown() {
-        let mut s = Style::default();
-        s.set("flex-direction", "row").unwrap();
-        s.set("gap", "12px").unwrap();
-        s.set("padding", "8px 16px").unwrap();
-        s.set("background", "#ffffff").unwrap();
-        assert_eq!(s.flex_direction, FlexDirection::Row);
-        assert_eq!(s.gap, 12.0);
-        assert_eq!(s.padding, Edges { top: 8.0, right: 16.0, bottom: 8.0, left: 16.0 });
-        assert_eq!(s.background, Some(Color { r: 255, g: 255, b: 255, a: 255 }));
-        let e = s.set("not-a-property", "1px").unwrap_err();
-        assert_eq!(e.property, "not-a-property");
-    }
-
-    #[test]
-    fn parses_overlay_outline_and_interaction_states() {
-        let mut s = Style::default();
-        assert_eq!(s.z_index, 0);
-        assert_eq!(s.outline_width, 0.0);
-        assert_eq!(s.outline_color, None);
-        assert_eq!(s.active_background, None);
-        assert!(!s.disabled);
-
-        s.set("z-index", "7").unwrap();
-        assert_eq!(s.z_index, 7);
-        s.set("z-index", "-3").unwrap();
-        assert_eq!(s.z_index, -3);
-
-        s.set("outline", "2px solid #ff8800").unwrap();
-        assert_eq!(s.outline_width, 2.0);
-        assert_eq!(s.outline_color, Color::parse_hex("#ff8800"));
-        s.set("outline-width", "3px").unwrap();
-        assert_eq!(s.outline_width, 3.0);
-        s.set("outline-color", "#00ff00").unwrap();
-        assert_eq!(s.outline_color, Color::parse_hex("#00ff00"));
-        s.set("outline", "1px #112233").unwrap();
-        assert_eq!(s.outline_width, 1.0);
-        assert_eq!(s.outline_color, Color::parse_hex("#112233"));
-        s.set("outline", "none").unwrap();
-        assert_eq!(s.outline_width, 0.0);
-        assert_eq!(s.outline_color, None);
-
-        s.set("active-background", "#aa0000").unwrap();
-        assert_eq!(s.active_background, Color::parse_hex("#aa0000"));
-
-        s.set("disabled", "true").unwrap();
-        assert!(s.disabled);
-        s.set("disabled", "false").unwrap();
-        assert!(!s.disabled);
-    }
-
-    #[test]
-    fn rejects_invalid_overlay_outline_and_interaction_values() {
-        let mut s = Style::default();
-        let cases: &[(&str, &str)] = &[
-            ("z-index", "1.5"),
-            ("z-index", "abc"),
-            ("z-index", ""),
-            ("outline", "2px"),
-            ("outline", "red"),
-            ("outline", "-1px #ffffff"),
-            ("outline", "2px solid red"),
-            ("outline-width", "-2px"),
-            ("outline-width", "50%"),
-            ("outline-color", "blue"),
-            ("active-background", "none"),
-            ("disabled", "yes"),
-            ("disabled", "1"),
-        ];
-        for &(property, value) in cases {
-            let e = s.set(property, value).unwrap_err();
-            assert_eq!(e.property, property, "value `{value}`");
-            assert!(!e.message.is_empty(), "value `{value}`");
-        }
-        assert_eq!(s.z_index, 0);
-        assert_eq!(s.outline_width, 0.0);
-        assert_eq!(s.outline_color, None);
-        assert_eq!(s.active_background, None);
-        assert!(!s.disabled);
-    }
-
-    #[test]
-    fn parses_grid_tracks_and_spans() {
-        let mut s = Style::default();
-        assert_eq!(s.display, Display::Flex);
-        assert!(s.grid_template_columns.is_empty());
-        assert!(s.grid_template_rows.is_empty());
-        assert_eq!((s.grid_column_span, s.grid_row_span), (1, 1));
-
-        s.set("display", "grid").unwrap();
-        assert_eq!(s.display, Display::Grid);
-        s.set("grid-template-columns", "100px 25% 1fr 2fr auto").unwrap();
-        assert_eq!(
-            s.grid_template_columns,
-            vec![
-                GridTrack::Px(100.0),
-                GridTrack::Percent(25.0),
-                GridTrack::Fr(1.0),
-                GridTrack::Fr(2.0),
-                GridTrack::Auto,
-            ]
-        );
-        s.set("grid-template-rows", "0 40px").unwrap();
-        assert_eq!(s.grid_template_rows, vec![GridTrack::Px(0.0), GridTrack::Px(40.0)]);
-        s.set("grid-column", "span 2").unwrap();
-        assert_eq!((s.grid_column_span, s.grid_row_span), (2, 1));
-        s.set("grid-row", "span 3").unwrap();
-        assert_eq!((s.grid_column_span, s.grid_row_span), (2, 3));
-    }
-
-    #[test]
-    fn rejects_invalid_grid_values_with_structured_errors() {
-        let mut s = Style::default();
-        let cases: &[(&str, &str)] = &[
-            ("grid-template-columns", ""),
-            ("grid-template-columns", "1fr bogus"),
-            ("grid-template-columns", "-1fr"),
-            ("grid-template-columns", "10em"),
-            ("grid-template-columns", "NaNpx"),
-            ("grid-template-columns", "inf%"),
-            ("grid-template-rows", "5"),
-            ("grid-template-rows", "   "),
-            ("grid-column", "2"),
-            ("grid-column", "span"),
-            ("grid-column", "span 0"),
-            ("grid-column", "span -1"),
-            ("grid-row", "span x"),
-            ("display", "inline-grid"),
-        ];
-        for &(property, value) in cases {
-            let e = s.set(property, value).unwrap_err();
-            assert_eq!(e.property, property, "value `{value}`");
-            assert!(!e.message.is_empty(), "value `{value}`");
-        }
-        assert!(s.grid_template_columns.is_empty());
-        assert!(s.grid_template_rows.is_empty());
-        assert_eq!(s.display, Display::Flex);
-    }
-}
+mod tests;

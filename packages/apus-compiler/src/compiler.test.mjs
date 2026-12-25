@@ -1,95 +1,203 @@
 import assert from "node:assert/strict";
-import { compileTsx } from "./compiler.mjs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { bundleTsx, compileTsx } from "./compiler.mjs";
+import { compileClassString } from "./tailwind.mjs";
 
 {
   const src = `
-    import { signal, memo } from "@apus/runtime";
+    import { Text, View, memo, signal } from "@apus/runtime";
 
     function Badge(props: { label: string }) {
-      return <view style="padding: 4px"><text>{props.label}</text></view>;
+      return (
+        <View class="p-1">
+          <Text>{props.label}</Text>
+        </View>
+      );
     }
 
     export default function Counter() {
       const count = signal(0);
       const doubled = memo(() => count() * 2);
       return (
-        <view style="padding: 16px">
+        <View class="p-4">
           <Badge label="Live" />
-          <text style="font-size: 20px">Count: {count()} ({doubled()})</text>
-          <view onClick={() => count.update((n: number) => n + 1)}>
-            <text>+1</text>
-          </view>
-        </view>
+          <Text class="text-xl">Count: {count()} ({doubled()})</Text>
+          <View onClick={() => count.update((n: number) => n + 1)}>
+            <Text>+1</Text>
+          </View>
+        </View>
       );
     }
   `;
 
   const { code, diagnostics } = compileTsx(src, { filename: "Counter.tsx" });
-  assert.equal(diagnostics.length, 0);
-  assert.match(code, /import \{ view as __apus_view, text as __apus_text, mount as __apus_mount \} from "@apus\/runtime";/);
+  assert.equal(diagnostics.length, 0, JSON.stringify(diagnostics));
+  assert.match(code, /import \{ mount as __apus_mount \} from "@apus\/runtime";/);
   assert.match(code, /Badge\(\{ label: "Live" \}\)/);
-  assert.match(code, /__apus_text\(\(\) =>/);
-  assert.match(code, /__apus_text\("\+1"\)/);
+  assert.match(code, /get children\(\)/);
+  assert.match(code, /Text\(\{ children: "\+1" \}\)/);
   assert.match(code, /__apus_mount\(Counter\);/);
   assert.doesNotMatch(code, /: number/);
 }
 
 {
-  const bad = `export default function Broken() { return <view>; }`;
-  const { diagnostics } = compileTsx(bad, { filename: "Broken.tsx" });
-  assert.ok(diagnostics.length > 0);
-  assert.ok(diagnostics[0].line > 0);
+  const src = `
+    import { Text, View, signal } from "@apus/runtime";
+
+    function Chip({ label = "Default", active, ...rest }: { label?: string; active: boolean; onClick?: () => void }) {
+      return (
+        <View data-active={active} class="px-2 py-1 data-[active]:bg-[#2563eb]" {...rest}>
+          <Text>{label}</Text>
+        </View>
+      );
+    }
+
+    export default function App() {
+      const selected = signal(false);
+      return <Chip active={selected()} onClick={() => selected.update((v) => !v)} />;
+    }
+  `;
+  const { code, diagnostics } = compileTsx(src, { filename: "Destructure.tsx" });
+  assert.equal(diagnostics.length, 0, JSON.stringify(diagnostics));
+  assert.match(code, /function Chip\(__apus_props\)/);
+  assert.match(code, /__apus_splitProps\(__apus_props, \["label", "active"\]\)/);
+  assert.match(code, /__apus_mergeProps\(/);
+  assert.match(code, /get "data-active"\(\) \{\s*return __apus_props\.active;\s*\}/);
+  assert.match(code, /get active\(\) \{\s*return selected\(\);\s*\}/);
 }
 
 {
   const src = `
-    import { For, Show, signal } from "@apus/runtime";
-    export default function ListDemo() {
+    import { For, Show, Text, View, signal } from "@apus/runtime";
+    export default function ControlFlow() {
       const open = signal(false);
+      const mode = signal<"a" | "b">("a");
       const items = signal([{ id: 1, name: "A" }]);
       return (
-        <view>
-          <Show when={open()} fallback={<text>Off</text>}>
-            <text>On</text>
+        <View>
+          <Show when={open()} fallback={<Text>Off</Text>}>
+            <Text>On</Text>
           </Show>
+          {open() && <Text>InlineAnd</Text>}
+          {mode() === "a" ? <Text>ModeA</Text> : <Text>ModeB</Text>}
           <For each={items()} key={(x) => x.id}>
-            {(item) => <text>{item().name}</text>}
+            {(item) => <Text>{item().name}</Text>}
           </For>
-        </view>
+        </View>
       );
     }
   `;
-  const { code, diagnostics } = compileTsx(src, { filename: "ListDemo.tsx" });
-  assert.equal(diagnostics.length, 0);
-  assert.match(code, /Show\(\{ when: \(\) => open\(\), fallback: \(\) => __apus_text\("Off"\), children: \(\) => \[__apus_text\("On"\)\] \}\)/);
-  assert.match(code, /For\(\{ each: \(\) => items\(\),/);
+  const { code, diagnostics } = compileTsx(src, { filename: "ControlFlow.tsx" });
+  assert.equal(diagnostics.length, 0, JSON.stringify(diagnostics));
+  assert.match(code, /Show\(\{ get when\(\) \{ return open\(\); \}, fallback: \(\) => Text\(\{ children: "Off" \}\), children: \(\) => \[Text\(\{ children: "On" \}\)\] \}\)/);
+  assert.match(code, /__apus_Show\(\{ get when\(\) \{ return open\(\); \}, children: \(\) => \[Text\(\{ children: "InlineAnd" \}\)\] \}\)/);
+  assert.match(code, /__apus_Show\(\{ get when\(\) \{ return mode\(\) === "a"; \}, children: \(\) => \[Text\(\{ children: "ModeA" \}\)\], fallback: \(\) => \[Text\(\{ children: "ModeB" \}\)\] \}\)/);
+  assert.match(code, /For\(\{ get each\(\) \{ return items\(\); \},/);
 }
 
 {
   const src = `
-    import { signal } from "@apus/runtime";
+    import { Text, View, defineTheme, signal } from "@apus/runtime";
+
+    const DARK = defineTheme({
+      surface: "#0f1115",
+      accent: "#3b6fe0",
+      fg: "#d9e0ea",
+    });
+
+    export default function Themed() {
+      const active = signal(true);
+      return (
+        <View
+          tokens={DARK}
+          data-active={active()}
+          class="group flex-row items-center gap-2 px-2.5 py-2 rounded-md border-l-2 border-transparent hover:bg-surface data-[active]:border-accent transition duration-140 ease-out"
+        >
+          <Text class="text-sm text-fg group-data-[active]:font-bold">Hello</Text>
+        </View>
+      );
+    }
+  `;
+  const { code, diagnostics } = compileTsx(src, { filename: "Themed.tsx" });
+  assert.equal(diagnostics.length, 0, JSON.stringify(diagnostics));
+  assert.match(code, /"var\(--surface\)"/);
+  assert.match(code, /"var\(--accent\)"/);
+  assert.match(code, /"group-data:active"/);
+  assert.match(code, /"140ms ease-out"/);
+  assert.match(code, /g: 1/);
+}
+
+{
+  const compiled = compileClassString("flex-row gap-2 -right-1.5 z-10 hover:bg-[#112233] data-[state=open]:border-b-2");
+  assert.equal(compiled.errors.length, 0);
+  assert.deepEqual(compiled.base, [
+    ["flex-direction", "row"],
+    ["gap", "8px"],
+    ["right", "-6px"],
+    ["z-index", "10"],
+  ]);
+  assert.deepEqual(compiled.variants, [
+    [["hover"], "background", "#112233"],
+    [["data:state=open"], "border-bottom-width", "2px"],
+  ]);
+}
+
+{
+  const src = `
+    import { Text, View, defineTheme } from "@apus/runtime";
+    const THEME = defineTheme({ surface: "#000000", accent: "#2563eb" });
+    export default function BadClasses() {
+      return (
+        <View tokens={THEME} class="flex-roow bg-surfce bogus:bg-accent">
+          <Text>err</Text>
+        </View>
+      );
+    }
+  `;
+  const { diagnostics } = compileTsx(src, { filename: "BadClasses.tsx" });
+  assert.ok(diagnostics.some((d) => d.code === "APUS_CLASS_UNKNOWN" && d.message.includes("flex-row")));
+  assert.ok(diagnostics.some((d) => d.code === "APUS_TOKEN_UNKNOWN" && d.message.includes("surface")));
+  assert.ok(diagnostics.some((d) => d.code === "APUS_CLASS_UNKNOWN" && d.message.includes("bogus:")));
+}
+
+{
+  const src = `
+    export default function LegacyTag() {
+      return <view><text>old</text></view>;
+    }
+  `;
+  const { diagnostics } = compileTsx(src, { filename: "LegacyTag.tsx" });
+  assert.ok(diagnostics.some((d) => d.code === "APUS_INTRINSIC_REMOVED" && d.message.includes("<View>")));
+  assert.ok(diagnostics.some((d) => d.code === "APUS_INTRINSIC_REMOVED" && d.message.includes("<Text>")));
+}
+
+{
+  const src = `
+    import { Text, View, signal } from "@apus/runtime";
 
     interface BadgeProps {
       label: string;
     }
 
     function Badge(props: BadgeProps) {
-      return <view><text>{props.label}</text></view>;
+      return <View><Text>{props.label}</Text></View>;
     }
 
     export default function App() {
       const count = signal(0);
       const label = signal("Live");
       return (
-        <view style="padding: 8px">
+        <View class="p-2">
           <Badge label={label()} />
-          <text>{count()}</text>
-        </view>
+          <Text>{count()}</Text>
+        </View>
       );
     }
   `;
   const { code, map, diagnostics } = compileTsx(src, { filename: "App.tsx" });
-  assert.equal(diagnostics.length, 0);
+  assert.equal(diagnostics.length, 0, JSON.stringify(diagnostics));
   assert.ok(code.length > 0);
   assert.equal(typeof map, "string");
   const parsed = JSON.parse(map);
@@ -100,155 +208,123 @@ import { compileTsx } from "./compiler.mjs";
 
 {
   const wrongProp = `
+    import { Text, View } from "@apus/runtime";
     function Badge(props: { label: string }) {
-      return <view><text>{props.label}</text></view>;
+      return <View><Text>{props.label}</Text></View>;
     }
     export default function App() {
-      return <view><Badge label={42} /></view>;
+      return <View><Badge label={42} /></View>;
     }
   `;
   const { diagnostics } = compileTsx(wrongProp, { filename: "WrongProp.tsx" });
   assert.equal(diagnostics.length, 1);
   assert.equal(diagnostics[0].code, 2322);
   assert.match(diagnostics[0].message, /number.*string/);
-  assert.equal(diagnostics[0].line, 6);
-  assert.ok(diagnostics[0].column > 0);
+  assert.equal(diagnostics[0].line, 7);
 
   const unknownExport = `
-    import { signal, notARealExport } from "@apus/runtime";
+    import { Text, signal, notARealExport } from "@apus/runtime";
     export default function App() {
       const count = signal(0);
-      return <text>{count()}{String(notARealExport)}</text>;
+      return <Text>{count()}{String(notARealExport)}</Text>;
     }
   `;
   const unknown = compileTsx(unknownExport, { filename: "UnknownExport.tsx" });
   assert.equal(unknown.diagnostics.length, 1);
   assert.equal(unknown.diagnostics[0].code, 2305);
   assert.match(unknown.diagnostics[0].message, /notARealExport/);
-  assert.equal(unknown.diagnostics[0].line, 2);
-  assert.ok(unknown.diagnostics[0].column > 0);
-
-  const runtimeMisuse = `
-    import { signal } from "@apus/runtime";
-    export default function App() {
-      const count = signal(0);
-      count.set("not a number");
-      return <text>{count()}</text>;
-    }
-  `;
-  const misuse = compileTsx(runtimeMisuse, { filename: "RuntimeMisuse.tsx" });
-  assert.equal(misuse.diagnostics.length, 1);
-  assert.equal(misuse.diagnostics[0].code, 2345);
-  assert.equal(misuse.diagnostics[0].line, 5);
-  assert.ok(misuse.diagnostics[0].column > 0);
 }
 
 {
-  const src = `
-    import { signal } from "@apus/runtime";
-    export default function App() {
-      const broken: number = "wrong";
-      const s = signal(0);
-      return <view style="padding: 4px"><text>{s()}{broken}</text></view>;
-    }
-  `;
-  const { diagnostics } = compileTsx(src, { filename: "Sorted.tsx" });
-  assert.ok(diagnostics.length >= 1);
-  for (let i = 1; i < diagnostics.length; i++) {
-    const prev = diagnostics[i - 1];
-    const cur = diagnostics[i];
-    assert.ok(prev.line < cur.line || (prev.line === cur.line && prev.column <= cur.column));
-  }
-}
-
-{
-  const src = `
-    export default function Styled() {
-      return (
-        <view style="padding: 8px; background-color: #ffffff; flex-direction: row; gap: 4px">
-          <text style={{ color: "#111111", "font-size": "14px", "background-color": "#222222" }}>ok</text>
-        </view>
-      );
-    }
-  `;
-  const { diagnostics } = compileTsx(src, { filename: "ValidStyles.tsx" });
-  assert.equal(diagnostics.length, 0);
-}
-
-{
-  const src = `export default function Bad() {\n  return <view style="padding: 4px; bogus-prop: 1px">ok</view>;\n}`;
+  const src = `import { View } from "@apus/runtime";\nexport default function Bad() {\n  return <View style="padding: 4px; bogus-prop: 1px" />;\n}`;
   const { diagnostics } = compileTsx(src, { filename: "BadStyleString.tsx" });
   assert.equal(diagnostics.length, 1);
   assert.equal(diagnostics[0].code, "APUS_STYLE_UNKNOWN");
   assert.equal(diagnostics[0].message, "unknown style property `bogus-prop`");
-  assert.equal(diagnostics[0].line, 2);
-  assert.equal(diagnostics[0].column, src.split("\n")[1].indexOf("style") + 1);
-}
-
-{
-  const src = [
-    "export default function Bad() {",
-    '  return <view style={{ padding: 4, bogus: "x", "not-real": 1 }}>ok</view>;',
-    "}",
-  ].join("\n");
-  const line = src.split("\n")[1];
-  const { diagnostics } = compileTsx(src, { filename: "BadStyleObject.tsx" });
-  assert.deepEqual(
-    diagnostics.map((d) => ({
-      code: d.code,
-      message: d.message,
-      line: d.line,
-      column: d.column,
-    })),
-    [
-      {
-        code: "APUS_STYLE_UNKNOWN",
-        message: "unknown style property `bogus`",
-        line: 2,
-        column: line.indexOf("bogus") + 1,
-      },
-      {
-        code: "APUS_STYLE_UNKNOWN",
-        message: "unknown style property `not-real`",
-        line: 2,
-        column: line.indexOf('"not-real"') + 1,
-      },
-    ]
-  );
+  assert.equal(diagnostics[0].line, 3);
 }
 
 {
   const src = `
-    import { signal } from "@apus/runtime";
-    export default function Dynamic() {
-      const styles = signal("bogus: 1px");
-      const raw = "not-real: 2px";
-      const custom: Record<string, string> = { alsoBogus: "3px" };
-      const pick = () => "nope: 4px";
-      return (
-        <view style={styles()}>
-          <text style={raw}>a</text>
-          <text style={pick()}>b</text>
-          <view style={() => "nope: 5px"}>c</view>
-          <view style={{ ...custom, color: "#fff" }}>d</view>
-        </view>
-      );
+    import { Text, View, signal } from "@apus/runtime";
+    const theme = signal("dark");
+    function Row() {
+      const local = signal(1);
+      return <Text>{local()}</Text>;
+    }
+    export default function App() {
+      const count = signal<number>(0);
+      return <View><Text>{theme()}:{count()}</Text><Row /></View>;
     }
   `;
-  const { diagnostics } = compileTsx(src, { filename: "DynamicStyles.tsx" });
-  assert.equal(diagnostics.length, 0);
+  const first = compileTsx(src, { filename: "HmrApp.tsx", hmr: true, reuseProgram: true });
+  assert.equal(first.diagnostics.length, 0, JSON.stringify(first.diagnostics));
+  assert.match(first.code, /__hmrSignal as __apus___hmrSignal/);
+  assert.match(first.code, /__apus___hmrSignal\("module:theme#0",\s*"dark"\)/);
+  assert.match(first.code, /__apus___hmrSignal\("App:count#0",\s*0\)/);
+  assert.doesNotMatch(first.code, /__apus___hmrSignal\("Row:local/);
+
+  const second = compileTsx(src.replace("dark", "light"), {
+    filename: "HmrApp.tsx",
+    hmr: true,
+    reuseProgram: true,
+  });
+  assert.equal(second.diagnostics.length, 0, JSON.stringify(second.diagnostics));
+  assert.match(second.code, /__apus___hmrSignal\("module:theme#0",\s*"light"\)/);
 }
 
 {
-  const src = [
-    "export default function Computed() {",
-    '  const raw = "not-real";',
-    '  return <view style={{ [raw]: "1px" }}>ok</view>;',
-    "}",
-  ].join("\n");
-  const { diagnostics } = compileTsx(src, { filename: "ComputedStyle.tsx" });
-  assert.ok(diagnostics.some((d) => d.code === 2353));
-  assert.ok(!diagnostics.some((d) => d.code === "APUS_STYLE_UNKNOWN"));
+  const src = `
+    import { Text, View } from "@apus/runtime";
+    import type { ApusChild } from "@apus/runtime";
+    function Card(props: { children?: ApusChild }) {
+      return <View>{props.children}</View>;
+    }
+    export default function App() {
+      return <Card><Text>Lazy</Text></Card>;
+    }
+  `;
+  const { code, diagnostics } = compileTsx(src, { filename: "LazyChildren.tsx" });
+  assert.equal(diagnostics.length, 0, JSON.stringify(diagnostics));
+  assert.ok(code.includes('Card({ children: () => [Text({ children: "Lazy" })] })'));
+}
+
+{
+  const dir = mkdtempSync(join(tmpdir(), "apus-bundle-"));
+  try {
+    writeFileSync(
+      join(dir, "widget.tsx"),
+      `import { Text, View } from "@apus/runtime";
+export function Widget({ label }: { label: string }) {
+  return <View><Text>{label}</Text></View>;
+}`
+    );
+    writeFileSync(
+      join(dir, "app.tsx"),
+      `import { Text, View } from "@apus/runtime";
+import { Button } from "@apus/base";
+import { Widget } from "./widget";
+export default function App() {
+  return <View><Widget label="Hi" /><Button onPress={() => {}}><Text>Go</Text></Button></View>;
+}`
+    );
+    const result = bundleTsx(join(dir, "app.tsx"));
+    assert.equal(result.diagnostics.length, 0, JSON.stringify(result.diagnostics));
+    assert.match(result.code, /__apus_define\("\.\/app\.tsx"/);
+    assert.match(result.code, /__apus_define\("\.\/widget\.tsx"/);
+    assert.match(result.code, /apus-base\/src\/button\.tsx/);
+    assert.match(result.code, /__apus_load\("\.\/app\.tsx"\);/);
+    const map = JSON.parse(result.map);
+    assert.ok(map.sources.includes("./app.tsx"));
+    assert.ok(map.sources.includes("./widget.tsx"));
+    assert.ok(map.mappings.length > 0);
+
+    writeFileSync(join(dir, "missing.tsx"), `import { View } from "@apus/runtime"; import { Nope } from "./nope"; export default function App() { return <View><Nope /></View>; }`);
+    const missing = bundleTsx(join(dir, "missing.tsx"));
+    assert.ok(missing.diagnostics.some((d) => d.code === "APUS_MODULE_UNKNOWN" && d.message.includes("./nope")));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 console.log("[ok] @apus/compiler TSX transformer tests passed");

@@ -2,14 +2,6 @@
 name = "apus-gpu"
 version.workspace = true
 edition.workspace = true
-description = "Apus GPU abstraction layer (HAL) and backends"
-
-[features]
-default = []
-vulkan = ["dep:ash", "dep:naga"]
+description = "Apus rendering primitives and display-list types"
 
 [dependencies]
-ash = { version = "0.38", default-features = false, features = ["loaded"], optional = true }
-
-[build-dependencies]
-naga = { version = "24", default-features = false, features = ["wgsl-in", "spv-out"], optional = true }

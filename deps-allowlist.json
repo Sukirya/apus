@@ -1,9 +1,7 @@
 {
   "$comment": "Approved direct external dependencies for Apus. Every entry must state the ADR or concrete reason. Unlisted dependencies fail `node scripts/check.mjs`.",
   "cargo": {
-    "ash": "Thin dynamic-loading Vulkan 1.3 FFI bindings for apus-gpu.",
     "cosmic-text": "Pure-Rust text shaping, CJK line breaking, font fallback, and anti-aliased glyph rasterization for apus-text.",
-    "naga": "Pure-Rust build-time WGSL-to-SPIR-V compiler in apus-gpu build.rs.",
     "rquickjs": "Embedded QuickJS-NG JavaScript engine for apus-js.",
     "windows-sys": "Minimal Win32 FFI bindings for apus-platform windowing/DPI/input and apus-js WinHTTP TLS client."
   },

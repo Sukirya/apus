@@ -1,21 +1,31 @@
 import assert from "node:assert/strict";
 import {
+  __hmrSignal,
   AbortController,
   batch,
+  blur,
   copyText,
+  createContext,
   createRoot,
+  defineTheme,
   effect,
   fetch,
+  focus,
   For,
-  input,
+  Input,
+  measure,
   memo,
   mount,
   onCleanup,
+  Portal,
+  ScrollView,
   Show,
   signal,
+  splitProps,
   streamSSE,
-  text,
-  view,
+  Text,
+  useContext,
+  View,
   WebSocket,
 } from "./runtime.js";
 
@@ -63,11 +73,16 @@ import {
   const count = signal(0);
   const doubled = memo(() => count() * 2);
   const dispose = mount(() =>
-    view(
-      { style: "padding: 16px" },
-      text(() => `Count: ${count()} (x2=${doubled()})`),
-      view({ onClick: () => count.update((n) => n + 1) }, text("+1"))
-    )
+    View({
+      style: "padding: 16px",
+      children: [
+        Text({ get children() { return `Count: ${count()} (x2=${doubled()})`; } }),
+        View({
+          onClick: () => count.update((n) => n + 1),
+          children: [Text({ children: "+1" })],
+        }),
+      ],
+    })
   );
 
   assert.equal(committed.length, 1);
@@ -95,13 +110,13 @@ import {
   const dispose = mount(() =>
     Show({
       when: () => visible(),
-      fallback: () => text("Hidden"),
+      fallback: () => Text({ children: "Hidden" }),
       children: () => {
         branchMounts += 1;
         onCleanup(() => {
           branchCleanups += 1;
         });
-        return text("Shown");
+        return Text({ children: "Shown" });
       },
     })
   );
@@ -142,7 +157,7 @@ import {
         const id = item().id;
         created.push(id);
         onCleanup(() => cleaned.push(id));
-        return text(() => item().label);
+        return Text({ get children() { return item().label; } });
       },
     })
   );
@@ -173,14 +188,19 @@ import {
 
   const last = [];
   const dispose = mount(() =>
-    view(
-      {},
-      view(
-        { onPointerDown: (e) => last.push(["view", e.x, e.y]), onKeyDown: (k) => last.push(["view", k]) },
-        text("Panel")
-      ),
-      input({ onPointerDown: (e) => last.push(["input", e.x, e.y]), onKeyDown: (k) => last.push(["input", k]) })
-    )
+    View({
+      children: [
+        View({
+          onPointerDown: (e) => last.push(["view", e.x, e.y]),
+          onKeyDown: (k) => last.push(["view", k]),
+          children: [Text({ children: "Panel" })],
+        }),
+        Input({
+          onPointerDown: (e) => last.push(["input", e.x, e.y]),
+          onKeyDown: (k) => last.push(["input", k]),
+        }),
+      ],
+    })
   );
   const events = committed.flat().filter((op) => op.op === "setEvent").map((op) => op.event);
   assert.ok(events.includes("pointerdown"));
@@ -324,7 +344,7 @@ import {
   const committed = [];
   globalThis.__apus_commit = (ops) => committed.push(ops);
   const dispose = mount(() =>
-    view({
+    View({
       style: {
         padding: 8,
         gap: 12,
@@ -336,10 +356,8 @@ import {
       },
     })
   );
-  const styleOps = committed[0]
-    .filter((op) => op.op === "setStyle")
-    .map((op) => [op.key, op.value]);
-  assert.deepEqual(styleOps, [
+  const inlineOp = committed[0].find((op) => op.op === "setInlineStyle");
+  assert.deepEqual(inlineOp.decls, [
     ["padding", "8px"],
     ["gap", "12px"],
     ["opacity", "0.5"],
@@ -348,6 +366,225 @@ import {
     ["flex-grow", "1"],
     ["font-weight", "700"],
   ]);
+  dispose();
+  delete globalThis.__apus_commit;
+}
+
+{
+  const committed = [];
+  globalThis.__apus_commit = (ops) => committed.push(ops);
+  const ThemeCtx = createContext("fallback");
+  const count = signal(1);
+  const theme = defineTheme({ bg: "#0f1115" });
+  const seen = [];
+
+  const [picked, rest] = splitProps(
+    {
+      get count() {
+        return count();
+      },
+      label: "ok",
+    },
+    ["label"]
+  );
+  assert.equal(picked.label, "ok");
+  assert.equal(rest.count, 1);
+  count.set(2);
+  assert.equal(rest.count, 2);
+
+  const dispose = mount(() =>
+    ThemeCtx.Provider({
+      value: "dark",
+      children: () => {
+        seen.push(useContext(ThemeCtx));
+        return ScrollView({
+          tokens: theme,
+          "data-active": true,
+          disabled: false,
+          class: [
+            { b: [["gap", "8px"]], v: [[["hover"], "background", "var(--bg)"]], g: 1 },
+            false,
+            { b: [["padding", "4px"]], v: [] },
+          ],
+        });
+      },
+    })
+  );
+  assert.deepEqual(seen, ["dark"]);
+  assert.equal(useContext(ThemeCtx), "fallback");
+  const ops = committed[0];
+  const classOp = ops.find((op) => op.op === "setClassStyle");
+  assert.deepEqual(classOp.base, [
+    ["overflow", "scroll"],
+    ["gap", "8px"],
+    ["padding", "4px"],
+  ]);
+  assert.equal(classOp.isGroup, true);
+  assert.ok(ops.some((op) => op.op === "setTokens" && op.tokens[0][0] === "bg"));
+  assert.ok(ops.some((op) => op.op === "setData" && op.key === "active" && op.value === ""));
+  dispose();
+  delete globalThis.__apus_commit;
+}
+
+{
+  const committed = [];
+  globalThis.__apus_commit = (ops) => committed.push(ops);
+
+  let cleaned = 0;
+  let modSigV1 = __hmrSignal("module:theme#0", "dark");
+  let appSigV1 = null;
+  mount(() => {
+    appSigV1 = __hmrSignal("App:count#0", 0);
+    onCleanup(() => {
+      cleaned += 1;
+    });
+    return View({ children: [Text({ get children() { return `${modSigV1()}:${appSigV1()}`; } })] });
+  });
+  modSigV1.set("light");
+  appSigV1.set(42);
+  const firstRootId = committed[0].find((op) => op.op === "setRoot").id;
+
+  globalThis.__apus_hmr_prepare();
+  const modSigV2 = __hmrSignal("module:theme#0", "dark");
+  let appSigV2 = null;
+  const disposeV2 = mount(() => {
+    appSigV2 = __hmrSignal("App:count#0", 0);
+    return View({ children: [Text({ get children() { return `v2:${modSigV2()}:${appSigV2()}`; } })] });
+  });
+  assert.equal(cleaned, 1);
+  assert.equal(modSigV2(), "light");
+  assert.equal(appSigV2(), 42);
+  const reloadBatch = committed[committed.length - 1];
+  assert.ok(reloadBatch.some((op) => op.op === "remove" && op.id === firstRootId));
+  assert.ok(reloadBatch.some((op) => op.op === "setText" && op.text === "v2:light:42"));
+
+  const beforeBroken = committed.length;
+  globalThis.__apus_hmr_prepare();
+  __hmrSignal("module:theme#0", "dark");
+  assert.throws(() => {
+    mount(() => {
+      throw new Error("broken render");
+    });
+  }, /broken render/);
+  assert.equal(committed.length, beforeBroken);
+
+  globalThis.__apus_hmr_prepare();
+  const modSigV3 = __hmrSignal("module:theme#0", "dark");
+  let appSigV3 = null;
+  const disposeV3 = mount(() => {
+    appSigV3 = __hmrSignal("App:count#0", 0);
+    return View({ children: [Text({ children: "recovered" })] });
+  });
+  assert.equal(modSigV3(), "light");
+  assert.equal(appSigV3(), 42);
+  disposeV2();
+  disposeV3();
+  delete globalThis.__apus_commit;
+}
+
+{
+  const committed = [];
+  globalThis.__apus_commit = (ops) => committed.push(ops);
+  globalThis.__apus_measure = (id) => ({ x: 10, y: 20, width: 100, height: 40, scrollY: 0, scrollHeight: 40, id });
+
+  let triggerRef = null;
+  const log = [];
+  const dispose = mount(() =>
+    View({
+      role: "main",
+      "aria-label": "Workspace",
+      onClick: (e) => log.push(["parent", e.currentTarget, e.target]),
+      children: [
+        View({
+          ref: (el) => {
+            triggerRef = el;
+          },
+          role: "button",
+          "aria-expanded": true,
+          onClick: (e) => {
+            log.push(["child", e.currentTarget, e.target]);
+            e.stopPropagation();
+            e.preventDefault();
+          },
+        }),
+        Portal({
+          anchor: triggerRef,
+          placement: "bottom-start",
+          offset: 6,
+          flip: true,
+          trapFocus: true,
+          restoreFocus: true,
+          role: "dialog",
+          "aria-modal": true,
+          onPointerDownOutside: () => log.push(["outside"]),
+          onScroll: (e) => log.push(["scroll", e.scrollY]),
+          onResize: (e) => log.push(["resize", e.width, e.height]),
+        }),
+      ],
+    })
+  );
+
+  const flat = committed.flat();
+  assert.ok(flat.some((op) => op.op === "setRole" && op.role === "dialog"));
+  assert.ok(flat.some((op) => op.op === "setAria" && op.key === "modal" && op.value === "true"));
+  assert.ok(flat.some((op) => op.op === "setFocusTrap" && op.enabled === true && op.restoreFocus === true));
+  const portalOp = flat.find((op) => op.op === "setPortal");
+  assert.equal(portalOp.enabled, true);
+  assert.equal(portalOp.anchor.target, triggerRef.id);
+  assert.equal(portalOp.anchor.placement, "bottom-start");
+  assert.equal(portalOp.anchor.offset, 6);
+  assert.equal(portalOp.anchor.flip, true);
+
+  assert.equal(triggerRef.getBoundingRect().width, 100);
+  assert.equal(measure(triggerRef).height, 40);
+  focus(triggerRef);
+  blur();
+  assert.ok(committed.flat().some((op) => op.op === "focus" && op.id === triggerRef.id));
+  assert.ok(committed.flat().some((op) => op.op === "focus" && op.id === null));
+
+  const clickOps = flat.filter((op) => op.op === "setEvent" && op.event === "click");
+  const childClick = clickOps.find((op) => op.id === triggerRef.id);
+  const parentClick = clickOps.find((op) => op.id !== triggerRef.id);
+  const prevented = globalThis.__apus_dispatch_event(
+    "click",
+    triggerRef.id,
+    [
+      [childClick.id, childClick.handler],
+      [parentClick.id, parentClick.handler],
+    ],
+    { x: 12, y: 24 }
+  );
+  assert.equal(prevented, true);
+  assert.deepEqual(log, [["child", triggerRef.id, triggerRef.id]]);
+
+  dispose();
+  assert.equal(triggerRef, null);
+  delete globalThis.__apus_commit;
+  delete globalThis.__apus_measure;
+}
+
+{
+  const committed = [];
+  globalThis.__apus_commit = (ops) => committed.push(ops);
+
+  const dispose = mount(() =>
+    View({
+      children: () => [
+        View({
+          children: [() => Text({ children: "Lazy component child" })],
+        }),
+      ],
+    })
+  );
+
+  const ops = committed.flat();
+  const createText = ops.find((op) => op.op === "create" && op.kind === "text");
+  assert.ok(createText, "lazy function children should create text nodes");
+  assert.ok(
+    ops.some((op) => op.op === "appendChild" && op.child === createText.id),
+    "lazy function children should attach created nodes"
+  );
+
   dispose();
   delete globalThis.__apus_commit;
 }

@@ -1,4 +1,4 @@
-import { For, Show, memo, signal } from "@apus/runtime";
+import { ElementRef, For, Image, Input, Portal, Show, Text, View, memo, signal } from "@apus/runtime";
 
 interface Task {
   id: number;
@@ -14,6 +14,9 @@ export default function Primitives() {
   const draft = signal("");
   const submitted = signal("");
   const pointerDown = signal(false);
+  const popoverOpen = signal(false);
+  const anchorEl = signal<ElementRef | null>(null);
+  const measured = signal("");
   const tasks = signal<Task[]>([
     { id: 1, label: "Style properties", done: true },
     { id: 2, label: "Events and inputs", done: false },
@@ -27,86 +30,137 @@ export default function Primitives() {
   };
 
   return (
-    <view style="padding: 16px; gap: 12px; background: #0f172a">
-      <view style="flex-direction: row; align-items: center; gap: 12px; padding: 14px 16px; border-radius: 14px; background: linear-gradient(135deg, #2563eb, #7c3aed); box-shadow: 0px 8px 20px #00000055">
-        <image src={STAR} style="width: 40px; height: 40px; border-radius: 8px; object-fit: cover" />
-        <view style="flex-grow: 1; gap: 2px">
-          <text style="font-size: 20px; font-weight: bold; color: #ffffff">Apus Primitives</text>
-          <text style={{ "font-size": "12px", color: "#dbeafe" }}>
-            Every intrinsic element, event, and style family
-          </text>
-        </view>
-        <view style="position: relative">
-          <view style="padding: 6px 12px; border-radius: 999px; background: #ffffff22; border: 1px solid #ffffff55; cursor: pointer; hover-background: #ffffff33; active-background: #1d4ed8">
-            <text style="font-size: 12px; color: #ffffff">clicks: {count()}</text>
-          </view>
-          <view style="position: absolute; right: -6px; top: -6px; z-index: 10; width: 20px; height: 20px; border-radius: 10px; background: #f59e0b; align-items: center; justify-content: center">
-            <text style="font-size: 11px; font-weight: bold; color: #1f2937">{count()}</text>
-          </view>
-        </view>
-      </view>
+    <View class="p-4 gap-3 bg-[#0f172a]">
+      <View class="flex-row items-center gap-3 px-4 py-3.5 rounded-[14px] bg-[linear-gradient(135deg,#2563eb,#7c3aed)] shadow-lg">
+        <Image src={STAR} class="size-10 rounded-lg object-cover" />
+        <View class="flex-1 gap-0.5">
+          <Text class="text-xl font-bold text-white">Apus Primitives</Text>
+          <Text style={{ "font-size": "12px", color: "#dbeafe" }}>
+            Every primitive, variant, event, and style family
+          </Text>
+        </View>
+        <View class="relative">
+          <View class="px-3 py-1.5 rounded-full bg-[#ffffff22] border border-[#ffffff55] cursor-pointer hover:bg-[#ffffff33] active:bg-[#1d4ed8]">
+            <Text class="text-xs text-white">clicks: {count()}</Text>
+          </View>
+          <View class="absolute -right-1.5 -top-1.5 z-10 size-5 rounded-[10px] bg-[#f59e0b] items-center justify-center">
+            <Text class="text-[11px] font-bold text-[#1f2937]">{count()}</Text>
+          </View>
+        </View>
+      </View>
 
-      <view style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px">
-        <view style="padding: 14px; gap: 10px; background: #1e293b; border: 1px solid #334155; border-radius: 12px; box-shadow: 0px 4px 12px #00000044">
-          <view style="flex-direction: row; align-items: center; justify-content: space-between">
-            <text style="font-size: 13px; font-weight: bold; color: #94a3b8">Tasks</text>
-            <text style="font-size: 11px; color: #38bdf8">{openCount()} open</text>
-          </view>
+      <View class="grid grid-cols-2 gap-3">
+        <View class="p-3.5 gap-2.5 bg-[#1e293b] border border-[#334155] rounded-xl shadow-md">
+          <View class="flex-row items-center justify-between">
+            <Text class="text-[13px] font-bold text-[#94a3b8]">Tasks</Text>
+            <Text class="text-[11px] text-[#38bdf8]">{openCount()} open</Text>
+          </View>
           <For each={tasks()} key={(task) => task.id}>
             {(task) => (
-              <view
-                style="flex-direction: row; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 8px; background: #0f172a; border: 1px solid #334155; cursor: pointer; hover-background: #172033; active-background: #1d4ed8"
+              <View
+                class="flex-row items-center gap-2 px-2.5 py-2 rounded-lg bg-[#0f172a] border border-[#334155] cursor-pointer hover:bg-[#172033] active:bg-[#1d4ed8]"
                 onClick={() => toggle(task().id)}
                 onPointerDown={(event) => {
                   pointerDown.set(event.x >= 0);
                 }}
-                onKeyDown={(key) => {
-                  if (key === "Enter") toggle(task().id);
+                onKeyDown={(e) => {
+                  if (e.key === "enter") {
+                    e.preventDefault();
+                    toggle(task().id);
+                  }
                 }}
               >
-                <text style="font-size: 12px; color: #38bdf8">{task().done ? "done" : "open"}</text>
-                <text style="flex-grow: 1; font-size: 13px; color: #e2e8f0">{task().label}</text>
-              </view>
+                <Text class="text-xs text-[#38bdf8]">{task().done ? "done" : "open"}</Text>
+                <Text class="flex-1 text-[13px] text-[#e2e8f0]">{task().label}</Text>
+              </View>
             )}
           </For>
-          <view style="flex-direction: row; gap: 8px; align-items: center; margin: 4px 0px 0px 0px">
-            <view style="padding: 6px 10px; border-radius: 8px; background: #334155; outline: 2px solid #38bdf8; outline-width: 2px; outline-color: #38bdf8; cursor: pointer; hover-background: #475569; active-background: #2563eb" onClick={() => count.update((n) => n + 1)}>
-              <text style="font-size: 12px; color: #f8fafc">Count +1</text>
-            </view>
-            <text style="font-size: 11px; color: #64748b">
-              {pointerDown() ? "pointer down seen" : "no pointer yet"}
-            </text>
-          </view>
-        </view>
+          <View class="flex-row gap-2 items-center mt-1">
+            <View
+              ref={(el) => anchorEl.set(el)}
+              focusable
+              role="button"
+              aria-expanded={popoverOpen()}
+              class="px-2.5 py-1.5 rounded-lg bg-[#334155] outline-2 outline-[#38bdf8] cursor-pointer hover:bg-[#475569] active:bg-[#2563eb]"
+              onClick={() => {
+                count.update((n) => n + 1);
+                const r = anchorEl()?.getBoundingRect();
+                if (r) measured.set(`${Math.round(r.width)}x${Math.round(r.height)}`);
+                popoverOpen.update((v) => !v);
+              }}
+            >
+              <Text class="text-xs text-[#f8fafc]">Count +1</Text>
+            </View>
+            <Text class="text-[11px] text-[#64748b]">
+              {measured() ? `measured ${measured()}` : pointerDown() ? "pointer down seen" : "no pointer yet"}
+            </Text>
+          </View>
+          {popoverOpen() && (
+            <Portal
+              anchor={anchorEl()}
+              placement="bottom-start"
+              offset={6}
+              flip
+              trapFocus
+              restoreFocus
+              role="dialog"
+              aria-modal
+              aria-label="Counter popover"
+              class="w-[220px] p-3 gap-2 rounded-xl bg-[#1e293b] border border-[#38bdf8] shadow-lg"
+              onPointerDownOutside={() => popoverOpen.set(false)}
+              onKeyDown={(e) => {
+                if (e.key === "escape") {
+                  e.preventDefault();
+                  popoverOpen.set(false);
+                }
+              }}
+            >
+              <Text class="text-xs font-bold text-[#f8fafc]">Anchored Portal</Text>
+              <Text class="text-[11px] text-[#94a3b8]">
+                Escapes parent clip, flips on viewport edge, traps focus.
+              </Text>
+              <View
+                focusable
+                role="button"
+                class="px-2.5 py-1 rounded-md bg-[#2563eb] items-center cursor-pointer"
+                onClick={() => popoverOpen.set(false)}
+              >
+                <Text class="text-xs text-white">Close</Text>
+              </View>
+            </Portal>
+          )}
+        </View>
 
-        <view style="padding: 14px; gap: 10px; background: #1e293b; border: 1px solid #334155; border-radius: 12px">
-          <text style="font-size: 13px; font-weight: bold; color: #94a3b8">Input and events</text>
-          <input
+        <View class="p-3.5 gap-2.5 bg-[#1e293b] border border-[#334155] rounded-xl">
+          <Text class="text-[13px] font-bold text-[#94a3b8]">Input and events</Text>
+          <Input
             value={draft()}
             placeholder="Type and press Enter"
+            aria-label="Sample text input"
             onInput={(value) => draft.set(value)}
             onSubmit={(value) => submitted.set(value)}
             onPointerDown={() => pointerDown.set(true)}
-            onKeyDown={(key) => {
-              if (key === "Escape") draft.set("");
+            onKeyDown={(e) => {
+              if (e.key === "escape") draft.set("");
             }}
-            style="padding: 8px 10px; border-radius: 8px; background: #0f172a; border: 1px solid #475569; color: #e2e8f0; outline: 1px solid #38bdf8; transition: 150ms ease-out"
+            class="px-2.5 py-2 rounded-lg bg-[#0f172a] border border-[#475569] text-[#e2e8f0] outline-1 outline-[#38bdf8] transition duration-150 ease-out"
           />
-          <input
+          <Input
+            disabled
             value="Read only"
             placeholder="Disabled input"
-            style="padding: 8px 10px; border-radius: 8px; background: #111827; border: 1px solid #334155; color: #64748b; disabled: true"
+            class="px-2.5 py-2 rounded-lg bg-[#111827] border border-[#334155] text-[#64748b] disabled:opacity-60"
           />
           <Show
             when={submitted().length > 0}
-            fallback={<text style="font-size: 12px; color: #64748b">Submit a value to echo it here.</text>}
+            fallback={<Text class="text-xs text-[#64748b]">Submit a value to echo it here.</Text>}
           >
-            <view style="padding: 8px 10px; border-radius: 8px; background: #052e16; border-left: 3px solid #10b981">
-              <text style="font-size: 12px; color: #86efac">Submitted: {submitted()}</text>
-            </view>
+            <View class="px-2.5 py-2 rounded-lg bg-[#052e16] border-l-[3px] border-l-[#10b981]">
+              <Text class="text-xs text-[#86efac]">Submitted: {submitted()}</Text>
+            </View>
           </Show>
-        </view>
-      </view>
-    </view>
+        </View>
+      </View>
+    </View>
   );
 }

@@ -125,6 +125,12 @@ function disposeEffect(eff) {
   runOwned(eff.owned);
 }
 
+const hmrActiveSignals = new Map();
+let hmrPreservedValues = null;
+let hmrBackupSignals = null;
+let hmrPrepared = false;
+let activeMount = null;
+
 export function signal(initial) {
   const state = {
     kind: "signal",
@@ -155,6 +161,13 @@ export function signal(initial) {
   return read;
 }
 
+export function __hmrSignal(key, initial) {
+  const value = hmrPreservedValues && hmrPreservedValues.has(key) ? hmrPreservedValues.get(key) : initial;
+  const sig = signal(value);
+  hmrActiveSignals.set(key, sig);
+  return sig;
+}
+
 export function memo(fn) {
   const state = {
     kind: "memo",
@@ -177,6 +190,7 @@ export function memo(fn) {
 export function effect(fn) {
   const eff = {
     kind: "effect",
+    parent: currentOwner,
     fn,
     deps: new Map(),
     cleanup: null,
@@ -204,7 +218,7 @@ export function batch(fn) {
 }
 
 export function createRoot(fn) {
-  const owner = { owned: [] };
+  const owner = { parent: currentOwner, owned: [] };
   const dispose = () => runOwned(owner.owned);
   const prev = currentOwner;
   currentOwner = owner;
@@ -219,6 +233,70 @@ export function onCleanup(fn) {
   if (currentOwner) {
     currentOwner.owned.push(fn);
   }
+}
+
+export function createContext(defaultValue) {
+  const id = Symbol("apus.context");
+  function Provider(props = {}) {
+    const parentOwner = currentOwner;
+    let result;
+    createRoot((dispose) => {
+      if (parentOwner) {
+        parentOwner.owned.push(dispose);
+      }
+      if (currentOwner) {
+        currentOwner.context = new Map([[id, () => props.value]]);
+      }
+      const children = props.children;
+      result = typeof children === "function" ? children() : children;
+    });
+    return result;
+  }
+  return { id, defaultValue, Provider };
+}
+
+export function useContext(ctx) {
+  let owner = currentOwner;
+  while (owner) {
+    if (owner.context && owner.context.has(ctx.id)) {
+      return owner.context.get(ctx.id)();
+    }
+    owner = owner.parent;
+  }
+  return ctx.defaultValue;
+}
+
+export function defineTheme(tokens) {
+  return tokens;
+}
+
+export function splitProps(props, keys) {
+  const picked = {};
+  const rest = {};
+  const keySet = new Set(keys);
+  if (props) {
+    for (const key of Object.keys(props)) {
+      const desc = Object.getOwnPropertyDescriptor(props, key);
+      if (desc) {
+        Object.defineProperty(keySet.has(key) ? picked : rest, key, desc);
+      }
+    }
+  }
+  return [picked, rest];
+}
+
+export function mergeProps(...sources) {
+  const target = {};
+  for (const src of sources) {
+    if (!src) continue;
+    for (const key of Object.keys(src)) {
+      const desc = Object.getOwnPropertyDescriptor(src, key);
+      if (desc) {
+        Object.defineProperty(target, key, desc);
+      }
+    }
+  }
+  return target;
 }
 
 let nextNodeId = 1;
@@ -242,17 +320,77 @@ const UNITLESS_STYLES = new Set(["opacity", "flex-grow", "flex-shrink", "z-index
 const POINTER_EVENTS = [
   ["click", "onClick"],
   ["pointerdown", "onPointerDown"],
+  ["pointerdownoutside", "onPointerDownOutside"],
   ["keydown", "onKeyDown"],
+  ["focus", "onFocus"],
+  ["blur", "onBlur"],
+  ["scroll", "onScroll"],
+  ["resize", "onResize"],
 ];
 const INPUT_EVENTS = [
   ["input", "onInput"],
   ["submit", "onSubmit"],
   ["pointerdown", "onPointerDown"],
   ["keydown", "onKeyDown"],
+  ["focus", "onFocus"],
+  ["blur", "onBlur"],
+  ["resize", "onResize"],
 ];
 
-function applyStyleProps(id, style) {
-  if (!style) return;
+function resolveNodeId(target) {
+  if (typeof target === "number") return target;
+  if (target && typeof target.id === "number") return target.id;
+  return null;
+}
+
+export function focus(target) {
+  const id = resolveNodeId(target);
+  if (id === null) return;
+  enqueueOp({ op: "focus", id });
+  flushOps();
+}
+
+export function blur() {
+  enqueueOp({ op: "focus", id: null });
+  flushOps();
+}
+
+export function measure(target) {
+  const id = resolveNodeId(target);
+  if (id === null || typeof globalThis.__apus_measure !== "function") return null;
+  const raw = globalThis.__apus_measure(id);
+  if (!raw) return null;
+  if (Array.isArray(raw)) {
+    return {
+      x: raw[0],
+      y: raw[1],
+      width: raw[2],
+      height: raw[3],
+      scrollY: raw[4],
+      scrollHeight: raw[5],
+    };
+  }
+  return raw;
+}
+
+function createElementRef(id) {
+  return {
+    id,
+    focus() {
+      focus(id);
+    },
+    blur() {
+      blur();
+    },
+    getBoundingRect() {
+      return measure(id);
+    },
+  };
+}
+
+function parseStyleDecls(style) {
+  const decls = [];
+  if (!style) return decls;
   if (typeof style === "string") {
     for (const part of style.split(";")) {
       const idx = part.indexOf(":");
@@ -260,37 +398,80 @@ function applyStyleProps(id, style) {
       const key = part.slice(0, idx).trim();
       const value = part.slice(idx + 1).trim();
       if (key && value) {
-        enqueueOp({ op: "setStyle", id, key, value });
+        decls.push([key, value]);
       }
     }
-    return;
+    return decls;
   }
   for (const [key, value] of Object.entries(style)) {
     if (value === undefined || value === null) continue;
     const cssValue =
       typeof value === "number" && !UNITLESS_STYLES.has(key) ? `${value}px` : String(value);
-    enqueueOp({ op: "setStyle", id, key, value: cssValue });
+    decls.push([key, cssValue]);
+  }
+  return decls;
+}
+
+function collectClassSpec(value, base, variants, state) {
+  if (!value) return;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      collectClassSpec(item, base, variants, state);
+    }
+    return;
+  }
+  if (typeof value === "object") {
+    if (Array.isArray(value.b)) {
+      for (const pair of value.b) base.push(pair);
+    }
+    if (Array.isArray(value.v)) {
+      for (const rule of value.v) variants.push(rule);
+    }
+    if (value.g) state.isGroup = true;
   }
 }
 
-function bindValue(value, set) {
+function applyClassProp(id, value, defaultBase) {
+  const base = defaultBase ? defaultBase.slice() : [];
+  const variants = [];
+  const state = { isGroup: false };
+  collectClassSpec(value, base, variants, state);
+  enqueueOp({ op: "setClassStyle", id, base, variants, isGroup: state.isGroup });
+}
+
+function bindProp(props, key, apply) {
+  if (!props || !Object.prototype.hasOwnProperty.call(props, key)) return;
+  const desc = Object.getOwnPropertyDescriptor(props, key);
+  if (desc && typeof desc.get === "function") {
+    effect(() => {
+      apply(props[key]);
+      flushOps();
+    });
+    return;
+  }
+  const value = props[key];
   if (typeof value === "function") {
     effect(() => {
-      set(value());
+      apply(value());
       flushOps();
     });
   } else {
-    set(value);
+    apply(value);
   }
 }
 
-function bindStyle(id, style) {
-  if (!style) return;
-  bindValue(style, (next) => applyStyleProps(id, next));
+function hasProp(props, key) {
+  return Boolean(props && Object.prototype.hasOwnProperty.call(props, key));
 }
 
-function bindText(id, content) {
-  bindValue(content, (value) => enqueueOp({ op: "setText", id, text: String(value) }));
+function readPropGetter(props, key) {
+  if (!hasProp(props, key)) return null;
+  const desc = Object.getOwnPropertyDescriptor(props, key);
+  if (desc && typeof desc.get === "function") {
+    return () => props[key];
+  }
+  const value = props[key];
+  return typeof value === "function" ? value : () => value;
 }
 
 function bindEvent(id, event, fn) {
@@ -309,64 +490,226 @@ function bindEvents(id, props, events) {
   }
 }
 
-function createNode(kind, props) {
+function bindCommonProps(id, props, defaultClassBase) {
+  if (hasProp(props, "class")) {
+    bindProp(props, "class", (next) => applyClassProp(id, next, defaultClassBase));
+  } else if (defaultClassBase && defaultClassBase.length > 0) {
+    enqueueOp({ op: "setClassStyle", id, base: defaultClassBase, variants: [], isGroup: false });
+  }
+  if (hasProp(props, "style")) {
+    bindProp(props, "style", (next) => {
+      enqueueOp({ op: "setInlineStyle", id, decls: parseStyleDecls(next) });
+    });
+  }
+  if (hasProp(props, "tokens")) {
+    bindProp(props, "tokens", (next) => {
+      const entries = next ? Object.entries(next).map(([k, v]) => [k, String(v)]) : [];
+      enqueueOp({ op: "setTokens", id, tokens: entries });
+    });
+  }
+  if (hasProp(props, "disabled")) {
+    bindProp(props, "disabled", (next) => {
+      enqueueOp({ op: "setDisabled", id, disabled: Boolean(next) });
+    });
+  }
+  if (hasProp(props, "focusable")) {
+    bindProp(props, "focusable", (next) => {
+      enqueueOp({ op: "setFocusable", id, focusable: Boolean(next) });
+    });
+  }
+  if (hasProp(props, "trapFocus")) {
+    bindProp(props, "trapFocus", (next) => {
+      const restore = hasProp(props, "restoreFocus") ? Boolean(props.restoreFocus) : true;
+      enqueueOp({ op: "setFocusTrap", id, enabled: Boolean(next), restoreFocus: restore });
+    });
+  }
+  if (hasProp(props, "role")) {
+    bindProp(props, "role", (next) => {
+      enqueueOp({ op: "setRole", id, role: next == null || next === "" ? null : String(next) });
+    });
+  }
+  if (props) {
+    for (const key of Object.keys(props)) {
+      if (key.startsWith("data-") && key.length > 5) {
+        const dataKey = key.slice(5);
+        bindProp(props, key, (val) => {
+          if (val === false || val === null || val === undefined) {
+            enqueueOp({ op: "setData", id, key: dataKey, value: null });
+          } else if (val === true) {
+            enqueueOp({ op: "setData", id, key: dataKey, value: "" });
+          } else {
+            enqueueOp({ op: "setData", id, key: dataKey, value: String(val) });
+          }
+        });
+      } else if (key.startsWith("aria-") && key.length > 5) {
+        const ariaKey = key.slice(5);
+        bindProp(props, key, (val) => {
+          if (val === null || val === undefined) {
+            enqueueOp({ op: "setAria", id, key: ariaKey, value: null });
+          } else {
+            enqueueOp({ op: "setAria", id, key: ariaKey, value: String(val) });
+          }
+        });
+      }
+    }
+    if (hasProp(props, "ref")) {
+      const ref = props.ref;
+      const handle = createElementRef(id);
+      if (typeof ref === "function") {
+        ref(handle);
+        onCleanup(() => ref(null));
+      } else if (ref && typeof ref === "object") {
+        ref.current = handle;
+        onCleanup(() => {
+          if (ref.current === handle) ref.current = null;
+        });
+      }
+    }
+  }
+}
+
+function createNode(kind, props, defaultClassBase) {
   const id = nextNodeId++;
   enqueueOp({ op: "create", id, kind });
-  bindStyle(id, props?.style);
+  bindCommonProps(id, props, defaultClassBase);
   return id;
 }
 
-function createContainer(props) {
-  const id = nextNodeId++;
-  enqueueOp({ op: "create", id, kind: "view" });
-  if (props.style) {
-    applyStyleProps(id, props.style);
+function collectNodeIds(value, out = []) {
+  if (typeof value === "function") {
+    collectNodeIds(value(), out);
+  } else if (typeof value === "number") {
+    out.push(value);
+  } else if (Array.isArray(value)) {
+    for (const item of value) {
+      collectNodeIds(item, out);
+    }
   }
-  return id;
+  return out;
 }
 
-export function view(props = {}, ...children) {
+function flattenTextValue(value) {
+  if (value === null || value === undefined || value === false) return "";
+  if (Array.isArray(value)) return value.map(flattenTextValue).join("");
+  return String(value);
+}
+
+function mountChildren(parentId, children) {
+  for (const child of collectNodeIds(children)) {
+    enqueueOp({ op: "appendChild", parent: parentId, child });
+  }
+}
+
+export function View(props = {}) {
   const id = createNode("view", props);
   if (props?.autoScroll) {
     enqueueOp({ op: "setAutoScroll", id, enabled: true });
   }
   bindEvents(id, props, POINTER_EVENTS);
-  for (const child of children.flat()) {
-    if (typeof child === "number") {
-      enqueueOp({ op: "appendChild", parent: id, child });
-    }
+  if (hasProp(props, "children")) {
+    mountChildren(id, props.children);
   }
   return id;
 }
 
-export function image(props = {}) {
+export function ScrollView(props = {}) {
+  const id = createNode("view", props, [["overflow", "scroll"]]);
+  if (props?.autoScroll || props?.scrollStick === "bottom") {
+    enqueueOp({ op: "setAutoScroll", id, enabled: true });
+  }
+  bindEvents(id, props, POINTER_EVENTS);
+  if (hasProp(props, "children")) {
+    mountChildren(id, props.children);
+  }
+  return id;
+}
+
+export function Portal(props = {}) {
+  const id = createNode("view", props);
+  const anchorGetter = readPropGetter(props, "anchor");
+  const placementGetter = readPropGetter(props, "placement");
+  const offsetGetter = readPropGetter(props, "offset");
+  const flipGetter = readPropGetter(props, "flip");
+
+  effect(() => {
+    const rawAnchor = anchorGetter ? anchorGetter() : null;
+    const target = resolveNodeId(rawAnchor);
+    const placement = placementGetter ? placementGetter() ?? "bottom-start" : "bottom-start";
+    const offset = offsetGetter ? Number(offsetGetter() ?? 0) : 0;
+    const flip = flipGetter ? Boolean(flipGetter()) : true;
+    enqueueOp({
+      op: "setPortal",
+      id,
+      enabled: true,
+      anchor: target !== null ? { target, placement: String(placement), offset, flip } : null,
+    });
+    flushOps();
+  });
+
+  bindEvents(id, props, POINTER_EVENTS);
+  if (hasProp(props, "children")) {
+    mountChildren(id, props.children);
+  }
+  return id;
+}
+
+export function Image(props = {}) {
   const id = createNode("image", props);
-  if (props?.src !== undefined) {
-    bindValue(props.src, (src) => enqueueOp({ op: "setSrc", id, src: String(src) }));
+  if (hasProp(props, "src")) {
+    bindProp(props, "src", (src) => enqueueOp({ op: "setSrc", id, src: String(src) }));
   }
   bindEvents(id, props, POINTER_EVENTS);
   return id;
 }
 
-export function text(content, props = {}) {
+export function Text(props = {}) {
   const id = createNode("text", props);
-  bindText(id, content);
+  if (hasProp(props, "children")) {
+    bindProp(props, "children", (value) => {
+      enqueueOp({ op: "setText", id, text: flattenTextValue(value) });
+    });
+  }
   return id;
 }
 
-function collectNodeIds(value) {
-  if (typeof value === "number") return [value];
-  if (Array.isArray(value)) return value.flatMap(collectNodeIds);
-  return [];
+export function Input(props = {}) {
+  const id = createNode("input", props);
+  if (props?.multiline) {
+    enqueueOp({ op: "setMultiline", id, multiline: true });
+  }
+  if (hasProp(props, "placeholder")) {
+    bindProp(props, "placeholder", (text) => {
+      enqueueOp({ op: "setPlaceholder", id, text: text == null ? "" : String(text) });
+    });
+  }
+  if (hasProp(props, "value")) {
+    bindProp(props, "value", (value) => {
+      enqueueOp({ op: "setText", id, text: flattenTextValue(value) });
+    });
+  }
+  bindEvents(id, props, INPUT_EVENTS);
+  return id;
 }
 
 export function Show(props = {}) {
-  const containerId = createContainer(props);
+  const containerId = createNode("view", props);
+  const baseInline = hasProp(props, "style") ? parseStyleDecls(props.style) : [];
+  const whenFn = readPropGetter(props, "when") ?? (() => false);
 
-  const whenFn = typeof props.when === "function" ? props.when : () => props.when;
   let activeBranch = null;
   let activeDispose = null;
   let activeNodes = [];
+  let hidden = false;
+
+  const setHidden = (nextHidden) => {
+    if (hidden === nextHidden) return;
+    hidden = nextHidden;
+    if (nextHidden) {
+      enqueueOp({ op: "setInlineStyle", id: containerId, decls: [...baseInline, ["display", "none"]] });
+    } else {
+      enqueueOp({ op: "setInlineStyle", id: containerId, decls: baseInline });
+    }
+  };
 
   const clearBranch = () => {
     if (activeDispose) {
@@ -388,7 +731,10 @@ export function Show(props = {}) {
     batch(() => {
       clearBranch();
       const source = cond ? props.children : props.fallback;
-      if (!source) return;
+      if (!source) {
+        setHidden(true);
+        return;
+      }
       createRoot((dispose) => {
         activeDispose = dispose;
         const rendered =
@@ -398,6 +744,7 @@ export function Show(props = {}) {
               ? source.map((c) => (typeof c === "function" ? c() : c))
               : source;
         activeNodes = collectNodeIds(rendered);
+        setHidden(activeNodes.length === 0);
         for (const nid of activeNodes) {
           enqueueOp({ op: "appendChild", parent: containerId, child: nid });
         }
@@ -413,9 +760,9 @@ export function Show(props = {}) {
 }
 
 export function For(props = {}) {
-  const containerId = createContainer(props);
+  const containerId = createNode("view", props);
 
-  const eachFn = typeof props.each === "function" ? props.each : () => props.each ?? [];
+  const eachFn = readPropGetter(props, "each") ?? (() => []);
   const keyFn =
     typeof props.key === "function" ? props.key : (item, idx) => (item && item.id != null ? item.id : idx);
   const renderFn = Array.isArray(props.children) ? props.children[0] : props.children;
@@ -480,29 +827,82 @@ export function For(props = {}) {
   return containerId;
 }
 
-export function input(props = {}) {
-  const id = createNode("input", props);
-  if (props?.multiline) {
-    enqueueOp({ op: "setMultiline", id, multiline: true });
+function snapshotHmrSignals() {
+  const snap = new Map();
+  for (const [key, sig] of hmrActiveSignals.entries()) {
+    snap.set(key, sig());
   }
-  if (props?.placeholder !== undefined) {
-    enqueueOp({ op: "setPlaceholder", id, text: String(props.placeholder) });
-  }
-  if (props?.value !== undefined) {
-    bindText(id, props.value);
-  }
-  bindEvents(id, props, INPUT_EVENTS);
-  return id;
+  return snap;
 }
 
+globalThis.__apus_hmr_prepare = () => {
+  hmrBackupSignals = new Map(hmrActiveSignals);
+  hmrPreservedValues = snapshotHmrSignals();
+  hmrActiveSignals.clear();
+  hmrPrepared = true;
+};
+
+globalThis.__apus_hmr_rollback = () => {
+  pendingOps.length = 0;
+  if (hmrBackupSignals) {
+    hmrActiveSignals.clear();
+    for (const [k, s] of hmrBackupSignals.entries()) {
+      hmrActiveSignals.set(k, s);
+    }
+  }
+  hmrBackupSignals = null;
+  hmrPreservedValues = null;
+  hmrPrepared = false;
+};
+
 export function mount(rootFn) {
-  return createRoot((dispose) => {
+  const prevMount = activeMount;
+  const startedHere = !hmrPrepared && prevMount !== null;
+  if (startedHere) {
+    hmrBackupSignals = new Map(hmrActiveSignals);
+    hmrPreservedValues = snapshotHmrSignals();
+    hmrActiveSignals.clear();
+  }
+
+  let nextDispose = null;
+  let nextRootId = null;
+
+  try {
     batch(() => {
-      const rootId = rootFn();
-      enqueueOp({ op: "setRoot", id: rootId });
+      createRoot((dispose) => {
+        nextDispose = dispose;
+        nextRootId = rootFn();
+      });
+      if (prevMount) {
+        prevMount.dispose();
+        enqueueOp({ op: "remove", id: prevMount.rootId });
+      }
+      enqueueOp({ op: "setRoot", id: nextRootId });
     });
-    return dispose;
-  });
+  } catch (err) {
+    if (nextDispose) {
+      nextDispose();
+    }
+    globalThis.__apus_hmr_rollback();
+    throw err;
+  }
+
+  hmrBackupSignals = null;
+  hmrPreservedValues = null;
+  hmrPrepared = false;
+  const current = { dispose: nextDispose, rootId: nextRootId };
+  activeMount = current;
+
+  return () => {
+    if (activeMount === current) {
+      activeMount = null;
+      hmrActiveSignals.clear();
+    }
+    batch(() => {
+      nextDispose();
+      enqueueOp({ op: "remove", id: nextRootId });
+    });
+  };
 }
 
 globalThis.__apus_dispatch = (handlerId, arg) => {
@@ -511,6 +911,38 @@ globalThis.__apus_dispatch = (handlerId, arg) => {
   batch(() => {
     fn(arg);
   });
+};
+
+globalThis.__apus_dispatch_event = (type, targetId, listeners, payload) => {
+  let propagationStopped = false;
+  let defaultPrevented = false;
+  const event = Object.assign(
+    {
+      type,
+      target: targetId,
+      currentTarget: targetId,
+      get defaultPrevented() {
+        return defaultPrevented;
+      },
+      stopPropagation() {
+        propagationStopped = true;
+      },
+      preventDefault() {
+        defaultPrevented = true;
+      },
+    },
+    payload || null
+  );
+  batch(() => {
+    for (const pair of listeners) {
+      if (propagationStopped) break;
+      const fn = handlers.get(pair[1]);
+      if (!fn) continue;
+      event.currentTarget = pair[0];
+      fn(event);
+    }
+  });
+  return defaultPrevented;
 };
 
 let nextTimerId = 1;

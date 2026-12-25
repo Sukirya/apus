@@ -26,7 +26,7 @@ Never restate struct fields, function signatures, file trees, or dependencies th
 Enforced via `/no-comments`. Keep only:
 1. Legal or license headers.
 2. `// SAFETY:` invariants on `unsafe` blocks.
-3. Proven external platform, driver, or engine quirks we cannot reshape (Win32, Android, Vulkan, QuickJS).
+3. Proven external platform, driver, or engine quirks we cannot reshape (Win32, Android, Direct3D/DirectCompute, Metal, QuickJS).
 4. Public API contract doc comments (`///` or JSDoc) stating caller obligations not obvious from types.
 5. Style-only formatter escapes (`rustfmt::skip`, `prettier-ignore`).
 
@@ -34,8 +34,7 @@ Delete everything else (narration, banners, commented-out code, workaround justi
 
 ## Hard boundaries
 
-- `apus-gpu` Vulkan backend creates surfaces from raw handles via `cfg(windows)` and `cfg(android)`. Never depend on `apus-platform`.
-- Shaders compile to SPIR-V on the Rust side (no external `glslc` or `dxc`).
-- `apus-render` carries no browser, DOM, or CSS-engine semantics and consumes `DrawCmd` only.
+- `apus-gpu` holds display-list primitives, the worker pool, and the optional compute coprocessor; it has no graphics pipeline or swapchain backend and never depends on `apus-platform`. Compute runtimes are loaded dynamically at runtime (`d3d11.dll`/`d3dcompiler_47.dll`, `Metal.framework`) and fall back to CPU when missing.
+- `apus-render` is the CPU-tile software rasterizer path (with optional compute coprocessor for large 2D effects); it carries no browser, DOM, or CSS-engine semantics and consumes `DrawCmd` only.
 - Text offsets are UTF-8 bytes internally and UTF-16 at the TS boundary. Grapheme cluster snapping lives in text and edit core.
 - Throwaway prototypes go in `../tmp/spike-<topic>/`, never inside `crates/` or `packages/`.

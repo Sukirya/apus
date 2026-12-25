@@ -1,5 +1,11 @@
-#[cfg(feature = "vulkan")]
-pub mod vulkan;
+pub mod effects;
+pub mod pool;
+
+#[cfg(windows)]
+pub mod directcompute;
+
+#[cfg(target_os = "macos")]
+pub mod metal;
 
 pub type Color = [u8; 4];
 
@@ -120,63 +126,97 @@ pub struct SurfaceDesc {
     pub scale: f32,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct GpuQuad {
-    pub rect: [f32; 4],
-    pub color: [f32; 4],
-    pub uv: [f32; 4],
-    pub params: [f32; 4],
-    pub clip: [f32; 4],
+#[inline(always)]
+pub fn pack_rgba(c: Color) -> u32 {
+    u32::from_le_bytes(c)
 }
 
-impl GpuQuad {
-    pub fn solid_rect(rect: Rect, color: Color, radius: f32) -> Self {
-        Self {
-            rect: [rect.x, rect.y, rect.w, rect.h],
-            color: color_to_f32(color),
-            uv: [0.0; 4],
-            params: [radius, 0.0, 0.0, 0.0],
-            clip: [0.0; 4],
-        }
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkgroupSize {
+    pub x: u32,
+    pub y: u32,
+}
 
-    pub fn alpha_mask(rect: Rect, uv: [f32; 4], color: Color) -> Self {
-        Self {
-            rect: [rect.x, rect.y, rect.w, rect.h],
-            color: color_to_f32(color),
-            uv,
-            params: [0.0, 1.0, 0.0, 0.0],
-            clip: [0.0; 4],
+impl WorkgroupSize {
+    pub fn choose(max_invocations: u32, max_x: u32, max_y: u32) -> Self {
+        if max_invocations >= 256 && max_x >= 16 && max_y >= 16 {
+            Self { x: 16, y: 16 }
+        } else if max_invocations >= 128 && max_x >= 8 && max_y >= 16 {
+            Self { x: 8, y: 16 }
+        } else {
+            Self { x: 8, y: 8 }
         }
-    }
-
-    pub fn with_clip(mut self, clip: Option<Rect>) -> Self {
-        if let Some(c) = clip {
-            self.clip = [c.x, c.y, c.right(), c.bottom()];
-        }
-        self
     }
 }
 
-pub fn color_to_f32(c: Color) -> [f32; 4] {
-    [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, c[3] as f32 / 255.0]
+#[derive(Clone, Debug)]
+pub struct ComputeDeviceInfo {
+    pub backend: &'static str,
+    pub workgroup_size: WorkgroupSize,
 }
+
+#[derive(Clone, Debug)]
+pub struct ComputeError(pub String);
+
+impl std::fmt::Display for ComputeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ComputeError {}
 
 #[derive(Clone, Copy, Debug)]
-pub struct AlphaAtlas<'a> {
+pub struct ShadowParams {
     pub width: u32,
     pub height: u32,
-    pub pixels: &'a [u8],
+    pub rect: Rect,
+    pub radius: f32,
+    pub blur: f32,
+    pub color: Color,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct GpuFrame<'a> {
-    pub clear: Color,
-    pub viewport_width: f32,
-    pub viewport_height: f32,
-    pub quads: &'a [GpuQuad],
-    pub atlas: Option<AlphaAtlas<'a>>,
+/// Platform-native compute coprocessor for compute-dense 2D effects (no swapchain or graphics pipeline).
+pub trait ComputeBackend: Send {
+    fn info(&self) -> ComputeDeviceInfo;
+
+    fn render_box_shadow(&mut self, params: ShadowParams, out_rgba: &mut [u8]) -> Result<(), ComputeError>;
+
+    fn gaussian_blur(
+        &mut self,
+        width: u32,
+        height: u32,
+        radius: u32,
+        src_rgba: &[u8],
+        out_rgba: &mut [u8],
+    ) -> Result<(), ComputeError>;
+
+    fn scale_bilinear(
+        &mut self,
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+        src_rgba: &[u8],
+        out_rgba: &mut [u8],
+    ) -> Result<(), ComputeError>;
+}
+
+/// Attempts to initialize the platform's system compute runtime dynamically (`d3d11.dll` on Windows,
+/// `Metal.framework` on macOS). Returns `None` if unavailable so callers fall back seamlessly to CPU.
+pub fn try_create_compute_backend() -> Option<Box<dyn ComputeBackend>> {
+    #[cfg(windows)]
+    {
+        directcompute::DirectComputeBackend::try_new().map(|b| Box::new(b) as Box<dyn ComputeBackend>)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        metal::MetalComputeBackend::try_new().map(|b| Box::new(b) as Box<dyn ComputeBackend>)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        None
+    }
 }
 
 pub trait Renderer {
@@ -188,4 +228,17 @@ pub trait Renderer {
     fn create_surface(&mut self, desc: SurfaceDesc) -> Result<Self::Surface, Self::Error>;
 
     fn submit(&mut self, surface: &mut Self::Surface, commands: &[DrawCmd]) -> Result<(), Self::Error>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workgroup_size_degrades_gracefully() {
+        assert_eq!(WorkgroupSize::choose(256, 256, 256), WorkgroupSize { x: 16, y: 16 });
+        assert_eq!(WorkgroupSize::choose(128, 128, 128), WorkgroupSize { x: 8, y: 16 });
+        assert_eq!(WorkgroupSize::choose(128, 128, 8), WorkgroupSize { x: 8, y: 8 });
+        assert_eq!(WorkgroupSize::choose(64, 64, 64), WorkgroupSize { x: 8, y: 8 });
+    }
 }

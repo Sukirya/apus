@@ -26,3 +26,6 @@ strip = "symbols"
 
 [profile.release.package.apus-render]
 opt-level = 3
+
+[profile.release.package.apus-gpu]
+opt-level = 3

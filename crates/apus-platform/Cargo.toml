@@ -4,15 +4,8 @@ version.workspace = true
 edition.workspace = true
 description = "Apus windowing, input, and platform integration"
 
-[features]
-default = []
-vulkan = ["apus-gpu/vulkan"]
-
 [dependencies]
 apus-gpu = { path = "../apus-gpu" }
-
-[dev-dependencies]
-apus-gpu = { path = "../apus-gpu", features = ["vulkan"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

@@ -1,4 +1,5 @@
 mod net;
+mod ops;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -9,7 +10,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use apus_runtime::{EventKind, HandlerId, NodeId, NodeKind, RuntimeError, TreeOp, UiTree};
+use apus_runtime::{
+    EventPath, EventTarget, FocusEvent, HandlerId, NodeMeasure, ResizeEvent, RuntimeError, ScrollEvent, TreeOp, UiTree,
+};
 use rquickjs::loader::{Loader, Resolver};
 use rquickjs::{Array, CatchResultExt, Context, Ctx, Function, Module, Object, Runtime};
 
@@ -112,6 +115,7 @@ pub struct JsEngine {
     timers: Rc<RefCell<Vec<TimerEntry>>>,
     net: Rc<RefCell<NetBridge>>,
     copied_text: Rc<RefCell<Option<String>>>,
+    layout_metrics: Rc<RefCell<HashMap<u32, NodeMeasure>>>,
 }
 
 impl JsEngine {
@@ -125,6 +129,7 @@ impl JsEngine {
         let last_bridge_error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
         let timers: Rc<RefCell<Vec<TimerEntry>>> = Rc::new(RefCell::new(Vec::new()));
         let copied_text: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let layout_metrics: Rc<RefCell<HashMap<u32, NodeMeasure>>> = Rc::new(RefCell::new(HashMap::new()));
         let (tx, rx) = mpsc::channel();
         let net: Rc<RefCell<NetBridge>> =
             Rc::new(RefCell::new(NetBridge { tx, rx, cancels: HashMap::new(), ws: HashMap::new(), wake: None }));
@@ -140,10 +145,11 @@ impl JsEngine {
         let net_ws_send = Rc::clone(&net);
         let net_ws_close = Rc::clone(&net);
         let copied_ref = Rc::clone(&copied_text);
+        let metrics_ref = Rc::clone(&layout_metrics);
         context
             .with(|ctx| -> rquickjs::Result<()> {
                 let globals = ctx.globals();
-                set_fn(&ctx, &globals, "__apus_commit", move |arr: Array<'_>| match parse_ops_array(&arr) {
+                set_fn(&ctx, &globals, "__apus_commit", move |arr: Array<'_>| match ops::parse_ops_array(&arr) {
                     Ok(parsed) => ops_ref.borrow_mut().extend(parsed),
                     Err(msg) => *err_ref.borrow_mut() = Some(msg),
                 })?;
@@ -234,6 +240,11 @@ impl JsEngine {
                     *copied_ref.borrow_mut() = Some(text);
                 })?;
 
+                set_fn(&ctx, &globals, "__apus_measure", move |id: u32| -> Option<Vec<f32>> {
+                    let &m = metrics_ref.borrow().get(&id)?;
+                    Some(vec![m.x, m.y, m.width, m.height, m.scroll_y, m.scroll_height])
+                })?;
+
                 let console = Object::new(ctx.clone())?;
                 set_fn(&ctx, &console, "log", |msg: String| println!("[js] {msg}"))?;
                 set_fn(&ctx, &console, "warn", |msg: String| eprintln!("[js warn] {msg}"))?;
@@ -248,7 +259,15 @@ impl JsEngine {
             })
             .map_err(init_err)?;
 
-        Ok(Self { runtime, context, pending_ops, last_bridge_error, timers, net, copied_text })
+        Ok(Self { runtime, context, pending_ops, last_bridge_error, timers, net, copied_text, layout_metrics })
+    }
+
+    pub fn sync_layout_metrics(&self, tree: &UiTree) {
+        let mut map = self.layout_metrics.borrow_mut();
+        map.clear();
+        for (id, m) in tree.all_measures() {
+            map.insert(id.0, m);
+        }
     }
 
     pub fn set_waker(&mut self, wake: WakeFn) {
@@ -284,6 +303,41 @@ impl JsEngine {
             Ok(())
         })?;
         self.drain_jobs()?;
+        self.runtime.run_gc();
+        self.flush_to_tree(tree)
+    }
+
+    pub fn reload_module(&mut self, name: &str, source: &str, tree: &mut UiTree) -> Result<bool, JsError> {
+        self.last_bridge_error.borrow_mut().take();
+        self.pending_ops.borrow_mut().clear();
+        let eval_result = self.context.with(|ctx| -> Result<(), JsError> {
+            let prepare = global_fn(&ctx, "__apus_hmr_prepare")?;
+            prepare.call::<_, ()>(()).catch(&ctx).map_err(eval_err)?;
+            let module = Module::declare(ctx.clone(), name, source).catch(&ctx).map_err(eval_err)?;
+            let (_mod, promise) = module.eval().catch(&ctx).map_err(eval_err)?;
+            promise.finish::<()>().catch(&ctx).map_err(eval_err)?;
+            Ok(())
+        });
+        if let Err(err) = eval_result {
+            self.pending_ops.borrow_mut().clear();
+            let _ = self.context.with(|ctx| -> Result<(), JsError> {
+                if let Ok(rollback) = global_fn(&ctx, "__apus_hmr_rollback") {
+                    let _ = rollback.call::<_, ()>(());
+                }
+                Ok(())
+            });
+            return Err(err);
+        }
+        if let Err(err) = self.drain_jobs() {
+            self.pending_ops.borrow_mut().clear();
+            let _ = self.context.with(|ctx| -> Result<(), JsError> {
+                if let Ok(rollback) = global_fn(&ctx, "__apus_hmr_rollback") {
+                    let _ = rollback.call::<_, ()>(());
+                }
+                Ok(())
+            });
+            return Err(err);
+        }
         self.runtime.run_gc();
         self.flush_to_tree(tree)
     }
@@ -327,6 +381,134 @@ impl JsEngine {
             arg.set("x", x).map_err(eval_err)?;
             arg.set("y", y).map_err(eval_err)?;
             dispatch.call::<_, ()>((handler.0, arg)).catch(&ctx).map_err(eval_err)?;
+            Ok(())
+        })?;
+        self.drain_jobs()?;
+        self.flush_to_tree(tree)
+    }
+
+    pub fn dispatch_pointer_event_path(
+        &mut self,
+        event_type: &str,
+        path: &EventPath,
+        x: f32,
+        y: f32,
+        tree: &mut UiTree,
+    ) -> Result<(bool, bool), JsError> {
+        self.last_bridge_error.borrow_mut().take();
+        let prevented = self.context.with(|ctx| -> Result<bool, JsError> {
+            let dispatch = global_fn(&ctx, "__apus_dispatch_event")?;
+            let listeners = build_listeners_array(&ctx, &path.listeners)?;
+            let payload = Object::new(ctx.clone()).map_err(eval_err)?;
+            payload.set("x", x).map_err(eval_err)?;
+            payload.set("y", y).map_err(eval_err)?;
+            dispatch.call::<_, bool>((event_type, path.target.0, listeners, payload)).catch(&ctx).map_err(eval_err)
+        })?;
+        self.drain_jobs()?;
+        let changed = self.flush_to_tree(tree)?;
+        Ok((changed, prevented))
+    }
+
+    pub fn dispatch_outside_targets(
+        &mut self,
+        targets: &[EventTarget],
+        x: f32,
+        y: f32,
+        tree: &mut UiTree,
+    ) -> Result<bool, JsError> {
+        if targets.is_empty() {
+            return Ok(false);
+        }
+        self.last_bridge_error.borrow_mut().take();
+        self.context.with(|ctx| -> Result<(), JsError> {
+            let dispatch = global_fn(&ctx, "__apus_dispatch_event")?;
+            for target in targets {
+                let listeners = build_listeners_array(&ctx, &[*target])?;
+                let payload = Object::new(ctx.clone()).map_err(eval_err)?;
+                payload.set("x", x).map_err(eval_err)?;
+                payload.set("y", y).map_err(eval_err)?;
+                let _: bool = dispatch
+                    .call(("pointerdownoutside", target.node.0, listeners, payload))
+                    .catch(&ctx)
+                    .map_err(eval_err)?;
+            }
+            Ok(())
+        })?;
+        self.drain_jobs()?;
+        self.flush_to_tree(tree)
+    }
+
+    pub fn dispatch_key_event_path(
+        &mut self,
+        path: &EventPath,
+        key: &str,
+        tree: &mut UiTree,
+    ) -> Result<(bool, bool), JsError> {
+        self.last_bridge_error.borrow_mut().take();
+        let prevented = self.context.with(|ctx| -> Result<bool, JsError> {
+            let dispatch = global_fn(&ctx, "__apus_dispatch_event")?;
+            let listeners = build_listeners_array(&ctx, &path.listeners)?;
+            let payload = Object::new(ctx.clone()).map_err(eval_err)?;
+            payload.set("key", key).map_err(eval_err)?;
+            dispatch.call::<_, bool>(("keydown", path.target.0, listeners, payload)).catch(&ctx).map_err(eval_err)
+        })?;
+        self.drain_jobs()?;
+        let changed = self.flush_to_tree(tree)?;
+        Ok((changed, prevented))
+    }
+
+    pub fn dispatch_focus_events(&mut self, events: &[FocusEvent], tree: &mut UiTree) -> Result<bool, JsError> {
+        if events.is_empty() {
+            return Ok(false);
+        }
+        self.last_bridge_error.borrow_mut().take();
+        self.context.with(|ctx| -> Result<(), JsError> {
+            let dispatch = global_fn(&ctx, "__apus_dispatch")?;
+            for ev in events {
+                let handler = match *ev {
+                    FocusEvent::Focus { handler, .. } | FocusEvent::Blur { handler, .. } => handler,
+                };
+                dispatch.call::<_, ()>((handler.0,)).catch(&ctx).map_err(eval_err)?;
+            }
+            Ok(())
+        })?;
+        self.drain_jobs()?;
+        self.flush_to_tree(tree)
+    }
+
+    pub fn dispatch_scroll_events(&mut self, events: &[ScrollEvent], tree: &mut UiTree) -> Result<bool, JsError> {
+        if events.is_empty() {
+            return Ok(false);
+        }
+        self.last_bridge_error.borrow_mut().take();
+        self.context.with(|ctx| -> Result<(), JsError> {
+            let dispatch = global_fn(&ctx, "__apus_dispatch")?;
+            for ev in events {
+                let obj = Object::new(ctx.clone()).map_err(eval_err)?;
+                obj.set("scrollY", ev.scroll_y).map_err(eval_err)?;
+                obj.set("scrollHeight", ev.scroll_height).map_err(eval_err)?;
+                obj.set("viewportHeight", ev.viewport_height).map_err(eval_err)?;
+                dispatch.call::<_, ()>((ev.handler.0, obj)).catch(&ctx).map_err(eval_err)?;
+            }
+            Ok(())
+        })?;
+        self.drain_jobs()?;
+        self.flush_to_tree(tree)
+    }
+
+    pub fn dispatch_resize_events(&mut self, events: &[ResizeEvent], tree: &mut UiTree) -> Result<bool, JsError> {
+        if events.is_empty() {
+            return Ok(false);
+        }
+        self.last_bridge_error.borrow_mut().take();
+        self.context.with(|ctx| -> Result<(), JsError> {
+            let dispatch = global_fn(&ctx, "__apus_dispatch")?;
+            for ev in events {
+                let obj = Object::new(ctx.clone()).map_err(eval_err)?;
+                obj.set("width", ev.width).map_err(eval_err)?;
+                obj.set("height", ev.height).map_err(eval_err)?;
+                dispatch.call::<_, ()>((ev.handler.0, obj)).catch(&ctx).map_err(eval_err)?;
+            }
             Ok(())
         })?;
         self.drain_jobs()?;
@@ -421,7 +603,7 @@ fn global_fn<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Function<'js>, JsError> 
     ctx.globals().get(name).map_err(|e| JsError::Eval(format!("missing {name}: {e}")))
 }
 
-fn get_field<'js, T: rquickjs::FromJs<'js>>(obj: &Object<'js>, op: &str, name: &str) -> Result<T, String> {
+pub(crate) fn get_field<'js, T: rquickjs::FromJs<'js>>(obj: &Object<'js>, op: &str, name: &str) -> Result<T, String> {
     obj.get(name).map_err(|e| format!("{op}.{name}: {e}"))
 }
 
@@ -485,506 +667,16 @@ fn net_event_object<'js>(ctx: &Ctx<'js>, ev: NetEvent) -> Result<(Object<'js>, b
     Ok((obj, is_ws))
 }
 
-fn parse_ops_array(arr: &Array<'_>) -> Result<Vec<TreeOp>, String> {
-    let mut out = Vec::with_capacity(arr.len());
-    for item in arr.iter::<Object<'_>>() {
-        let obj = item.map_err(|e| format!("expected op object: {e}"))?;
-        let kind: String = obj.get("op").map_err(|e| format!("missing `op` field: {e}"))?;
-        let op = match kind.as_str() {
-            "create" => {
-                let id: u32 = get_field(&obj, "create", "id")?;
-                let node_kind: String = get_field(&obj, "create", "kind")?;
-                let kind = match node_kind.as_str() {
-                    "view" => NodeKind::View,
-                    "text" => NodeKind::Text,
-                    "input" => NodeKind::Input,
-                    "image" => NodeKind::Image,
-                    other => return Err(format!("unknown node kind `{other}`")),
-                };
-                TreeOp::Create { id: NodeId(id), kind }
-            }
-            "setRoot" => {
-                let id: u32 = get_field(&obj, "setRoot", "id")?;
-                TreeOp::SetRoot { id: NodeId(id) }
-            }
-            "appendChild" => {
-                let parent: u32 = get_field(&obj, "appendChild", "parent")?;
-                let child: u32 = get_field(&obj, "appendChild", "child")?;
-                TreeOp::AppendChild { parent: NodeId(parent), child: NodeId(child) }
-            }
-            "insertChild" => {
-                let parent: u32 = get_field(&obj, "insertChild", "parent")?;
-                let child: u32 = get_field(&obj, "insertChild", "child")?;
-                let index: usize = get_field(&obj, "insertChild", "index")?;
-                TreeOp::InsertChild { parent: NodeId(parent), child: NodeId(child), index }
-            }
-            "remove" => {
-                let id: u32 = get_field(&obj, "remove", "id")?;
-                TreeOp::Remove { id: NodeId(id) }
-            }
-            "setStyle" => {
-                let id: u32 = get_field(&obj, "setStyle", "id")?;
-                let key: String = get_field(&obj, "setStyle", "key")?;
-                let value: String = get_field(&obj, "setStyle", "value")?;
-                TreeOp::SetStyle { id: NodeId(id), key, value }
-            }
-            "setText" => {
-                let id: u32 = get_field(&obj, "setText", "id")?;
-                let text: String = get_field(&obj, "setText", "text")?;
-                TreeOp::SetText { id: NodeId(id), text }
-            }
-            "setPlaceholder" => {
-                let id: u32 = get_field(&obj, "setPlaceholder", "id")?;
-                let text: String = get_field(&obj, "setPlaceholder", "text")?;
-                TreeOp::SetPlaceholder { id: NodeId(id), text }
-            }
-            "setSrc" => {
-                let id: u32 = get_field(&obj, "setSrc", "id")?;
-                let src: String = get_field(&obj, "setSrc", "src")?;
-                TreeOp::SetSrc { id: NodeId(id), src }
-            }
-            "setMultiline" => {
-                let id: u32 = get_field(&obj, "setMultiline", "id")?;
-                let multiline: bool = get_field(&obj, "setMultiline", "multiline")?;
-                TreeOp::SetMultiline { id: NodeId(id), multiline }
-            }
-            "setAutoScroll" => {
-                let id: u32 = get_field(&obj, "setAutoScroll", "id")?;
-                let enabled: bool = get_field(&obj, "setAutoScroll", "enabled")?;
-                TreeOp::SetAutoScroll { id: NodeId(id), enabled }
-            }
-            "setEvent" => {
-                let id: u32 = get_field(&obj, "setEvent", "id")?;
-                let event: String = get_field(&obj, "setEvent", "event")?;
-                let event = match event.as_str() {
-                    "click" => EventKind::Click,
-                    "input" => EventKind::Input,
-                    "submit" => EventKind::Submit,
-                    "pointerdown" => EventKind::PointerDown,
-                    "keydown" => EventKind::KeyDown,
-                    other => return Err(format!("unknown event `{other}`")),
-                };
-                let handler: Option<u32> = get_field(&obj, "setEvent", "handler")?;
-                TreeOp::SetEvent { id: NodeId(id), event, handler: handler.map(HandlerId) }
-            }
-            other => return Err(format!("unknown op `{other}`")),
-        };
-        out.push(op);
+fn build_listeners_array<'js>(ctx: &Ctx<'js>, listeners: &[EventTarget]) -> Result<Array<'js>, JsError> {
+    let arr = Array::new(ctx.clone()).map_err(eval_err)?;
+    for (idx, target) in listeners.iter().enumerate() {
+        let pair = Array::new(ctx.clone()).map_err(eval_err)?;
+        pair.set(0, target.node.0).map_err(eval_err)?;
+        pair.set(1, target.handler.0).map_err(eval_err)?;
+        arr.set(idx, pair).map_err(eval_err)?;
     }
-    Ok(out)
+    Ok(arr)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn quickjs_reactive_counter_updates_rust_ui_tree_on_click() {
-        let mut engine = JsEngine::new().expect("create JsEngine");
-        let mut tree = UiTree::new();
-
-        let script = r#"
-            import { signal, memo, mount, view, text } from "@apus/runtime";
-
-            const count = signal(0);
-            const doubled = memo(() => count() * 2);
-
-            mount(() =>
-                view(
-                    { style: "padding: 20px; gap: 12px" },
-                    text(() => `Count: ${count()} (x2 = ${doubled()})`, {
-                        style: "font-size: 20px",
-                    }),
-                    view(
-                        {
-                            style: "width: 120px; height: 40px; background: #3b82f6",
-                            onClick: () => count.update((n) => n + 1),
-                        },
-                        text("Increment")
-                    )
-                )
-            );
-        "#;
-
-        assert!(engine.eval_module("counter.js", script, &mut tree).unwrap());
-        tree.layout(400.0, 300.0).unwrap();
-
-        let label_id = NodeId(1);
-        let btn_id = NodeId(3);
-        assert_eq!(tree.node_text(label_id), Some("Count: 0 (x2 = 0)"));
-
-        let btn_rect = tree.node_rect(btn_id).expect("button layout rect");
-        assert_eq!(btn_rect.w, 120.0);
-        assert_eq!(btn_rect.h, 40.0);
-
-        let (_btn, handler) = tree
-            .dispatch_click(btn_rect.x + btn_rect.w / 2.0, btn_rect.y + btn_rect.h / 2.0)
-            .expect("click inside Increment button");
-        assert!(engine.dispatch_handler(handler, &mut tree).unwrap());
-        assert_eq!(tree.node_text(label_id), Some("Count: 1 (x2 = 2)"));
-
-        assert!(engine.dispatch_handler(handler, &mut tree).unwrap());
-        assert_eq!(tree.node_text(label_id), Some("Count: 2 (x2 = 4)"));
-    }
-
-    #[test]
-    fn quickjs_show_and_for_reconcile_rust_ui_tree() {
-        let mut engine = JsEngine::new().expect("create JsEngine");
-        let mut tree = UiTree::new();
-
-        let script = r#"
-            import { For, Show, mount, signal, text, view } from "@apus/runtime";
-
-            const open = signal(false);
-            const items = signal([
-                { id: "a", title: "First" },
-                { id: "b", title: "Second" },
-            ]);
-
-            mount(() =>
-                view(
-                    { style: "padding: 10px" },
-                    view(
-                        {
-                            style: "width: 100px; height: 30px",
-                            onClick: () => {
-                                open.set(true);
-                                items.set([
-                                    { id: "b", title: "Second-Updated" },
-                                    { id: "c", title: "Third" },
-                                ]);
-                            },
-                        },
-                        text("Mutate")
-                    ),
-                    Show({
-                        when: () => open(),
-                        children: () => [text("Panel Open")],
-                    }),
-                    For({
-                        each: () => items(),
-                        key: (x) => x.id,
-                        children: (item) => text(() => item().title),
-                    })
-                )
-            );
-        "#;
-
-        assert!(engine.eval_module("list.js", script, &mut tree).unwrap());
-        tree.layout(400.0, 300.0).unwrap();
-        let before_nodes = tree.node_count();
-
-        let (_btn, handler) = tree.dispatch_click(20.0, 20.0).expect("click Mutate");
-        assert!(engine.dispatch_handler(handler, &mut tree).unwrap());
-        assert_eq!(tree.node_count(), before_nodes + 1);
-    }
-
-    #[test]
-    fn quickjs_timers_microtasks_and_performance_now() {
-        let mut engine = JsEngine::new().expect("create JsEngine");
-        let mut tree = UiTree::new();
-
-        let script = r#"
-            import { mount, signal, text, view } from "@apus/runtime";
-
-            const status = signal("init");
-            const t0 = performance.now();
-            let ticks = 0;
-
-            Promise.resolve().then(() => {
-                status.set(status() + ":micro");
-            });
-
-            const iv = setInterval(() => {
-                ticks += 1;
-                status.set(status() + `:iv${ticks}`);
-                if (ticks >= 2) {
-                    clearInterval(iv);
-                }
-            }, 5);
-
-            setTimeout(() => {
-                const elapsed = performance.now() - t0;
-                status.set(status() + (elapsed >= 0 ? ":to" : ":bad"));
-            }, 15);
-
-            mount(() => view({}, text(() => status())));
-        "#;
-
-        assert!(engine.eval_module("timers.js", script, &mut tree).unwrap());
-        assert_eq!(tree.node_text(NodeId(1)), Some("init:micro"));
-        assert!(engine.next_timer_delay().is_some());
-
-        let deadline = Instant::now() + Duration::from_millis(250);
-        while engine.next_timer_delay().is_some() && Instant::now() < deadline {
-            if let Some(wait) = engine.next_timer_delay() {
-                if !wait.is_zero() {
-                    std::thread::sleep(wait.min(Duration::from_millis(5)));
-                }
-            }
-            let _ = engine.poll_timers(&mut tree).unwrap();
-        }
-        assert!(engine.next_timer_delay().is_none());
-        let final_text = tree.node_text(NodeId(1)).unwrap_or("");
-        assert!(final_text.contains(":iv1"), "got {final_text}");
-        assert!(final_text.contains(":iv2"), "got {final_text}");
-        assert!(final_text.contains(":to"), "got {final_text}");
-    }
-
-    #[test]
-    fn quickjs_fetch_json_and_sse_streaming_over_loopback() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let port = listener.local_addr().unwrap().port();
-        let server = std::thread::spawn(move || {
-            for _ in 0..2 {
-                let Ok((mut conn, _)) = listener.accept() else { break };
-                let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
-                let mut req_bytes = Vec::new();
-                let mut chunk = [0u8; 512];
-                while !req_bytes.windows(4).any(|w| w == b"\r\n\r\n") {
-                    match conn.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => req_bytes.extend_from_slice(&chunk[..n]),
-                    }
-                }
-                let head = String::from_utf8_lossy(&req_bytes);
-                if head.starts_with("POST /echo") {
-                    let body = r#"{"ok":true,"msg":"hello-apus"}"#;
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = conn.write_all(resp.as_bytes());
-                    let _ = conn.flush();
-                    let _ = conn.shutdown(std::net::Shutdown::Write);
-                    let mut drain = [0u8; 64];
-                    while conn.read(&mut drain).unwrap_or(0) > 0 {}
-                } else {
-                    let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
-                    let _ = conn.write_all(header.as_bytes());
-                    for part in ["event: token\ndata: Apus\n\n", "data: SSE\n\n"] {
-                        let chunk = format!("{:x}\r\n{}\r\n", part.len(), part);
-                        let _ = conn.write_all(chunk.as_bytes());
-                        let _ = conn.flush();
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    let _ = conn.write_all(b"0\r\n\r\n");
-                    let _ = conn.flush();
-                    let _ = conn.shutdown(std::net::Shutdown::Write);
-                }
-            }
-        });
-
-        let mut engine = JsEngine::new().expect("create JsEngine");
-        let mut tree = UiTree::new();
-        let script = format!(
-            r#"
-            import {{ mount, signal, streamSSE, text, view }} from "@apus/runtime";
-
-            const fetched = signal("");
-            const streamed = signal("");
-
-            fetch("http://127.0.0.1:{port}/echo", {{
-                method: "POST",
-                headers: {{ "Content-Type": "application/json" }},
-                body: JSON.stringify({{ ping: 1 }}),
-            }})
-                .then((r) => r.json())
-                .then((d) => fetched.set(d.ok ? d.msg : "fail"))
-                .catch((e) => fetched.set("err:" + e.message));
-
-            streamSSE("http://127.0.0.1:{port}/sse", {{
-                onEvent: (ev) => streamed.update((s) => s + `[${{ev.event}}:${{ev.data}}]`),
-                onDone: () => streamed.update((s) => s + ":done"),
-                onError: (e) => streamed.set("err:" + e.message),
-            }});
-
-            mount(() => view({{}}, text(() => fetched()), text(() => streamed())));
-            "#
-        );
-
-        engine.eval_module("net.js", &script, &mut tree).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while engine.has_pending_net() && Instant::now() < deadline {
-            let _ = engine.poll_timers(&mut tree).unwrap();
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let _ = engine.poll_timers(&mut tree).unwrap();
-        let _ = server.join();
-
-        assert_eq!(tree.node_text(NodeId(1)), Some("hello-apus"));
-        assert_eq!(tree.node_text(NodeId(2)), Some("[token:Apus][message:SSE]:done"));
-    }
-
-    #[test]
-    fn quickjs_pointer_down_and_key_down_events_bind_and_dispatch() {
-        let mut engine = JsEngine::new().expect("create JsEngine");
-        let mut tree = UiTree::new();
-        let script = r#"
-            import { input, mount, signal, text, view } from "@apus/runtime";
-
-            const pos = signal("none");
-            const key = signal("none");
-
-            mount(() =>
-                view(
-                    {
-                        style: "width: 200px; height: 80px",
-                        onPointerDown: (e) => pos.set(`${e.x},${e.y}`),
-                        onKeyDown: (k) => key.set(k),
-                    },
-                    input({ style: "width: 120px; height: 30px" }),
-                    text(() => `${pos()}|${key()}`)
-                )
-            );
-        "#;
-        assert!(engine.eval_module("events.js", script, &mut tree).unwrap());
-        tree.layout(300.0, 200.0).unwrap();
-
-        let (node, handler) = tree.dispatch_pointer_down(12.0, 7.0).expect("pointerdown handler");
-        assert_eq!(node, NodeId(3));
-        engine.dispatch_handler_pointer(handler, 12.0, 7.0, &mut tree).unwrap();
-        assert_eq!(tree.node_text(NodeId(2)), Some("12,7|none"));
-        tree.dispatch_pointer_up();
-
-        let input_rect = tree.node_rect(NodeId(1)).unwrap();
-        tree.dispatch_click(input_rect.x + 5.0, input_rect.y + 5.0);
-        tree.dispatch_pointer_up();
-        let kd = tree.dispatch_key_down("undo").expect("keydown handler");
-        assert_eq!(kd.node, NodeId(3));
-        engine.dispatch_handler_arg(kd.handler, Some(&kd.key), &mut tree).unwrap();
-        assert_eq!(tree.node_text(NodeId(2)), Some("12,7|undo"));
-    }
-
-    fn read_client_ws_frame(conn: &mut std::net::TcpStream) -> (u8, Vec<u8>) {
-        use std::io::Read;
-
-        let mut head = [0u8; 2];
-        conn.read_exact(&mut head).expect("read ws header");
-        let opcode = head[0] & 0x0f;
-        assert!(head[1] & 0x80 != 0, "client frame must be masked");
-        let len = match head[1] & 0x7f {
-            126 => {
-                let mut ext = [0u8; 2];
-                conn.read_exact(&mut ext).expect("read ws length");
-                u16::from_be_bytes(ext) as usize
-            }
-            127 => {
-                let mut ext = [0u8; 8];
-                conn.read_exact(&mut ext).expect("read ws length");
-                u64::from_be_bytes(ext) as usize
-            }
-            n => n as usize,
-        };
-        let mut mask = [0u8; 4];
-        conn.read_exact(&mut mask).expect("read ws mask");
-        let mut payload = vec![0u8; len];
-        conn.read_exact(&mut payload).expect("read ws payload");
-        for (i, byte) in payload.iter_mut().enumerate() {
-            *byte ^= mask[i % 4];
-        }
-        (opcode, payload)
-    }
-
-    #[test]
-    fn quickjs_websocket_loopback_sends_receives_ping_and_closes() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let port = listener.local_addr().unwrap().port();
-        let server = std::thread::spawn(move || {
-            let (mut conn, _) = listener.accept().expect("accept ws");
-            let _ = conn.set_read_timeout(Some(Duration::from_secs(3)));
-            let _ = conn.set_write_timeout(Some(Duration::from_secs(3)));
-            let mut req = Vec::new();
-            let mut chunk = [0u8; 512];
-            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
-                let n = conn.read(&mut chunk).expect("read handshake");
-                assert!(n > 0, "connection closed before handshake");
-                req.extend_from_slice(&chunk[..n]);
-            }
-            let head = String::from_utf8_lossy(&req);
-            let key = head
-                .lines()
-                .find_map(|line| {
-                    let (k, v) = line.split_once(':')?;
-                    k.trim().eq_ignore_ascii_case("sec-websocket-key").then(|| v.trim().to_string())
-                })
-                .expect("Sec-WebSocket-Key header");
-            let response = format!(
-                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
-                net::ws_accept(&key)
-            );
-            conn.write_all(response.as_bytes()).unwrap();
-
-            let (opcode, payload) = read_client_ws_frame(&mut conn);
-            assert_eq!(opcode, 0x1);
-            assert_eq!(String::from_utf8_lossy(&payload), "hello");
-
-            conn.write_all(&[0x01, 5]).unwrap();
-            conn.write_all(b"echo:").unwrap();
-            conn.write_all(&[0x89, 0x02, b'h', b'b']).unwrap();
-            conn.write_all(&[0x80, 5]).unwrap();
-            conn.write_all(b"hello").unwrap();
-            conn.flush().unwrap();
-
-            let (opcode, payload) = read_client_ws_frame(&mut conn);
-            assert_eq!(opcode, 0xA);
-            assert_eq!(payload, b"hb");
-
-            let (opcode, payload) = read_client_ws_frame(&mut conn);
-            assert_eq!(opcode, 0x8);
-            assert_eq!(u16::from_be_bytes([payload[0], payload[1]]), 1000);
-            let mut reply = vec![0x88, payload.len() as u8];
-            reply.extend_from_slice(&payload);
-            conn.write_all(&reply).unwrap();
-            conn.flush().unwrap();
-        });
-
-        let mut engine = JsEngine::new().expect("create JsEngine");
-        let mut tree = UiTree::new();
-        let script = format!(
-            r#"
-            import {{ mount, signal, text, view, WebSocket }} from "@apus/runtime";
-
-            const status = signal("init");
-            const ws = new WebSocket("ws://127.0.0.1:{port}/chat");
-            ws.onopen = () => {{ status.set("open"); ws.send("hello"); }};
-            ws.onmessage = (ev) => {{ status.set(status() + ":" + ev.data); ws.close(); }};
-            ws.onclose = (ev) => {{ status.set(status() + ":closed:" + ev.code); }};
-            ws.onerror = (ev) => {{ status.set("err:" + ev.message); }};
-            mount(() => view({{}}, text(() => status())));
-            "#
-        );
-
-        engine.eval_module("ws.js", &script, &mut tree).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while engine.has_pending_net() && Instant::now() < deadline {
-            let _ = engine.poll_timers(&mut tree).unwrap();
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let _ = engine.poll_timers(&mut tree).unwrap();
-        server.join().unwrap();
-
-        assert_eq!(tree.node_text(NodeId(1)), Some("open:echo:hello:closed:1000"));
-    }
-
-    #[test]
-    fn quickjs_copy_text_bridge_exposes_requested_text() {
-        let mut engine = JsEngine::new().expect("create JsEngine");
-        let mut tree = UiTree::new();
-        let script = r#"
-            import { copyText, mount, text, view } from "@apus/runtime";
-            mount(() => view({}, text(copyText("const x = 1;") ? "copied" : "missing")));
-        "#;
-        engine.eval_module("copy.js", script, &mut tree).unwrap();
-        assert_eq!(tree.node_text(NodeId(1)), Some("copied"));
-        assert_eq!(engine.take_copied_text().as_deref(), Some("const x = 1;"));
-        assert_eq!(engine.take_copied_text(), None);
-    }
-}
+mod tests;

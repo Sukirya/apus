@@ -154,11 +154,28 @@ function checkArchAndDeps() {
   return true;
 }
 
+function verifySmokePng(pngOut, width, height) {
+  const bytes = readFileSync(pngOut);
+  const pngSig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  const sigOk = pngSig.every((b, i) => bytes[i] === b);
+  if (!sigOk || bytes.length < 100) {
+    throw new Error(`Smoke PNG invalid at ${pngOut} (${bytes.length} bytes)`);
+  }
+  const actualWidth = bytes.readUInt32BE(16);
+  const actualHeight = bytes.readUInt32BE(20);
+  if (actualWidth !== width || actualHeight !== height) {
+    throw new Error(`Smoke PNG dimensions ${actualWidth}x${actualHeight}, expected ${width}x${height}`);
+  }
+  return statSync(pngOut).size;
+}
+
 function runSmoke() {
   const outDir = join(APUS_ROOT, "target", "verify", "smoke");
   mkdirSync(outDir, { recursive: true });
   const jsOut = join(outDir, "chat.js");
   const pngOut = join(outDir, "chat.png");
+  const baseJsOut = join(outDir, "base-parity.js");
+  const basePngOut = join(outDir, "base-parity.png");
 
   run("node", [
     join("packages", "apus-compiler", "src", "cli.mjs"),
@@ -183,19 +200,34 @@ function runSmoke() {
     "--stats",
   ]);
 
-  const bytes = readFileSync(pngOut);
-  const pngSig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-  const sigOk = pngSig.every((b, i) => bytes[i] === b);
-  if (!sigOk || bytes.length < 100) {
-    throw new Error(`Smoke PNG invalid at ${pngOut} (${bytes.length} bytes)`);
-  }
-  const width = bytes.readUInt32BE(16);
-  const height = bytes.readUInt32BE(20);
-  if (width !== 760 || height !== 500) {
-    throw new Error(`Smoke PNG dimensions ${width}x${height}, expected 760x500`);
-  }
-  const size = statSync(pngOut).size;
-  console.log(`[ok] smoke pipeline passed (${pngOut}, ${width}x${height}, ${size} bytes)`);
+  const size = verifySmokePng(pngOut, 760, 500);
+  console.log(`[ok] smoke pipeline passed (${pngOut}, 760x500, ${size} bytes)`);
+
+  run("node", [
+    join("packages", "apus-compiler", "src", "cli.mjs"),
+    join("examples", "base-parity.tsx"),
+    baseJsOut,
+  ]);
+
+  run("cargo", [
+    "run",
+    "--quiet",
+    "-p",
+    "apus-cli",
+    "--",
+    "render-js",
+    baseJsOut,
+    "--width",
+    "1120",
+    "--height",
+    "760",
+    "--out",
+    basePngOut,
+    "--stats",
+  ]);
+
+  const baseSize = verifySmokePng(basePngOut, 1120, 760);
+  console.log(`[ok] smoke base parity passed (${basePngOut}, 1120x760, ${baseSize} bytes)`);
 }
 
 function runSelfTest() {
@@ -250,12 +282,11 @@ if (args.has("--arch-only")) {
 run("node", [join("scripts", "api-surface.mjs"), "--check"]);
 
 run("cargo", ["test", "--workspace"]);
-run("cargo", ["test", "-p", "apus-gpu", "--features", "vulkan"]);
 run("cargo", ["fmt", "--all", "--check"]);
 run("cargo", ["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]);
-run("cargo", ["clippy", "-p", "apus-cli", "--features", "vulkan", "--all-targets", "--", "-D", "warnings"]);
 run("node", [join("packages", "apus-runtime", "src", "runtime.test.mjs")]);
 run("node", [join("packages", "apus-compiler", "src", "compiler.test.mjs")]);
+run("node", [join("packages", "apus-base", "src", "base.test.mjs")]);
 
 if (args.has("--smoke")) {
   runSmoke();

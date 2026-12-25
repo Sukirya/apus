@@ -1,1 +1,1 @@
-export { compileTsx } from "./compiler.mjs";
+export { compileTsx, bundleTsx } from "./compiler.mjs";

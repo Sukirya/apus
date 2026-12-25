@@ -1,4 +1,4 @@
-import { For, Show, copyText, memo, signal, streamSSE } from "@apus/runtime";
+import { For, Image, Input, ScrollView, Text, View, copyText, defineTheme, memo, signal, streamSSE } from "@apus/runtime";
 
 interface Message {
   id: number;
@@ -16,77 +16,51 @@ interface Session {
   messages: Message[];
 }
 
-interface Palette {
-  page: string;
-  sidebar: string;
-  panel: string;
-  line: string;
-  text: string;
-  muted: string;
-  faint: string;
-  bubble: string;
-  bubbleLine: string;
-  codeBg: string;
-  codeHead: string;
-  codeText: string;
-  hover: string;
-  chip: string;
-  chipHover: string;
-  accent: string;
-  accentHover: string;
-  inputBg: string;
-  inputLine: string;
-  sendIdle: string;
-  sendIdleIcon: string;
-}
-
-const DARK: Palette = {
+const DARK = defineTheme({
   page: "#0f1115",
   sidebar: "#0b0d11",
   panel: "#0f1115",
   line: "#1e232b",
-  text: "#d9e0ea",
+  fg: "#d9e0ea",
   muted: "#8b95a5",
   faint: "#667081",
   bubble: "#1a1f28",
-  bubbleLine: "#262c37",
-  codeBg: "#0b0e13",
-  codeHead: "#12161c",
-  codeText: "#b9c6d8",
+  "bubble-line": "#262c37",
+  "code-bg": "#0b0e13",
+  "code-head": "#12161c",
+  "code-fg": "#b9c6d8",
   hover: "#1a1f27",
   chip: "#171b22",
-  chipHover: "#1e232c",
+  "chip-hover": "#1e232c",
   accent: "#3b6fe0",
-  accentHover: "#4a7cf0",
-  inputBg: "#171b22",
-  inputLine: "#262c37",
-  sendIdle: "#1b2029",
-  sendIdleIcon: "#5b6472",
-};
+  "accent-hover": "#4a7cf0",
+  "input-bg": "#171b22",
+  "input-line": "#262c37",
+  "send-idle": "#1b2029",
+});
 
-const LIGHT: Palette = {
+const LIGHT = defineTheme({
   page: "#f8f9fb",
   sidebar: "#f1f3f6",
   panel: "#ffffff",
   line: "#e2e6ec",
-  text: "#1c222b",
+  fg: "#1c222b",
   muted: "#667085",
   faint: "#8b93a1",
   bubble: "#eef1f6",
-  bubbleLine: "#e1e5ec",
-  codeBg: "#f7f8fa",
-  codeHead: "#eef1f5",
-  codeText: "#2b3442",
+  "bubble-line": "#e1e5ec",
+  "code-bg": "#f7f8fa",
+  "code-head": "#eef1f5",
+  "code-fg": "#2b3442",
   hover: "#e8ecf2",
   chip: "#eceff4",
-  chipHover: "#e2e7ee",
+  "chip-hover": "#e2e7ee",
   accent: "#2f6fed",
-  accentHover: "#1f5ddc",
-  inputBg: "#ffffff",
-  inputLine: "#d7dce4",
-  sendIdle: "#e8ecf2",
-  sendIdleIcon: "#8b93a1",
-};
+  "accent-hover": "#1f5ddc",
+  "input-bg": "#ffffff",
+  "input-line": "#d7dce4",
+  "send-idle": "#e8ecf2",
+});
 
 function svg(body: string): string {
   return `data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="%238b95a5" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
@@ -107,7 +81,7 @@ const CODE_DIRTY =
   'const dirty = diff_display_list(prev, next, viewport);\nif (dirty.kind !== "none") {\n  renderer.submit_clipped(surface, next, dirty.rect);\n  present_bgra_rect(surface, dirty.rect);\n}';
 
 const CODE_COMPONENT =
-  'import { For, Show, signal } from "@apus/runtime";\n\nexport default function List() {\n  const items = signal(["alpha", "beta"]);\n  return (\n    <view style="gap: 8px">\n      <For each={items()}>{(item) => <text>{item()}</text>}</For>\n    </view>\n  );\n}';
+  'import { For, Text, View, signal } from "@apus/runtime";\n\nexport default function List() {\n  const items = signal(["alpha", "beta"]);\n  return (\n    <View class="gap-2">\n      <For each={items()}>{(item) => <Text>{item()}</Text>}</For>\n    </View>\n  );\n}';
 
 const LLM_CONFIG = (globalThis as Record<string, unknown>).__APUS_LLM__ as
   | { url: string; model: string; apiKey?: string }
@@ -125,128 +99,102 @@ function shortTitle(text: string): string {
   return chars.length > 14 ? `${chars.slice(0, 14).join("")}…` : chars.join("");
 }
 
-function CopyButton(props: {
-  active: () => boolean;
-  label: string;
-  theme: () => Palette;
-  onCopy: () => void;
-}) {
+function CopyButton({ active, label, onCopy }: { active: boolean; label: string; onCopy: () => void }) {
   return (
-    <view
-      style={`flex-direction: row; align-items: center; gap: 5px; padding: 3px 7px; border-radius: 6px; cursor: pointer; hover-background: ${props.theme().hover}`}
-      onClick={props.onCopy}
+    <View
+      data-active={active}
+      class="group flex-row items-center gap-[5px] px-[7px] py-[3px] rounded-md cursor-pointer hover:bg-hover"
+      onClick={onCopy}
     >
-      <img
-        src={props.active() ? ICON_CHECK : ICON_COPY}
-        style="width: 12px; height: 12px"
-      />
-      <text style={`font-size: 11px; color: ${props.active() ? props.theme().accent : props.theme().muted}`}>
-        {props.active() ? "已复制" : props.label}
-      </text>
-    </view>
+      <Image src={active ? ICON_CHECK : ICON_COPY} class="size-3" />
+      <Text class="text-[11px] text-muted group-data-[active]:text-accent">
+        {active ? "已复制" : label}
+      </Text>
+    </View>
   );
 }
 
-function MessageRow(props: {
-  msg: () => Message;
-  theme: () => Palette;
-  copiedKey: () => string;
+function MessageRow({
+  msg,
+  copiedKey,
+  onCopy,
+}: {
+  msg: Message;
+  copiedKey: string;
   onCopy: (key: string, text: string) => void;
 }) {
-  const isUser = () => props.msg().role === "user";
-  const key = () => `msg-${props.msg().id}`;
+  const isUser = () => msg.role === "user";
+  const key = () => `msg-${msg.id}`;
   return (
-    <view style="flex-direction: column; gap: 7px">
-      <view
-        style={`flex-direction: row; align-items: center; gap: 8px; justify-content: ${isUser() ? "flex-end" : "flex-start"}`}
+    <View class="flex-col gap-[7px]">
+      <View
+        data-user={isUser()}
+        class="flex-row items-center gap-2 justify-start data-[user]:justify-end"
       >
-        <Show when={!isUser()}>
-          <text style={`font-size: 12px; font-weight: bold; color: ${props.theme().text}`}>Apus</text>
-        </Show>
-        <text style={`font-size: 11px; color: ${props.theme().faint}`}>{props.msg().time}</text>
-        <Show when={isUser()}>
-          <text style={`font-size: 12px; font-weight: bold; color: ${props.theme().text}`}>你</text>
-        </Show>
-        <Show when={!isUser()}>
+        {!isUser() && <Text class="text-xs font-bold text-fg">Apus</Text>}
+        <Text class="text-[11px] text-faint">{msg.time}</Text>
+        {isUser() && <Text class="text-xs font-bold text-fg">你</Text>}
+        {!isUser() && (
           <CopyButton
-            active={() => props.copiedKey() === key()}
+            active={copiedKey === key()}
             label="复制"
-            theme={props.theme}
-            onCopy={() => props.onCopy(key(), props.msg().text)}
+            onCopy={() => onCopy(key(), msg.text)}
           />
-        </Show>
-      </view>
+        )}
+      </View>
 
-      <Show when={isUser()}>
-        <view style="flex-direction: row; justify-content: flex-end">
-          <view
-            style={`max-width: 78%; padding: 10px 14px; background: ${props.theme().bubble}; border: 1px solid ${props.theme().bubbleLine}; border-radius: 10px`}
-          >
-            <text style={`font-size: 14px; color: ${props.theme().text}; user-select: text`}>
-              {props.msg().text}
-            </text>
-          </view>
-        </view>
-      </Show>
-
-      <Show when={!isUser()}>
-        <view
-          style={`padding: 0px 8px 0px 0px; font-size: 14px; color: ${props.theme().text}; user-select: text`}
-        >
-          <text style={`font-size: 14px; color: ${props.theme().text}; user-select: text`}>
-            {props.msg().text}
-          </text>
-          <Show when={Boolean(props.msg().code)}>
-            <view
-              style={`margin: 10px 0px 2px 0px; background: ${props.theme().codeBg}; border: 1px solid ${props.theme().line}; border-radius: 10px; overflow: hidden`}
-            >
-              <view
-                style={`flex-direction: row; align-items: center; justify-content: space-between; padding: 7px 12px; background: ${props.theme().codeHead}`}
-              >
-                <text style={`font-size: 11px; color: ${props.theme().muted}`}>
-                  {props.msg().lang ?? "tsx"}
-                </text>
+      {isUser() ? (
+        <View class="flex-row justify-end">
+          <View class="max-w-[78%] px-3.5 py-2.5 bg-bubble border border-bubble-line rounded-[10px]">
+            <Text class="text-sm text-fg select-text">{msg.text}</Text>
+          </View>
+        </View>
+      ) : (
+        <View class="pr-2">
+          <Text class="text-sm text-fg select-text">{msg.text}</Text>
+          {Boolean(msg.code) && (
+            <View class="mt-2.5 mb-0.5 bg-code-bg border border-line rounded-[10px] overflow-hidden">
+              <View class="flex-row items-center justify-between px-3 py-[7px] bg-code-head">
+                <Text class="text-[11px] text-muted">{msg.lang ?? "tsx"}</Text>
                 <CopyButton
-                  active={() => props.copiedKey() === `code-${props.msg().id}`}
+                  active={copiedKey === `code-${msg.id}`}
                   label="复制代码"
-                  theme={props.theme}
-                  onCopy={() => props.onCopy(`code-${props.msg().id}`, props.msg().code ?? "")}
+                  onCopy={() => onCopy(`code-${msg.id}`, msg.code ?? "")}
                 />
-              </view>
-              <view style="padding: 12px">
-                <text
-                  style={`font-size: 12.5px; font-family: monospace; color: ${props.theme().codeText}; user-select: text`}
-                >
-                  {props.msg().code ?? ""}
-                </text>
-              </view>
-            </view>
-          </Show>
-        </view>
-      </Show>
-    </view>
+              </View>
+              <View class="p-3">
+                <Text class="text-[12.5px] font-mono text-code-fg select-text">
+                  {msg.code ?? ""}
+                </Text>
+              </View>
+            </View>
+          )}
+        </View>
+      )}
+    </View>
   );
 }
 
-function SessionRow(props: {
-  session: () => Session;
-  activeId: () => number;
-  theme: () => Palette;
-  onSelect: (id: number) => void;
+function SessionRow({
+  session,
+  active,
+  onSelect,
+}: {
+  session: Session;
+  active: boolean;
+  onSelect: () => void;
 }) {
-  const active = () => props.session().id === props.activeId();
   return (
-    <view
-      style={`flex-direction: row; align-items: center; gap: 8px; padding: 8px 10px; background: ${active() ? props.theme().hover : "#00000000"}; border-left: 2px solid ${active() ? props.theme().accent : "#00000000"}; border-radius: 6px; cursor: pointer`}
-      onClick={() => props.onSelect(props.session().id)}
+    <View
+      data-active={active}
+      class="group flex-row items-center gap-2 px-2.5 py-2 rounded-md border-l-2 border-l-transparent cursor-pointer hover:bg-hover data-[active]:bg-hover data-[active]:border-l-accent"
+      onClick={onSelect}
     >
-      <text
-        style={`flex-grow: 1; font-size: 13px; color: ${active() ? props.theme().text : props.theme().muted}`}
-      >
-        {props.session().title}
-      </text>
-      <text style={`font-size: 10px; color: ${props.theme().faint}`}>{props.session().time}</text>
-    </view>
+      <Text class="flex-1 text-[13px] text-muted group-data-[active]:text-fg">
+        {session.title}
+      </Text>
+      <Text class="text-[10px] text-faint">{session.time}</Text>
+    </View>
   );
 }
 
@@ -258,7 +206,6 @@ export default function ChatApp() {
   let copyTimer: number | null = null;
 
   const dark = signal(true);
-  const theme = memo<Palette>(() => (dark() ? DARK : LIGHT));
   const draft = signal("");
   const streaming = signal(false);
   const copiedKey = signal("");
@@ -324,6 +271,7 @@ export default function ChatApp() {
     const list = sessions();
     return list.find((s) => s.id === activeId()) ?? list[0];
   });
+  const canSend = memo(() => draft().trim().length > 0);
 
   const updateMessages = (sessionId: number, fn: (list: Message[]) => Message[]) => {
     sessions.update((list) =>
@@ -372,7 +320,7 @@ export default function ChatApp() {
     }
     if (prompt.includes("总结")) {
       return {
-        text: "这一轮补齐了输入框定位光标、上下行切换、内部滚动、可拖拽滚动条、拖拽选择文字，以及单边边框。示例也按桌面客户端重做了。",
+        text: "这一轮完成了前端语法重构：PascalCase 原语、编译期 Tailwind 子集、语义主题 token、原生交互态与编译期 props 响应式。",
       };
     }
     return {
@@ -506,151 +454,127 @@ export default function ChatApp() {
   };
 
   return (
-    <view style={`flex-direction: row; background: ${theme().page}`}>
-      <view
-        style={`width: 240px; flex-shrink: 0; padding: 12px 10px; gap: 10px; background: ${theme().sidebar}; border-right: 1px solid ${theme().line}`}
-      >
-        <view style="flex-direction: row; align-items: center; gap: 9px; padding: 4px 6px 10px 6px">
-          <view
-            style={`width: 24px; height: 24px; align-items: center; justify-content: center; background: ${theme().accent}; border-radius: 7px`}
-          >
-            <img src={ICON_MARK} style="width: 15px; height: 15px" />
-          </view>
-          <text style={`font-size: 14px; font-weight: bold; color: ${theme().text}`}>Apus</text>
-        </view>
+    <View tokens={dark() ? DARK : LIGHT} class="flex-row bg-page">
+      <View class="w-[240px] shrink-0 px-2.5 py-3 gap-2.5 bg-sidebar border-r border-r-line">
+        <View class="flex-row items-center gap-[9px] pt-1 px-1.5 pb-2.5">
+          <View class="size-6 items-center justify-center bg-accent rounded-[7px]">
+            <Image src={ICON_MARK} class="size-[15px]" />
+          </View>
+          <Text class="text-sm font-bold text-fg">Apus</Text>
+        </View>
 
-        <view
-          style={`flex-direction: row; align-items: center; gap: 7px; padding: 8px 10px; border-radius: 7px; cursor: pointer; hover-background: ${theme().hover}`}
+        <View
+          class="flex-row items-center gap-[7px] px-2.5 py-2 rounded-[7px] cursor-pointer hover:bg-hover"
           onClick={newSession}
         >
-          <img src={ICON_PLUS} style="width: 14px; height: 14px" />
-          <text style={`font-size: 13px; color: ${theme().text}`}>新对话</text>
-        </view>
+          <Image src={ICON_PLUS} class="size-3.5" />
+          <Text class="text-[13px] text-fg">新对话</Text>
+        </View>
 
-        <text style={`padding: 8px 8px 2px 8px; font-size: 11px; color: ${theme().faint}`}>
-          最近
-        </text>
-        <view style="flex-grow: 1; overflow: scroll; gap: 2px">
+        <Text class="pt-2 px-2 pb-0.5 text-[11px] text-faint">最近</Text>
+        <ScrollView class="flex-1 gap-0.5">
           <For each={sessions()} key={(s: Session) => s.id}>
             {(session) => (
               <SessionRow
-                session={session}
-                activeId={activeId}
-                theme={theme}
-                onSelect={selectSession}
+                session={session()}
+                active={session().id === activeId()}
+                onSelect={() => selectSession(session().id)}
               />
             )}
           </For>
-        </view>
+        </ScrollView>
 
-        <text style={`padding: 8px; font-size: 11px; color: ${theme().faint}`}>
-          本地运行 · 无需联网
-        </text>
-      </view>
+        <Text class="p-2 text-[11px] text-faint">本地运行 · 无需联网</Text>
+      </View>
 
-      <view style="flex-grow: 1; flex-direction: column">
-        <view
-          style={`flex-shrink: 0; flex-direction: row; align-items: center; justify-content: space-between; padding: 12px 20px; background: ${theme().panel}; border-bottom: 1px solid ${theme().line}`}
-        >
-          <view style="flex-direction: column; gap: 2px">
-            <text style={`font-size: 14px; font-weight: bold; color: ${theme().text}`}>
-              {activeSession().title}
-            </text>
-            <text style={`font-size: 11px; color: ${theme().faint}`}>
+      <View class="flex-1 flex-col">
+        <View class="shrink-0 flex-row items-center justify-between px-5 py-3 bg-panel border-b border-b-line">
+          <View class="flex-col gap-0.5">
+            <Text class="text-sm font-bold text-fg">{activeSession().title}</Text>
+            <Text class="text-[11px] text-faint">
               {streaming() ? "正在生成回复…" : "本地模型已就绪"}
-            </text>
-          </view>
-          <view
-            style={`width: 30px; height: 30px; align-items: center; justify-content: center; border-radius: 7px; cursor: pointer; hover-background: ${theme().hover}`}
+            </Text>
+          </View>
+          <View
+            class="size-[30px] items-center justify-center rounded-[7px] cursor-pointer hover:bg-hover"
             onClick={() => dark.update((v) => !v)}
           >
-            <img src={dark() ? ICON_SUN : ICON_MOON} style="width: 15px; height: 15px" />
-          </view>
-        </view>
+            <Image src={dark() ? ICON_SUN : ICON_MOON} class="size-[15px]" />
+          </View>
+        </View>
 
-        <view
-          autoScroll
-          style={`flex-grow: 1; overflow: scroll; align-items: center; background: ${theme().panel}`}
-        >
-          <view style="width: 100%; max-width: 760px; padding: 22px 24px 26px 24px; gap: 22px">
-            <Show when={activeSession().messages.length === 0}>
-              <view style="align-items: center; gap: 8px; padding: 56px 16px">
-                <text style={`font-size: 18px; font-weight: bold; color: ${theme().text}`}>
-                  开始一段新的对话
-                </text>
-                <text style={`font-size: 13px; color: ${theme().muted}; text-align: center`}>
+        <ScrollView autoScroll class="flex-1 items-center bg-panel">
+          <View class="w-full max-w-[760px] pt-[22px] px-6 pb-[26px] gap-[22px]">
+            {activeSession().messages.length === 0 && (
+              <View class="items-center gap-2 px-4 py-14">
+                <Text class="text-lg font-bold text-fg">开始一段新的对话</Text>
+                <Text class="text-[13px] text-muted text-center">
                   提问、写代码，或从下面的建议开始。
-                </text>
-              </view>
-            </Show>
+                </Text>
+              </View>
+            )}
             <For each={activeSession().messages} key={(m: Message) => m.id}>
               {(msg) => (
-                <MessageRow msg={msg} theme={theme} copiedKey={copiedKey} onCopy={copy} />
+                <MessageRow msg={msg()} copiedKey={copiedKey()} onCopy={copy} />
               )}
             </For>
-          </view>
-        </view>
+          </View>
+        </ScrollView>
 
-        <view
-          style={`flex-shrink: 0; flex-direction: column; align-items: center; gap: 9px; padding: 12px 24px 14px 24px; background: ${theme().panel}; border-top: 1px solid ${theme().line}`}
-        >
-          <view style="width: 100%; max-width: 760px; gap: 9px">
-            <Show when={activeSession().messages.length <= 1}>
-              <view style="flex-direction: row; flex-wrap: wrap; gap: 8px">
+        <View class="shrink-0 flex-col items-center gap-[9px] pt-3 px-6 pb-3.5 bg-panel border-t border-t-line">
+          <View class="w-full max-w-[760px] gap-[9px]">
+            {activeSession().messages.length <= 1 && (
+              <View class="flex-row flex-wrap gap-2">
                 {SUGGESTIONS.map((p) => (
-                  <view
-                    style={`padding: 6px 11px; background: ${theme().chip}; border-radius: 999px; cursor: pointer; hover-background: ${theme().chipHover}; transition: 140ms ease-out`}
+                  <View
+                    class="px-[11px] py-1.5 bg-chip rounded-full cursor-pointer hover:bg-chip-hover transition duration-140 ease-out"
                     onClick={() => sendText(p)}
                   >
-                    <text style={`font-size: 12px; color: ${theme().muted}`}>{p}</text>
-                  </view>
+                    <Text class="text-xs text-muted">{p}</Text>
+                  </View>
                 ))}
-              </view>
-            </Show>
+              </View>
+            )}
 
-            <view style="flex-direction: row; align-items: flex-end; gap: 8px">
-              <input
+            <View class="flex-row items-end gap-2">
+              <Input
                 multiline
                 value={draft()}
                 placeholder="给 Apus 发送消息…"
-                style={`flex-grow: 1; padding: 10px 12px; background: ${theme().inputBg}; border: 1px solid ${theme().inputLine}; border-radius: 10px; font-size: 14px; color: ${theme().text}`}
+                class="flex-1 px-3 py-2.5 bg-input-bg border border-input-line rounded-[10px] text-sm text-fg"
                 onInput={(val: string) => draft.set(val)}
                 onSubmit={() => sendText(draft())}
               />
-              <Show when={streaming()}>
-                <view
-                  style={`width: 38px; height: 38px; align-items: center; justify-content: center; background: ${theme().chip}; border-radius: 9px; cursor: pointer; hover-background: ${theme().chipHover}`}
+              {streaming() ? (
+                <View
+                  class="size-[38px] items-center justify-center bg-chip rounded-[9px] cursor-pointer hover:bg-chip-hover"
                   onClick={stopStream}
                 >
-                  <img src={ICON_STOP} style="width: 16px; height: 16px" />
-                </view>
-              </Show>
-              <Show when={!streaming()}>
-                <view
-                  style={`width: 38px; height: 38px; align-items: center; justify-content: center; border-radius: 9px; cursor: pointer; transition: 140ms ease-out; background: ${draft().trim().length > 0 ? theme().accent : theme().sendIdle}; hover-background: ${draft().trim().length > 0 ? theme().accentHover : theme().sendIdle}`}
+                  <Image src={ICON_STOP} class="size-4" />
+                </View>
+              ) : (
+                <View
+                  data-ready={canSend()}
+                  class="group size-[38px] items-center justify-center rounded-[9px] cursor-pointer transition duration-140 ease-out bg-send-idle data-[ready]:bg-accent data-[ready]:hover:bg-accent-hover"
                   onClick={() => sendText(draft())}
                 >
-                  <img
+                  <Image
                     src={ICON_SEND}
-                    style={`width: 16px; height: 16px; opacity: ${draft().trim().length > 0 ? "1" : "0.5"}`}
+                    class="size-4 opacity-50 group-data-[ready]:opacity-100"
                   />
-                </view>
-              </Show>
-            </view>
+                </View>
+              )}
+            </View>
 
-            <view style="flex-direction: row; align-items: center; justify-content: space-between">
-              <text style={`font-size: 11px; color: ${theme().faint}`}>
-                Enter 发送 · Shift+Enter 换行
-              </text>
-              <Show when={draft().length > 0}>
-                <text style={`font-size: 11px; color: ${theme().faint}`}>
-                  {`${Array.from(draft()).length} 字`}
-                </text>
-              </Show>
-            </view>
-          </view>
-        </view>
-      </view>
-    </view>
+            <View class="flex-row items-center justify-between">
+              <Text class="text-[11px] text-faint">Enter 发送 · Shift+Enter 换行</Text>
+              {draft().length > 0 && (
+                <Text class="text-[11px] text-faint">{`${Array.from(draft()).length} 字`}</Text>
+              )}
+            </View>
+          </View>
+        </View>
+      </View>
+    </View>
   );
 }

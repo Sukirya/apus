@@ -8,12 +8,8 @@ description = "Apus build, dev server, headless capture, and diagnostics CLI"
 name = "apus"
 path = "src/main.rs"
 
-[features]
-default = []
-vulkan = ["apus-gpu/vulkan"]
-
 [dependencies]
-apus-gpu = { path = "../apus-gpu", default-features = false }
+apus-gpu = { path = "../apus-gpu" }
 apus-js = { path = "../apus-js" }
 apus-platform = { path = "../apus-platform" }
 apus-render = { path = "../apus-render" }

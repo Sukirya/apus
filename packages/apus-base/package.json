@@ -1,0 +1,8 @@
+{
+  "name": "@apus/base",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Headless, unstyled TSX component primitives built on @apus/runtime.",
+  "type": "module",
+  "main": "src/index.tsx"
+}

@@ -1125,99 +1125,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     }
 }
 
-#[cfg(all(test, feature = "vulkan"))]
-mod tests {
+#[cfg(test)]
+mod host_tests {
     use super::*;
     use std::time::Duration;
-
-    use apus_gpu::vulkan::{PresentOutcome, VulkanContext};
-    use apus_gpu::{GpuFrame, GpuQuad, Rect};
-
-    #[test]
-    fn win32_window_renders_vulkan_resizes_and_idles_with_zero_frames() {
-        let mut window =
-            Window::create(WindowConfig { title: "apus-platform-test".into(), width: 320, height: 240, visible: true })
-                .expect("create Win32 window");
-
-        let mut vk = match VulkanContext::new(true) {
-            Ok(c) => c,
-            Err(apus_gpu::vulkan::VulkanError::Loader(_) | apus_gpu::vulkan::VulkanError::NoSuitableDevice)
-                if std::env::var("APUS_REQUIRE_GPU").is_err() =>
-            {
-                eprintln!("skipping Win32 Vulkan window test: no Vulkan 1.3+ device available");
-                return;
-            }
-            Err(err) => panic!("Vulkan 1.3+ with Win32 surface required: {err}"),
-        };
-        let mut target =
-            vk.create_window_target(window.raw_handle(), window.physical_size()).expect("create Vulkan WindowTarget");
-
-        let redraws = Cell::new(0u32);
-        let resizes = Cell::new(0u32);
-        let resize_requested = Cell::new(false);
-
-        let mut handle_event = |wh: &WindowHandle, ev: WindowEvent| -> ControlFlow {
-            match ev {
-                WindowEvent::Resized { physical, .. } | WindowEvent::ScaleFactorChanged { physical, .. } => {
-                    resizes.set(resizes.get() + 1);
-                    target.resize(physical);
-                }
-                WindowEvent::RedrawRequested => {
-                    redraws.set(redraws.get() + 1);
-                    let scale = wh.scale_factor();
-                    let phys = wh.physical_size();
-                    let quads =
-                        [GpuQuad::solid_rect(Rect { x: 16.0, y: 16.0, w: 120.0, h: 64.0 }, [59, 130, 246, 255], 8.0)];
-                    let outcome = vk
-                        .render_window(
-                            &mut target,
-                            &GpuFrame {
-                                clear: [236, 238, 242, 255],
-                                viewport_width: scale.logical_width(phys),
-                                viewport_height: scale.logical_height(phys),
-                                quads: &quads,
-                                atlas: None,
-                            },
-                        )
-                        .expect("render_window");
-                    assert_eq!(outcome, PresentOutcome::Presented);
-                    if resize_requested.replace(false) {
-                        wh.set_client_size(480, 360);
-                    }
-                }
-                WindowEvent::CloseRequested => return ControlFlow::Exit,
-                WindowEvent::PointerMoved { .. }
-                | WindowEvent::PointerButton { .. }
-                | WindowEvent::PointerWheel { .. }
-                | WindowEvent::KeyDown(_)
-                | WindowEvent::TextInput(_)
-                | WindowEvent::ImeComposition { .. }
-                | WindowEvent::TimerTick => {}
-            }
-            ControlFlow::Continue
-        };
-
-        window.request_redraw();
-        window.pump_pending(&mut handle_event);
-        assert!(redraws.get() >= 1, "expected initial redraw");
-
-        let after_initial = redraws.get();
-        std::thread::sleep(Duration::from_millis(100));
-        window.pump_pending(&mut handle_event);
-        assert_eq!(redraws.get(), after_initial, "idle window must not emit extra redraws");
-
-        resize_requested.set(true);
-        window.request_redraw();
-        window.pump_pending(&mut handle_event);
-        window.pump_pending(&mut handle_event);
-        assert!(resizes.get() >= 1, "expected resize event");
-        assert!(redraws.get() > after_initial + 1, "expected redraw after resize");
-
-        let after_resize = redraws.get();
-        std::thread::sleep(Duration::from_millis(100));
-        window.pump_pending(&mut handle_event);
-        assert_eq!(redraws.get(), after_resize, "idle window after resize must not emit extra redraws");
-    }
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowTextW, IsIconic};
 
     #[test]
     fn win32_window_software_present_wakeup_and_idle_zero_frames() {
@@ -1262,12 +1174,6 @@ mod tests {
         assert_eq!(redraws.get(), after_wakeup);
         assert_eq!(redraws.get(), after_initial);
     }
-}
-
-#[cfg(test)]
-mod host_tests {
-    use super::*;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowTextW, IsIconic};
 
     #[test]
     fn system_theme_is_dark_reads_registry_without_panic() {

@@ -17,22 +17,36 @@ export interface StyleObject {
   "max-width"?: string | number | boolean;
   "max-height"?: string | number | boolean;
   padding?: string | number | boolean;
+  "padding-top"?: string | number | boolean;
+  "padding-right"?: string | number | boolean;
+  "padding-bottom"?: string | number | boolean;
+  "padding-left"?: string | number | boolean;
   margin?: string | number | boolean;
+  "margin-top"?: string | number | boolean;
+  "margin-right"?: string | number | boolean;
+  "margin-bottom"?: string | number | boolean;
+  "margin-left"?: string | number | boolean;
   gap?: string | number | boolean;
   background?: string | number | boolean;
   "background-color"?: string | number | boolean;
   color?: string | number | boolean;
   "border-radius"?: string | number | boolean;
   "border-width"?: string | number | boolean;
+  "border-top-width"?: string | number | boolean;
+  "border-right-width"?: string | number | boolean;
+  "border-bottom-width"?: string | number | boolean;
+  "border-left-width"?: string | number | boolean;
   "border-color"?: string | number | boolean;
+  "border-top-color"?: string | number | boolean;
+  "border-right-color"?: string | number | boolean;
+  "border-bottom-color"?: string | number | boolean;
+  "border-left-color"?: string | number | boolean;
   border?: string | number | boolean;
   "border-top"?: string | number | boolean;
   "border-right"?: string | number | boolean;
   "border-bottom"?: string | number | boolean;
   "border-left"?: string | number | boolean;
   "box-shadow"?: string | number | boolean;
-  "hover-background"?: string | number | boolean;
-  "active-background"?: string | number | boolean;
   cursor?: string | number | boolean;
   "user-select"?: string | number | boolean;
   opacity?: string | number | boolean;
@@ -59,34 +73,172 @@ export interface StyleObject {
   outline?: string | number | boolean;
   "outline-width"?: string | number | boolean;
   "outline-color"?: string | number | boolean;
-  disabled?: string | number | boolean;
 }
 
 export type StyleInput = string | StyleObject;
+export type ClassValue = string | false | null | undefined | ClassValue[];
+export type ThemeTokens = Record<string, string>;
+export type ApusChild = number | boolean | null | undefined | string | ApusChild[];
+export type ApusTextChild = string | number | boolean | null | undefined | ApusTextChild[];
 
-export interface PointerEvent {
+export interface BoundingRect {
   x: number;
   y: number;
+  width: number;
+  height: number;
+  scrollY: number;
+  scrollHeight: number;
 }
 
-export interface ViewProps {
-  style?: StyleInput | (() => StyleInput);
-  autoScroll?: boolean;
-  onClick?: () => void;
-  onPointerDown?: (event: PointerEvent) => void;
-  onKeyDown?: (key: string) => void;
+export interface ElementRef {
+  readonly id: number;
+  focus(): void;
+  blur(): void;
+  getBoundingRect(): BoundingRect | null;
 }
 
-export interface ImageProps {
-  src: string | (() => string);
-  style?: StyleInput | (() => StyleInput);
-  onClick?: () => void;
-  onPointerDown?: (event: PointerEvent) => void;
-  onKeyDown?: (key: string) => void;
+export type RefProp = ((el: ElementRef | null) => void) | { current: ElementRef | null };
+
+export interface ApusEvent {
+  readonly type: string;
+  readonly target: number;
+  readonly currentTarget: number;
+  readonly defaultPrevented: boolean;
+  stopPropagation(): void;
+  preventDefault(): void;
 }
 
-export interface TextProps {
+export interface PointerEvent extends ApusEvent {
+  readonly x: number;
+  readonly y: number;
+}
+
+export interface KeyEvent extends ApusEvent {
+  readonly key: string;
+}
+
+export interface ScrollEvent {
+  readonly scrollY: number;
+  readonly scrollHeight: number;
+  readonly viewportHeight: number;
+}
+
+export interface ResizeEvent {
+  readonly width: number;
+  readonly height: number;
+}
+
+export type AnchorPlacement =
+  | "top"
+  | "top-start"
+  | "top-end"
+  | "bottom"
+  | "bottom-start"
+  | "bottom-end"
+  | "left"
+  | "left-start"
+  | "left-end"
+  | "right"
+  | "right-start"
+  | "right-end";
+
+export interface DataAttributes {
+  [key: `data-${string}`]: string | boolean | null | undefined;
+}
+
+export interface AriaAttributes {
+  role?: string;
+  [key: `aria-${string}`]: string | boolean | number | null | undefined;
+}
+
+export interface ViewProps extends DataAttributes, AriaAttributes {
+  ref?: RefProp;
+  class?: ClassValue;
   style?: StyleInput;
+  tokens?: ThemeTokens;
+  disabled?: boolean;
+  focusable?: boolean;
+  trapFocus?: boolean;
+  restoreFocus?: boolean;
+  autoScroll?: boolean;
+  onClick?: (event: PointerEvent) => void;
+  onPointerDown?: (event: PointerEvent) => void;
+  onPointerDownOutside?: (event: PointerEvent) => void;
+  onKeyDown?: (event: KeyEvent) => void;
+  onFocus?: () => void;
+  onBlur?: () => void;
+  onScroll?: (event: ScrollEvent) => void;
+  onResize?: (event: ResizeEvent) => void;
+  children?: ApusChild;
+}
+
+export interface ScrollViewProps extends ViewProps {
+  scrollStick?: "none" | "bottom";
+}
+
+export interface PortalProps extends ViewProps {
+  anchor?: number | ElementRef | null;
+  placement?: AnchorPlacement;
+  offset?: number;
+  flip?: boolean;
+}
+
+export interface ImageProps extends DataAttributes, AriaAttributes {
+  ref?: RefProp;
+  src: string;
+  class?: ClassValue;
+  style?: StyleInput;
+  disabled?: boolean;
+  onClick?: (event: PointerEvent) => void;
+  onPointerDown?: (event: PointerEvent) => void;
+  onKeyDown?: (event: KeyEvent) => void;
+  onResize?: (event: ResizeEvent) => void;
+}
+
+export interface TextProps extends DataAttributes, AriaAttributes {
+  ref?: RefProp;
+  class?: ClassValue;
+  style?: StyleInput;
+  children?: ApusTextChild;
+}
+
+export interface InputProps extends DataAttributes, AriaAttributes {
+  ref?: RefProp;
+  value?: string;
+  placeholder?: string;
+  multiline?: boolean;
+  class?: ClassValue;
+  style?: StyleInput;
+  disabled?: boolean;
+  onInput?: (value: string) => void;
+  onSubmit?: (value: string) => void;
+  onPointerDown?: (event: PointerEvent) => void;
+  onKeyDown?: (event: KeyEvent) => void;
+  onFocus?: () => void;
+  onBlur?: () => void;
+  onResize?: (event: ResizeEvent) => void;
+}
+
+export interface ShowProps {
+  when: unknown;
+  fallback?: ApusChild;
+  class?: ClassValue;
+  style?: StyleInput;
+  children?: ApusChild;
+}
+
+export interface ForProps<T> {
+  each: readonly T[];
+  key?: (item: T, index: number) => string | number;
+  class?: ClassValue;
+  style?: StyleInput;
+  children: (item: Signal<T>, index: Signal<number>) => number;
+}
+
+export interface Context<T> {
+  readonly id: symbol;
+  readonly defaultValue: T;
+  Provider(props: { value: T; children?: ApusChild }): number;
 }
 
 export declare function signal<T>(initial: T): Signal<T>;
@@ -95,38 +247,27 @@ export declare function effect(fn: () => void | (() => void)): () => void;
 export declare function batch<T>(fn: () => T): T;
 export declare function createRoot<T>(fn: (dispose: () => void) => T): T;
 export declare function onCleanup(fn: () => void): void;
+export declare function createContext<T>(defaultValue: T): Context<T>;
+export declare function useContext<T>(ctx: Context<T>): T;
+export declare function defineTheme<T extends ThemeTokens>(tokens: T): T;
+export declare function splitProps<T extends object, K extends readonly (keyof T)[]>(
+  props: T,
+  keys: K
+): [Pick<T, K[number]>, Omit<T, K[number]>];
+export declare function mergeProps<T extends object>(...sources: Array<Partial<T> | undefined>): T;
 export declare function flushOps(): void;
-export declare function view(props?: ViewProps, ...children: Array<number | number[]>): number;
-export declare function text(content: string | number | (() => string | number), props?: TextProps): number;
-export interface ShowProps {
-  when: unknown | (() => unknown);
-  fallback?: number | (() => number);
-  style?: StyleInput;
-  children?: number | (() => number) | Array<number | (() => number)>;
-}
-
-export interface ForProps<T> {
-  each: readonly T[] | (() => readonly T[]);
-  key?: (item: T, index: number) => string | number;
-  style?: StyleInput;
-  children: (item: Signal<T>, index: Signal<number>) => number;
-}
-
-export interface InputProps {
-  value?: string | (() => string);
-  placeholder?: string;
-  multiline?: boolean;
-  style?: StyleInput | (() => StyleInput);
-  onInput?: (value: string) => void;
-  onSubmit?: (value: string) => void;
-  onPointerDown?: (event: PointerEvent) => void;
-  onKeyDown?: (key: string) => void;
-}
-
-export declare function image(props: ImageProps): number;
-export declare function input(props?: InputProps): number;
+export declare function focus(target: number | ElementRef): void;
+export declare function blur(): void;
+export declare function measure(target: number | ElementRef): BoundingRect | null;
+export declare function View(props?: ViewProps): number;
+export declare function ScrollView(props?: ScrollViewProps): number;
+export declare function Portal(props?: PortalProps): number;
+export declare function Text(props?: TextProps): number;
+export declare function Image(props: ImageProps): number;
+export declare function Input(props?: InputProps): number;
 export declare function Show(props: ShowProps): number;
 export declare function For<T>(props: ForProps<T>): number;
+
 export interface SSEEvent {
   event: string;
   data: string;

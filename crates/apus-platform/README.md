@@ -11,7 +11,8 @@
 - Presents software surfaces directly from BGRA pixel buffers (`present_bgra` / `present_bgra_rect`) via `StretchDIBits` without an intermediate RGBA-to-BGRA scratch buffer; partial blits adjust `ySrc = height - (y + h)` for top-down DIBs.
 - Idle renders zero frames: `Window::run` blocks in `GetMessageW` and `WM_PAINT` validates the update region via `BeginPaint`/`EndPaint`. Redraws occur only on OS paint/resize/DPI events, active animation/JS timers, background `WindowWaker::wake()` posts, or explicit `request_redraw()`.
 - `Window::drop` clears `GWLP_USERDATA` before `DestroyWindow` so `wnd_proc` never dereferences freed state.
-- Any `WindowTarget` created from `Window::raw_handle()` must be dropped before `Window` is dropped.
+- Any handle derived from `Window::raw_handle()` is valid only while the `Window` is alive; embed it nowhere that can outlive the window.
+- Win32 IME messages translate to `WindowEvent::ImeComposition`: `WM_IME_COMPOSITION` with `GCS_RESULTSTR` emits `committed: true`, with `GCS_COMPSTR` emits `committed: false`, and `WM_IME_ENDCOMPOSITION` emits an empty non-committed event that clears the composition.
 - `WindowHandle::close` posts `WM_CLOSE`, so it reaches the `CloseRequested` handler exactly like the title-bar button; the message loop exits only when the handler returns `ControlFlow::Exit`.
 - File dialogs are modal and block the calling thread; they must be called on the window's owning thread and return UTF-8 paths (`None` on cancel). Open uses `OFN_FILEMUSTEXIST`; save uses `OFN_OVERWRITEPROMPT` and does not require the target to exist.
 - `system_theme_is_dark` reads `HKCU\...\Themes\Personalize\AppsUseLightTheme`; it returns `false` (light) when the value is missing or unreadable.
@@ -29,5 +30,4 @@
 ```bash
 cargo test -p apus-platform
 cargo clippy -p apus-platform --all-targets -- -D warnings
-cargo check -p apus-platform --features vulkan
 ```

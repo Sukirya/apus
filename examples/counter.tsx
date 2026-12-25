@@ -1,4 +1,4 @@
-import { batch, memo, signal } from "@apus/runtime";
+import { ScrollView, Text, View, batch, memo, signal } from "@apus/runtime";
 
 interface ButtonProps {
   label: string;
@@ -6,14 +6,15 @@ interface ButtonProps {
   onClick: () => void;
 }
 
-function Button(props: ButtonProps) {
+function Button({ label, bg, onClick }: ButtonProps) {
   return (
-    <view
-      style={`padding: 10px 16px; background: ${props.bg}; border-radius: 10px; align-items: center`}
-      onClick={props.onClick}
+    <View
+      class="px-4 py-2.5 rounded-[10px] items-center cursor-pointer"
+      style={{ background: bg }}
+      onClick={onClick}
     >
-      <text style="font-size: 16px; color: #ffffff">{props.label}</text>
-    </view>
+      <Text class="text-base text-white">{label}</Text>
+    </View>
   );
 }
 
@@ -37,30 +38,30 @@ export default function Counter() {
   );
 
   return (
-    <view style="padding: 20px; gap: 14px; background: #0f172a">
-      <view style="flex-direction: row; align-items: center; justify-content: space-between; padding: 12px 16px; background: #1e293b; border-radius: 12px">
-        <text style="font-size: 20px; color: #f8fafc">Apus 原生 UI · Vertical Slice</text>
-        <view style="padding: 6px 12px; background: #10b981; border-radius: 10px">
-          <text style="font-size: 12px; color: #052e16">TSX + Vulkan</text>
-        </view>
-      </view>
+    <View class="p-5 gap-3.5 bg-[#0f172a]">
+      <View class="flex-row items-center justify-between px-4 py-3 bg-[#1e293b] rounded-xl">
+        <Text class="text-xl text-[#f8fafc]">Apus 原生 UI · Vertical Slice</Text>
+        <View class="px-3 py-1.5 bg-[#10b981] rounded-[10px]">
+          <Text class="text-xs text-[#052e16]">TSX + Vulkan</Text>
+        </View>
+      </View>
 
-      <view style="flex-direction: row; gap: 12px">
-        <view style="width: 160px; flex-grow: 1; padding: 14px; gap: 6px; background: #1e293b; border-radius: 12px">
-          <text style="font-size: 12px; color: #94a3b8">Count</text>
-          <text style="font-size: 28px; color: #38bdf8">{count()}</text>
-        </view>
-        <view style="width: 180px; flex-grow: 1; padding: 14px; gap: 6px; background: #1e293b; border-radius: 12px">
-          <text style="font-size: 12px; color: #94a3b8">Doubled</text>
-          <text style="font-size: 28px; color: #a78bfa">{doubled()}</text>
-        </view>
-        <view style="width: 180px; flex-grow: 1; padding: 14px; gap: 6px; background: #1e293b; border-radius: 12px">
-          <text style="font-size: 12px; color: #94a3b8">Status</text>
-          <text style="font-size: 20px; color: #34d399">{status()}</text>
-        </view>
-      </view>
+      <View class="flex-row gap-3">
+        <View class="w-[160px] flex-1 p-3.5 gap-1.5 bg-[#1e293b] rounded-xl">
+          <Text class="text-xs text-[#94a3b8]">Count</Text>
+          <Text class="text-[28px] text-[#38bdf8]">{count()}</Text>
+        </View>
+        <View class="w-[180px] flex-1 p-3.5 gap-1.5 bg-[#1e293b] rounded-xl">
+          <Text class="text-xs text-[#94a3b8]">Doubled</Text>
+          <Text class="text-[28px] text-[#a78bfa]">{doubled()}</Text>
+        </View>
+        <View class="w-[180px] flex-1 p-3.5 gap-1.5 bg-[#1e293b] rounded-xl">
+          <Text class="text-xs text-[#94a3b8]">Status</Text>
+          <Text class="text-xl text-[#34d399]">{status()}</Text>
+        </View>
+      </View>
 
-      <view style="flex-direction: row; gap: 10px; padding: 14px; background: #1e293b; border-radius: 12px">
+      <View class="flex-row gap-2.5 p-3.5 bg-[#1e293b] rounded-xl">
         <Button label="-1" bg="#475569" onClick={() => count.update((n) => n - 1)} />
         <Button label="+1" bg="#2563eb" onClick={() => count.update((n) => n + 1)} />
         <Button
@@ -80,29 +81,26 @@ export default function Counter() {
           bg="#0d9488"
           onClick={() => showOverlay.update((v) => !v)}
         />
-      </view>
+      </View>
 
-      <view style="overflow: scroll; height: 132px; padding: 12px; gap: 8px; background: #1e293b; border-radius: 12px">
+      <ScrollView class="h-[132px] p-3 gap-2 bg-[#1e293b] rounded-xl">
         {LOG_ENTRIES.map((line) => (
-          <view style="padding: 8px 12px; background: #0f172a; border-radius: 8px">
-            <text style="font-size: 14px; color: #cbd5e1">{line}</text>
-          </view>
+          <View class="px-3 py-2 bg-[#0f172a] rounded-lg">
+            <Text class="text-sm text-[#cbd5e1]">{line}</Text>
+          </View>
         ))}
-      </view>
+      </ScrollView>
 
-      <view
-        style={
-          showOverlay()
-            ? "display: flex; position: absolute; top: 76px; right: 28px; width: 290px; padding: 16px; gap: 10px; background: #312e81; border-radius: 14px"
-            : "display: none; position: absolute; top: 76px; right: 28px; width: 290px"
-        }
+      <View
+        class="absolute top-[76px] right-[28px] w-[290px] p-4 gap-2.5 bg-[#312e81] rounded-[14px]"
+        style={showOverlay() ? undefined : { display: "none" }}
       >
-        <text style="font-size: 16px; color: #f8fafc">Overlay Panel</text>
-        <text style="font-size: 14px; color: #c7d2fe">
+        <Text class="text-base text-[#f8fafc]">Overlay Panel</Text>
+        <Text class="text-sm text-[#c7d2fe]">
           Count is {count()} (x2 = {doubled()}).
-        </text>
+        </Text>
         <Button label="Close" bg="#4f46e5" onClick={() => showOverlay.set(false)} />
-      </view>
-    </view>
+      </View>
+    </View>
   );
 }

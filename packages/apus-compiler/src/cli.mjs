@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { basename, dirname, relative, resolve } from "node:path";
-import { compileTsx } from "./compiler.mjs";
+import { bundleTsx } from "./compiler.mjs";
 
 const [, , input, output] = process.argv;
 if (!input) {
@@ -9,15 +9,14 @@ if (!input) {
   process.exit(2);
 }
 
-const source = readFileSync(input, "utf8");
 const t0 = performance.now();
-const { code, map, diagnostics } = compileTsx(source, { filename: input, autoMount: true });
+const { code, map, diagnostics } = bundleTsx(input, { autoMount: true });
 const ms = performance.now() - t0;
 
 if (diagnostics.length > 0) {
   for (const d of diagnostics) {
     const label = typeof d.code === "number" ? `TS${d.code}` : d.code;
-    console.error(`${input}:${d.line}:${d.column} ${label}: ${d.message}`);
+    console.error(`${d.file ?? input}:${d.line}:${d.column} ${label}: ${d.message}`);
   }
   process.exit(1);
 }
@@ -29,7 +28,9 @@ if (output) {
   const mapData = map ? JSON.parse(map) : null;
   if (mapData) {
     mapData.file = basename(outPath);
-    mapData.sources = [relative(dirname(outPath), resolve(input)).replaceAll("\\", "/")];
+    mapData.sources = mapData.sources.map((source) =>
+      relative(dirname(outPath), resolve(dirname(resolve(input)), source)).replaceAll("\\", "/")
+    );
   }
   const outCode = map
     ? code.replace(/^\/\/# sourceMappingURL=.*$/m, `//# sourceMappingURL=${mapName}`)
