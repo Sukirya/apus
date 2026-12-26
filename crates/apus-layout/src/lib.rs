@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use apus_style::{
-    AlignItems, Dimension, Display, FlexDirection, FlexWrap, GridTrack, JustifyContent, Overflow, Position, Style,
+    AlignItems, Dimension, Display, FlexDirection, FlexWrap, GridTrack, JustifyContent, LayoutStyle, Overflow,
+    PaintStyle, Position,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -47,7 +48,8 @@ pub enum LayoutKind {
 pub struct LayoutNode {
     pub id: u32,
     pub kind: LayoutKind,
-    pub style: Style,
+    pub style: LayoutStyle,
+    pub paint: PaintStyle,
     pub text: Option<Arc<str>>,
     pub scroll_y: f32,
     pub children: Vec<LayoutNode>,
@@ -58,7 +60,7 @@ pub struct LayoutTree {
     pub root: LayoutNode,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LayoutBox {
     pub id: u32,
     pub kind: LayoutKind,
@@ -66,12 +68,13 @@ pub struct LayoutBox {
     pub content_height: f32,
     pub clip: Option<Rect>,
     pub clip_radius: f32,
-    pub style: Style,
+    pub style: LayoutStyle,
+    pub paint: PaintStyle,
     pub text: Option<Arc<str>>,
     pub children: Vec<LayoutBox>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FlatNode {
     pub id: u32,
     pub kind: LayoutKind,
@@ -79,17 +82,46 @@ pub struct FlatNode {
     pub content_height: f32,
     pub clip: Option<Rect>,
     pub clip_radius: f32,
-    pub style: Style,
+    pub style: LayoutStyle,
+    pub paint: PaintStyle,
     pub text: Option<Arc<str>>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LayoutResult {
     pub root: LayoutBox,
     pub flat: Vec<FlatNode>,
 }
 
 impl LayoutResult {
+    pub fn relayout_fixed(&mut self, node: &LayoutNode, path: &[usize], span: std::ops::Range<usize>) -> bool {
+        let mut current = &mut self.root;
+        for &slot in path {
+            let Some(child) = current.children.get_mut(slot) else { return false };
+            current = child;
+        }
+        let Some(previous) = self.flat.get_mut(span) else { return false };
+        if current.id != node.id
+            || current.kind != node.kind
+            || current.style != node.style
+            || node.kind != LayoutKind::View
+            || !has_fixed_size(&node.style)
+        {
+            return false;
+        }
+        let clip = current.clip.map(|rect| ClipBounds { rect, radius: current.clip_radius });
+        let next = arrange(node, current.rect, clip, &mut MeasureCache::new());
+        let flat = Self::flatten(&next);
+        if !previous.iter().map(|n| n.id).eq(flat.iter().map(|n| n.id)) {
+            return false;
+        }
+        *current = next;
+        for (old, new) in previous.iter_mut().zip(flat) {
+            *old = new;
+        }
+        true
+    }
+
     fn flatten(root: &LayoutBox) -> Vec<FlatNode> {
         fn walk(b: &LayoutBox, out: &mut Vec<FlatNode>) {
             out.push(FlatNode {
@@ -100,6 +132,7 @@ impl LayoutResult {
                 clip: b.clip,
                 clip_radius: b.clip_radius,
                 style: b.style.clone(),
+                paint: b.paint.clone(),
                 text: b.text.clone(),
             });
             for c in &b.children {
@@ -114,7 +147,7 @@ impl LayoutResult {
 
 pub const DEFAULT_FONT_SIZE: f32 = 14.0;
 
-fn font_size(style: &Style) -> f32 {
+fn font_size(style: &LayoutStyle) -> f32 {
     style.font_size.unwrap_or(DEFAULT_FONT_SIZE)
 }
 
@@ -131,6 +164,10 @@ fn gap_sum(count: usize, gap: f32) -> f32 {
 }
 
 type MeasureCache = HashMap<(usize, u32), (f32, f32)>;
+
+pub fn has_fixed_size(style: &LayoutStyle) -> bool {
+    matches!(style.width, Some(Dimension::Px(_))) && matches!(style.height, Some(Dimension::Px(_)))
+}
 
 pub fn layout(tree: &LayoutTree, viewport_w: f32, viewport_h: f32) -> LayoutResult {
     let root_style = &tree.root.style;
@@ -284,7 +321,7 @@ fn place_grid<'a>(children: &[&'a LayoutNode], ncols: usize, max_rows: usize) ->
 }
 
 fn plan_grid<'a>(
-    style: &Style,
+    style: &LayoutStyle,
     inner_w: f32,
     inner_h: Option<f32>,
     children: &[&'a LayoutNode],
@@ -376,7 +413,7 @@ fn wrap_lines(sizes: &[(f32, f32)], avail: f32, gap: f32) -> Vec<(Vec<usize>, f3
 }
 
 fn grid_intrinsic_size(
-    style: &Style,
+    style: &LayoutStyle,
     children: &[&LayoutNode],
     inner_avail: f32,
     cache: &mut MeasureCache,
@@ -397,7 +434,7 @@ fn grid_intrinsic_size(
 }
 
 fn grid_child_rect(
-    style: &Style,
+    style: &LayoutStyle,
     inner: Rect,
     p: &GridPlacement,
     measured: (f32, f32),
@@ -438,7 +475,7 @@ fn grid_child_rect(
 }
 
 fn arrange_grid(
-    style: &Style,
+    style: &LayoutStyle,
     inner: Rect,
     children: &[&LayoutNode],
     child_clip: Option<ClipBounds>,
@@ -506,7 +543,7 @@ fn measure(node: &LayoutNode, avail_w: f32, cache: &mut MeasureCache) -> (f32, f
     result
 }
 
-fn measure_avail(style: &Style, avail_w: f32) -> (Option<f32>, Option<f32>, f32) {
+fn measure_avail(style: &LayoutStyle, avail_w: f32) -> (Option<f32>, Option<f32>, f32) {
     let explicit_w = resolve_dim(style.width, avail_w);
     let max_w_cap = resolve_dim(style.max_width, avail_w).map(|m| m.min(avail_w)).unwrap_or(avail_w);
     let target_w = explicit_w.map(|w| clamp_axis(w, style.min_width, style.max_width, avail_w)).unwrap_or(max_w_cap);
@@ -514,7 +551,7 @@ fn measure_avail(style: &Style, avail_w: f32) -> (Option<f32>, Option<f32>, f32)
 }
 
 fn clamp_measured(
-    style: &Style,
+    style: &LayoutStyle,
     explicit_w: Option<f32>,
     explicit_h: Option<f32>,
     width: f32,
@@ -526,19 +563,25 @@ fn clamp_measured(
     (w, h)
 }
 
-fn measure_text(node: &LayoutNode, avail_w: f32) -> (f32, f32) {
-    let style = &node.style;
-    let (explicit_w, explicit_h, inner_w) = measure_avail(style, avail_w);
-    let font_style = apus_text::FontStyle {
+pub fn text_font_style(style: &LayoutStyle, truncate: bool) -> apus_text::FontStyle {
+    apus_text::FontStyle {
+        typography: apus_text::Typography::new(style.line_height, style.letter_spacing, truncate),
         family: match style.font_family {
             apus_style::FontFamily::SansSerif => apus_text::FontFamily::SansSerif,
             apus_style::FontFamily::Monospace => apus_text::FontFamily::Monospace,
         },
         weight: match style.font_weight {
             apus_style::FontWeight::Normal => apus_text::FontWeight::Normal,
+            apus_style::FontWeight::Medium => apus_text::FontWeight::Medium,
             apus_style::FontWeight::Bold => apus_text::FontWeight::Bold,
         },
-    };
+    }
+}
+
+fn measure_text(node: &LayoutNode, avail_w: f32) -> (f32, f32) {
+    let style = &node.style;
+    let (explicit_w, explicit_h, inner_w) = measure_avail(style, avail_w);
+    let font_style = text_font_style(style, style.truncate);
     let (measured_w, content_h) =
         apus_text::measure_text_styled(node.text.as_deref().unwrap_or(""), font_size(style), Some(inner_w), font_style);
     let content_w = if explicit_w.is_some() { inner_w } else { measured_w.min(inner_w) };
@@ -555,6 +598,9 @@ fn measure_text(node: &LayoutNode, avail_w: f32) -> (f32, f32) {
 fn measure_view(node: &LayoutNode, avail_w: f32, cache: &mut MeasureCache) -> (f32, f32) {
     let style = &node.style;
     let (explicit_w, explicit_h, inner_avail) = measure_avail(style, avail_w);
+    if has_fixed_size(style) {
+        return clamp_measured(style, explicit_w, explicit_h, 0.0, 0.0, avail_w);
+    }
     let (content_w, content_h) = if style.display == Display::Grid {
         let visible = flow_children(node);
         grid_intrinsic_size(style, &visible, inner_avail, cache)
@@ -571,45 +617,54 @@ fn measure_view(node: &LayoutNode, avail_w: f32, cache: &mut MeasureCache) -> (f
     )
 }
 
-fn measure_flex_content(style: &Style, node: &LayoutNode, inner_avail: f32, cache: &mut MeasureCache) -> (f32, f32) {
-    let sizes: Vec<(f32, f32)> = flow_children(node)
-        .into_iter()
-        .map(|c| {
-            let avail = (inner_avail - c.style.margin.horizontal()).max(0.0);
-            let (w, h) = measure(c, avail, cache);
-            (w + c.style.margin.horizontal(), h + c.style.margin.vertical())
+fn measure_flex_content(
+    style: &LayoutStyle,
+    node: &LayoutNode,
+    inner_avail: f32,
+    cache: &mut MeasureCache,
+) -> (f32, f32) {
+    let flow = flow_children(node);
+    let sizes: Vec<_> = flow
+        .iter()
+        .map(|child| {
+            let margin = child.style.margin;
+            let (w, h) = measure(child, (inner_avail - margin.horizontal()).max(0.0), cache);
+            (w + margin.horizontal(), h + margin.vertical())
         })
         .collect();
-    match style.flex_direction {
-        FlexDirection::Column => column_extent(&sizes, style.gap),
-        FlexDirection::Row if style.flex_wrap == FlexWrap::Wrap => {
-            let mut line_w = 0.0f32;
-            let mut line_h = 0.0f32;
-            let mut max_line_w = 0.0f32;
-            let mut sum_h = 0.0f32;
-            let mut line_count = 0usize;
-            for &(iw, ih) in &sizes {
-                let next_w = if line_w == 0.0 { iw } else { line_w + style.gap + iw };
-                if line_w > 0.0 && next_w > inner_avail {
-                    max_line_w = max_line_w.max(line_w);
-                    sum_h += line_h;
-                    line_count += 1;
-                    line_w = iw;
-                    line_h = ih;
-                } else {
-                    line_w = next_w;
-                    line_h = line_h.max(ih);
-                }
-            }
-            if line_w > 0.0 || line_h > 0.0 {
-                max_line_w = max_line_w.max(line_w);
-                sum_h += line_h;
-                line_count += 1;
-            }
-            (max_line_w, sum_h + gap_sum(line_count, style.gap))
-        }
-        FlexDirection::Row => row_extent(&sizes, style.gap),
+    if style.flex_direction == FlexDirection::Column {
+        return column_extent(&sizes, style.gap);
     }
+    if style.flex_wrap == FlexWrap::Wrap {
+        let lines = wrap_lines(&sizes, inner_avail, style.gap);
+        let width = lines.iter().map(|line| line.1).fold(0.0, f32::max);
+        let height = lines.iter().map(|line| line.2).sum::<f32>() + gap_sum(lines.len(), style.gap);
+        return (width, height);
+    }
+    let (width, height) = row_extent(&sizes, style.gap);
+    if width <= inner_avail {
+        return (width, height);
+    }
+    let shrink_sum: f32 = flow.iter().map(|child| child.style.flex_shrink).sum();
+    let height = flow
+        .iter()
+        .zip(sizes)
+        .map(|(child, (w, h))| {
+            let cs = &child.style;
+            if cs.flex_shrink == 0.0 || cs.height.is_some() {
+                return h;
+            }
+            let main = w - cs.margin.horizontal();
+            let target = shrink_main(main, width - inner_avail, shrink_sum, cs);
+            let target = clamp_axis(target, cs.min_width, cs.max_width, inner_avail);
+            measure(child, target, cache).1 + cs.margin.vertical()
+        })
+        .fold(0.0, f32::max);
+    (width, height)
+}
+
+fn shrink_main(main: f32, deficit: f32, total: f32, style: &LayoutStyle) -> f32 {
+    (main - deficit * style.flex_shrink / total).max(0.0)
 }
 
 fn align_offset(align: AlignItems, free: f32) -> f32 {
@@ -632,7 +687,7 @@ fn split_children(node: &LayoutNode) -> (Vec<&LayoutNode>, Vec<&LayoutNode>) {
     visible_children(node).partition(|c| c.style.position != Position::Absolute)
 }
 
-fn clip_for(style: &Style, parent: Option<ClipBounds>, rect: Rect) -> Option<ClipBounds> {
+fn clip_for(style: &LayoutStyle, parent: Option<ClipBounds>, rect: Rect) -> Option<ClipBounds> {
     match style.overflow {
         Overflow::Visible => parent,
         Overflow::Hidden | Overflow::Scroll => {
@@ -651,7 +706,7 @@ struct FlexItem<'a> {
     margin_main: f32,
 }
 
-fn clamp_cross(column: bool, value: f32, style: &Style, inner_w: f32, inner_h: f32) -> f32 {
+fn clamp_cross(column: bool, value: f32, style: &LayoutStyle, inner_w: f32, inner_h: f32) -> f32 {
     if column {
         clamp_axis(value, style.min_width, style.max_width, inner_w)
     } else {
@@ -659,7 +714,7 @@ fn clamp_cross(column: bool, value: f32, style: &Style, inner_w: f32, inner_h: f
     }
 }
 
-fn clamp_main(column: bool, value: f32, style: &Style, inner_w: f32, inner_h: f32) -> f32 {
+fn clamp_main(column: bool, value: f32, style: &LayoutStyle, inner_w: f32, inner_h: f32) -> f32 {
     if column {
         clamp_axis(value, style.min_height, style.max_height, inner_h)
     } else {
@@ -668,7 +723,7 @@ fn clamp_main(column: bool, value: f32, style: &Style, inner_w: f32, inner_h: f3
 }
 
 fn measure_flex_items<'a>(
-    container: &Style,
+    container: &LayoutStyle,
     flow: &[&'a LayoutNode],
     inner: Rect,
     column: bool,
@@ -688,7 +743,11 @@ fn measure_flex_items<'a>(
         let natural_cross = if column { natural_w } else { natural_h };
         let raw_cross = match explicit_cross {
             Some(v) => v,
-            None if container.align_items == AlignItems::Stretch => (avail_cross - margin_cross).max(0.0),
+            None if container.align_items == AlignItems::Stretch
+                && (column || container.flex_wrap != FlexWrap::Wrap) =>
+            {
+                (avail_cross - margin_cross).max(0.0)
+            }
             None => natural_cross,
         };
         let cross = clamp_cross(column, raw_cross, cs, inner.w, inner.h);
@@ -706,7 +765,7 @@ fn measure_flex_items<'a>(
 }
 
 fn arrange_flex_wrap(
-    style: &Style,
+    style: &LayoutStyle,
     items: &[FlexItem],
     inner: Rect,
     child_clip: Option<ClipBounds>,
@@ -776,9 +835,11 @@ fn arrange_flex(
         if shrink_sum > 0.0 {
             for it in &mut items {
                 let cs = &it.child.style;
-                let delta = -free * cs.flex_shrink / shrink_sum;
-                let shrunk = (it.main - delta).max(0.0);
+                let shrunk = shrink_main(it.main, -free, shrink_sum, cs);
                 it.main = clamp_main(column, shrunk, cs, inner.w, inner.h);
+                if !column && cs.height.is_none() && style.align_items != AlignItems::Stretch {
+                    it.cross = measure(it.child, it.main, cache).1;
+                }
             }
         }
     }
@@ -858,6 +919,7 @@ fn arrange(node: &LayoutNode, rect: Rect, parent_clip: Option<ClipBounds>, cache
         clip: parent_clip.map(|c| c.rect),
         clip_radius: parent_clip.map_or(0.0, |c| c.radius),
         style: style.clone(),
+        paint: node.paint.clone(),
         text: node.text.clone(),
         children: Vec::new(),
     };

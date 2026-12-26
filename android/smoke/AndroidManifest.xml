@@ -1,0 +1,9 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.apus.smoke">
+    <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="35" />
+    <instrumentation android:name="dev.apus.Smoke" android:targetPackage="dev.apus.smoke" />
+    <application android:theme="@android:style/Theme.Material.Light.NoActionBar"
+        android:hardwareAccelerated="false" android:allowBackup="false" android:extractNativeLibs="true">
+        <activity android:name="dev.apus.MainActivity" android:exported="false" android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden|density" />
+    </application>
+</manifest>

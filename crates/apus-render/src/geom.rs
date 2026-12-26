@@ -38,8 +38,7 @@ pub fn blend_opaque_swar(dst: u32, src_rb_a: u32, src_g_a: u32, inv_a: u32) -> u
     #[cfg(not(target_endian = "little"))]
     {
         let mut px = dst.to_ne_bytes();
-        let sr = src_rb_a & 0xFFFF;
-        let sb = src_rb_a >> 16;
+        let (sr, sb) = (src_rb_a & 0xFFFF, src_rb_a >> 16);
         px[0] = div255(sr + px[0] as u32 * inv_a);
         px[1] = div255(src_g_a + px[1] as u32 * inv_a);
         px[2] = div255(sb + px[2] as u32 * inv_a);
@@ -51,8 +50,7 @@ pub fn blend_opaque_swar(dst: u32, src_rb_a: u32, src_g_a: u32, inv_a: u32) -> u
 #[inline(always)]
 pub fn swar_premul(color: Color, a: u32) -> (u32, u32, u32) {
     let rb = (color[0] as u32 | ((color[2] as u32) << 16)) * a;
-    let g = color[1] as u32 * a;
-    (rb, g, 255 - a)
+    (rb, color[1] as u32 * a, 255 - a)
 }
 
 #[inline(always)]
@@ -78,7 +76,7 @@ pub fn blend_u32_any(dst: u32, color: Color, alpha: u8, opaque_dst: bool) -> u32
     if alpha == 255 {
         return pack_color([color[0], color[1], color[2], 255]);
     }
-    if opaque_dst || (dst.to_ne_bytes()[3] == 255) {
+    if opaque_dst || dst.to_ne_bytes()[3] == 255 {
         let (rb, g, inv) = swar_premul(color, alpha as u32);
         return blend_opaque_swar(dst, rb, g, inv);
     }
@@ -99,10 +97,8 @@ pub fn inflate_rect(r: Rect, pad: f32) -> Rect {
 
 #[inline(always)]
 pub fn intersect_rect(a: Rect, b: Rect) -> Rect {
-    let x0 = a.x.max(b.x);
-    let y0 = a.y.max(b.y);
-    let x1 = a.right().min(b.right());
-    let y1 = a.bottom().min(b.bottom());
+    let (x0, y0) = (a.x.max(b.x), a.y.max(b.y));
+    let (x1, y1) = (a.right().min(b.right()), a.bottom().min(b.bottom()));
     Rect { x: x0, y: y0, w: (x1 - x0).max(0.0), h: (y1 - y0).max(0.0) }
 }
 
@@ -120,11 +116,9 @@ pub fn union_rect(a: Option<Rect>, b: Rect) -> Option<Rect> {
     }
     Some(match a {
         None => b,
-        Some(prev) => {
-            let x0 = prev.x.min(b.x);
-            let y0 = prev.y.min(b.y);
-            let x1 = prev.right().max(b.right());
-            let y1 = prev.bottom().max(b.bottom());
+        Some(p) => {
+            let (x0, y0) = (p.x.min(b.x), p.y.min(b.y));
+            let (x1, y1) = (p.right().max(b.right()), p.bottom().max(b.bottom()));
             Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
         }
     })
@@ -144,8 +138,7 @@ impl BoxGeom {
 
     #[inline]
     pub fn new(rect: Rect, radius: f32) -> Self {
-        let hx = rect.w * 0.5;
-        let hy = rect.h * 0.5;
+        let (hx, hy) = (rect.w * 0.5, rect.h * 0.5);
         Self { cx: rect.x + hx, cy: rect.y + hy, hx, hy, r: radius.max(0.0).min(hx).min(hy) }
     }
 
@@ -176,8 +169,7 @@ impl BoxGeom {
 
     #[inline(always)]
     pub fn corner_coverage(self, px: f32, py: f32) -> f32 {
-        let qx = (px - self.cx).abs() - (self.hx - self.r);
-        let qy = (py - self.cy).abs() - (self.hy - self.r);
+        let (qx, qy) = ((px - self.cx).abs() - (self.hx - self.r), (py - self.cy).abs() - (self.hy - self.r));
         if qx > 0.0 && qy > 0.0 {
             let d2 = qx * qx + qy * qy;
             let outer = self.r + 0.5;
@@ -192,8 +184,7 @@ impl BoxGeom {
             }
             return (0.5 - (d2.sqrt() - self.r)).clamp(0.0, 1.0);
         }
-        let d = qx.max(qy) - self.r;
-        (0.5 - d).clamp(0.0, 1.0)
+        (0.5 - (qx.max(qy) - self.r)).clamp(0.0, 1.0)
     }
 
     #[inline(always)]
@@ -213,8 +204,7 @@ impl BoxGeom {
     pub fn sdf(self, px: f32, py: f32) -> f32 {
         let qx = (px - self.cx).abs() - (self.hx - self.r);
         let qy = (py - self.cy).abs() - (self.hy - self.r);
-        let qxp = qx.max(0.0);
-        let qyp = qy.max(0.0);
+        let (qxp, qyp) = (qx.max(0.0), qy.max(0.0));
         (qxp * qxp + qyp * qyp).sqrt() + qx.max(qy).min(0.0) - self.r
     }
 }
@@ -253,7 +243,7 @@ impl ClipStack {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = Clip> + '_ {
-        self.inline[..self.len].iter().copied().chain(self.overflow.iter().copied())
+        self.inline[..self.len].iter().chain(&self.overflow).copied()
     }
 
     pub fn combined_rect(&self) -> Option<Rect> {
@@ -264,20 +254,14 @@ impl ClipStack {
 #[inline]
 pub fn clip_step(clips: &mut ClipStack, cmd: &DrawCmd, scale: f32) -> bool {
     match cmd {
-        DrawCmd::PushClip(r) => {
-            clips.push(Clip { rect: scale_rect(*r, scale), radius: 0.0 });
-            true
-        }
+        DrawCmd::PushClip(r) => clips.push(Clip { rect: scale_rect(*r, scale), radius: 0.0 }),
         DrawCmd::PushClipRounded { rect, radius } => {
-            clips.push(Clip { rect: scale_rect(*rect, scale), radius: radius * scale });
-            true
+            clips.push(Clip { rect: scale_rect(*rect, scale), radius: radius * scale })
         }
-        DrawCmd::PopClip => {
-            clips.pop();
-            true
-        }
-        _ => false,
+        DrawCmd::PopClip => clips.pop(),
+        _ => return false,
     }
+    true
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -309,9 +293,6 @@ impl ClipState {
 
     #[inline(always)]
     pub fn coverage(&self, x: i32, y: f32) -> f32 {
-        if self.rounded_len == 0 {
-            return 1.0;
-        }
         let mut cov = 1.0f32;
         for mask in &self.rounded[..self.rounded_len] {
             cov *= mask.coverage(x, y);
@@ -324,15 +305,13 @@ impl ClipState {
 
     #[inline]
     pub fn full_x_range(&self, y: f32) -> (i32, i32) {
-        let mut lo = i32::MIN;
-        let mut hi = i32::MAX;
+        let (mut lo, mut hi) = (i32::MIN, i32::MAX);
         for mask in &self.rounded[..self.rounded_len] {
-            if mask.row_is_flat(y) {
-                continue;
+            if !mask.row_is_flat(y) {
+                let (l, r) = mask.flat_x_range();
+                lo = lo.max((l - 0.5).ceil() as i32);
+                hi = hi.min((r - 0.5).ceil() as i32);
             }
-            let (l, r) = mask.flat_x_range();
-            lo = lo.max((l - 0.5).ceil() as i32);
-            hi = hi.min((r - 0.5).ceil() as i32);
         }
         (lo, hi)
     }

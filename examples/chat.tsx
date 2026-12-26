@@ -1,3 +1,4 @@
+import { Button } from "@apus/base/button";
 import { For, Image, Input, ScrollView, Text, View, copyText, defineTheme, memo, signal, streamSSE } from "@apus/runtime";
 
 interface Message {
@@ -198,6 +199,14 @@ function SessionRow({
   );
 }
 
+function SessionToggle(props: { label: string; onPress: () => void }) {
+  return (
+    <Button class="md:hidden p-2 rounded-lg bg-hover focus-visible:outline-2 focus-visible:outline-accent" onPress={props.onPress}>
+      <Text class="text-xs text-fg">{props.label}</Text>
+    </Button>
+  );
+}
+
 export default function ChatApp() {
   let nextId = 100;
   let streamTimer: number | null = null;
@@ -266,6 +275,7 @@ export default function ChatApp() {
       ],
     },
   ]);
+  const showSessions = signal(false);
   const activeId = signal(1);
   const activeSession = memo<Session>(() => {
     const list = sessions();
@@ -432,6 +442,7 @@ export default function ChatApp() {
   };
 
   const newSession = () => {
+    showSessions.set(false);
     stopStream();
     const id = nextId++;
     sessions.update((list) => [{ id, title: "新对话", time: clock(), messages: [] }, ...list]);
@@ -440,6 +451,7 @@ export default function ChatApp() {
   };
 
   const selectSession = (id: number) => {
+    showSessions.set(false);
     if (id === activeId()) return;
     stopStream();
     activeId.set(id);
@@ -455,12 +467,13 @@ export default function ChatApp() {
 
   return (
     <View tokens={dark() ? DARK : LIGHT} class="flex-row bg-page">
-      <View class="w-[240px] shrink-0 px-2.5 py-3 gap-2.5 bg-sidebar border-r border-r-line">
+      <View data-open={showSessions()} class="hidden data-[open]:flex md:flex w-full md:w-[240px] shrink-0 px-2.5 py-3 gap-2.5 bg-sidebar border-r border-r-line">
         <View class="flex-row items-center gap-[9px] pt-1 px-1.5 pb-2.5">
           <View class="size-6 items-center justify-center bg-accent rounded-[7px]">
             <Image src={ICON_MARK} class="size-[15px]" />
           </View>
-          <Text class="text-sm font-bold text-fg">Apus</Text>
+          <Text class="flex-1 text-sm font-bold text-fg">Apus</Text>
+          <SessionToggle label="返回" onPress={() => showSessions.set(false)} />
         </View>
 
         <View
@@ -487,10 +500,11 @@ export default function ChatApp() {
         <Text class="p-2 text-[11px] text-faint">本地运行 · 无需联网</Text>
       </View>
 
-      <View class="flex-1 flex-col">
-        <View class="shrink-0 flex-row items-center justify-between px-5 py-3 bg-panel border-b border-b-line">
-          <View class="flex-col gap-0.5">
-            <Text class="text-sm font-bold text-fg">{activeSession().title}</Text>
+      <View data-menu={showSessions()} class="flex-1 flex-col data-[menu]:hidden md:flex">
+        <View class="shrink-0 flex-row items-center gap-3 justify-between px-5 py-3 bg-panel border-b border-b-line">
+          <SessionToggle label="会话" onPress={() => showSessions.set(true)} />
+          <View class="flex-1 flex-col gap-0.5">
+            <Text class="text-sm font-bold truncate text-fg">{activeSession().title}</Text>
             <Text class="text-[11px] text-faint">
               {streaming() ? "正在生成回复…" : "本地模型已就绪"}
             </Text>

@@ -181,6 +181,22 @@ struct MappedSubresource {
 }
 
 #[repr(C)]
+struct D3d11Box {
+    left: u32,
+    top: u32,
+    front: u32,
+    right: u32,
+    bottom: u32,
+    back: u32,
+}
+
+impl D3d11Box {
+    fn rows(byte_len: u32) -> Self {
+        Self { left: 0, top: 0, front: 0, right: byte_len, bottom: 1, back: 1 }
+    }
+}
+
+#[repr(C)]
 struct ShadowCb {
     width: u32,
     height: u32,
@@ -244,6 +260,17 @@ type FnD3DCompile = unsafe extern "system" fn(
     *mut *mut c_void,
 ) -> HResult;
 
+macro_rules! com_call {
+    ($obj:expr, $slot:expr, fn($($arg:ty),*) -> $ret:ty $(, $call:expr)*) => {{
+        // SAFETY: `$obj` is a live COM interface, `$slot` is the vtable index of a method with exactly
+        // this signature, and every argument matches that method's parameter contract.
+        unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, $($arg),*) -> $ret = $obj.vfn($slot);
+            f($obj.raw() $(, $call)*)
+        }
+    }};
+}
+
 struct ComPtr(*mut c_void);
 
 // SAFETY: `DirectComputeBackend` is constructed with single-threaded device creation and accessed exclusively via `&mut self`.
@@ -252,6 +279,11 @@ unsafe impl Send for ComPtr {}
 impl ComPtr {
     fn raw(&self) -> *mut c_void {
         self.0
+    }
+
+    unsafe fn vfn<T: Copy>(&self, slot: usize) -> T {
+        // SAFETY: Caller guarantees `self.0` is a live COM interface and `slot` holds a pointer of type `T`.
+        unsafe { std::mem::transmute_copy(&*self.vtbl().add(slot)) }
     }
 
     unsafe fn vtbl(&self) -> *const *const c_void {
@@ -265,7 +297,7 @@ impl Drop for ComPtr {
         if !self.0.is_null() {
             // SAFETY: Slot 2 on every COM interface is `IUnknown::Release`.
             unsafe {
-                let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*self.vtbl().add(2));
+                let release: unsafe extern "system" fn(*mut c_void) -> u32 = self.vfn(2);
                 release(self.0);
             }
         }
@@ -328,17 +360,13 @@ impl DirectComputeBackend {
     pub fn try_new() -> Option<Self> {
         let d3d11_lib = DynLib::load(b"d3d11.dll\0")?;
         let compiler_lib = DynLib::load(b"d3dcompiler_47.dll\0")?;
-        let create_device: FnD3D11CreateDevice =
-            // SAFETY: `D3D11CreateDevice` exported by `d3d11.dll` has the exact Win32 ABI signature.
-            unsafe { std::mem::transmute(d3d11_lib.sym(b"D3D11CreateDevice\0")?) };
-        let compile_fn: FnD3DCompile =
-            // SAFETY: `D3DCompile` exported by `d3dcompiler_47.dll` has the exact Win32 ABI signature.
-            unsafe { std::mem::transmute(compiler_lib.sym(b"D3DCompile\0")?) };
+        // SAFETY: `D3D11CreateDevice` exported by `d3d11.dll` has the exact Win32 ABI signature.
+        let create_device: FnD3D11CreateDevice = unsafe { std::mem::transmute(d3d11_lib.sym(b"D3D11CreateDevice\0")?) };
+        // SAFETY: `D3DCompile` exported by `d3dcompiler_47.dll` has the exact Win32 ABI signature.
+        let compile_fn: FnD3DCompile = unsafe { std::mem::transmute(compiler_lib.sym(b"D3DCompile\0")?) };
 
         let levels = [D3D_FEATURE_LEVEL_11_0];
-        let mut device_ptr: *mut c_void = ptr::null_mut();
-        let mut ctx_ptr: *mut c_void = ptr::null_mut();
-        let mut achieved = 0u32;
+        let (mut device_ptr, mut ctx_ptr, mut achieved) = (ptr::null_mut(), ptr::null_mut(), 0u32);
         // SAFETY: Output pointers are valid stack locals; `levels` has length 1.
         let hr = unsafe {
             create_device(
@@ -387,162 +415,73 @@ impl DirectComputeBackend {
         })
     }
 
-    fn ensure_rw_buf(device: &ComPtr, slot: &mut Option<GpuBuf>, elems: u32) -> Result<(), ComputeError> {
-        let needed = elems.max(64);
-        if slot.as_ref().is_some_and(|b| b.elems >= needed) {
-            return Ok(());
-        }
-        let cap = needed.next_power_of_two();
-        let desc = BufferDesc {
-            byte_width: cap * 4,
-            usage: D3D11_USAGE_DEFAULT,
-            bind_flags: D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
-            cpu_access_flags: 0,
-            misc_flags: D3D11_RESOURCE_MISC_BUFFER_STRUCTURED,
-            structure_byte_stride: 4,
-        };
-        let buf = create_buffer(device, &desc)?;
-        let srv_desc = SrvDesc {
-            format: 0,
-            view_dimension: D3D_SRV_DIMENSION_BUFFER,
-            first_element: 0,
-            num_elements: cap,
-            _pad: [0; 2],
-        };
-        let srv = create_srv(device, &buf, &srv_desc)?;
-        let uav_desc = UavDesc {
-            format: 0,
-            view_dimension: D3D11_UAV_DIMENSION_BUFFER,
-            first_element: 0,
-            num_elements: cap,
-            flags: 0,
-        };
-        let uav = create_uav(device, &buf, &uav_desc)?;
-        *slot = Some(GpuBuf { buf, srv: Some(srv), uav: Some(uav), elems: cap });
-        Ok(())
-    }
-
-    fn ensure_staging(device: &ComPtr, slot: &mut Option<GpuBuf>, elems: u32) -> Result<(), ComputeError> {
-        let needed = elems.max(64);
-        if slot.as_ref().is_some_and(|b| b.elems >= needed) {
-            return Ok(());
-        }
-        let cap = needed.next_power_of_two();
-        let desc = BufferDesc {
-            byte_width: cap * 4,
-            usage: D3D11_USAGE_STAGING,
-            bind_flags: 0,
-            cpu_access_flags: D3D11_CPU_ACCESS_READ,
-            misc_flags: 0,
-            structure_byte_stride: 0,
-        };
-        let buf = create_buffer(device, &desc)?;
-        *slot = Some(GpuBuf { buf, srv: None, uav: None, elems: cap });
-        Ok(())
-    }
-
-    fn update_subresource(&self, dst: &ComPtr, data: *const c_void) {
-        // SAFETY: Slot 48 on `ID3D11DeviceContext` is `UpdateSubresource`; `dst` and `data` match buffer size.
-        unsafe {
-            let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *const c_void, *const c_void, u32, u32) =
-                std::mem::transmute(*self.ctx.vtbl().add(48));
-            f(self.ctx.raw(), dst.raw(), 0, ptr::null(), data, 0, 0);
-        }
-    }
-
-    fn update_buffer_region(&self, dst: &ComPtr, src_bytes: &[u8]) {
-        #[repr(C)]
-        struct D3d11Box {
-            left: u32,
-            top: u32,
-            front: u32,
-            right: u32,
-            bottom: u32,
-            back: u32,
-        }
-        let region = D3d11Box { left: 0, top: 0, front: 0, right: src_bytes.len() as u32, bottom: 1, back: 1 };
-        // SAFETY: Slot 48 on `ID3D11DeviceContext` is `UpdateSubresource`; `region.right == src_bytes.len()`.
-        unsafe {
-            let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *const D3d11Box, *const c_void, u32, u32) =
-                std::mem::transmute(*self.ctx.vtbl().add(48));
-            f(self.ctx.raw(), dst.raw(), 0, &region, src_bytes.as_ptr().cast(), src_bytes.len() as u32, 0);
-        }
+    fn update_subresource(
+        &self,
+        dst: &ComPtr,
+        region: *const D3d11Box,
+        data: *const c_void,
+        row_pitch: u32,
+        depth_pitch: u32,
+    ) {
+        com_call!(
+            self.ctx,
+            48,
+            fn(*mut c_void, u32, *const D3d11Box, *const c_void, u32, u32) -> (),
+            dst.raw(),
+            0,
+            region,
+            data,
+            row_pitch,
+            depth_pitch
+        );
     }
 
     fn dispatch_kernel(&self, cs: &ComPtr, cb: &ComPtr, srv: Option<&ComPtr>, uav: &ComPtr, gx: u32, gy: u32) {
         let null_ptr: *mut c_void = ptr::null_mut();
-        let cb_raw = cb.raw();
-        let uav_raw = uav.raw();
+        let (cb_raw, uav_raw) = (cb.raw(), uav.raw());
         let srv_raw = srv.map_or(ptr::null_mut(), ComPtr::raw);
         let zero = 0u32;
-        // SAFETY: Slots 67 (`CSSetShaderResources`), 68 (`CSSetUnorderedAccessViews`), 69 (`CSSetShader`),
-        // 71 (`CSSetConstantBuffers`), and 41 (`Dispatch`) on `ID3D11DeviceContext`.
-        unsafe {
-            let set_srv: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void) =
-                std::mem::transmute(*self.ctx.vtbl().add(67));
-            let set_uav: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void, *const u32) =
-                std::mem::transmute(*self.ctx.vtbl().add(68));
-            let set_cs: unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) =
-                std::mem::transmute(*self.ctx.vtbl().add(69));
-            let set_cb: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void) =
-                std::mem::transmute(*self.ctx.vtbl().add(71));
-            let dispatch: unsafe extern "system" fn(*mut c_void, u32, u32, u32) =
-                std::mem::transmute(*self.ctx.vtbl().add(41));
-
-            set_cs(self.ctx.raw(), cs.raw(), ptr::null(), 0);
-            set_cb(self.ctx.raw(), 0, 1, &cb_raw);
-            set_srv(self.ctx.raw(), 0, 1, &srv_raw);
-            set_uav(self.ctx.raw(), 0, 1, &uav_raw, &zero);
-            dispatch(self.ctx.raw(), gx, gy, 1);
-            set_uav(self.ctx.raw(), 0, 1, &null_ptr, &zero);
-            set_srv(self.ctx.raw(), 0, 1, &null_ptr);
-        }
+        com_call!(self.ctx, 69, fn(*mut c_void, *const *mut c_void, u32) -> (), cs.raw(), ptr::null(), 0);
+        com_call!(self.ctx, 71, fn(u32, u32, *const *mut c_void) -> (), 0, 1, &cb_raw);
+        com_call!(self.ctx, 67, fn(u32, u32, *const *mut c_void) -> (), 0, 1, &srv_raw);
+        com_call!(self.ctx, 68, fn(u32, u32, *const *mut c_void, *const u32) -> (), 0, 1, &uav_raw, &zero);
+        com_call!(self.ctx, 41, fn(u32, u32, u32) -> (), gx, gy, 1);
+        com_call!(self.ctx, 68, fn(u32, u32, *const *mut c_void, *const u32) -> (), 0, 1, &null_ptr, &zero);
+        com_call!(self.ctx, 67, fn(u32, u32, *const *mut c_void) -> (), 0, 1, &null_ptr);
     }
 
     fn readback_bytes(&self, src: &ComPtr, staging: &ComPtr, out: &mut [u8]) -> Result<(), ComputeError> {
-        #[repr(C)]
-        struct D3d11Box {
-            left: u32,
-            top: u32,
-            front: u32,
-            right: u32,
-            bottom: u32,
-            back: u32,
-        }
-        let region = D3d11Box { left: 0, top: 0, front: 0, right: out.len() as u32, bottom: 1, back: 1 };
+        let region = D3d11Box::rows(out.len() as u32);
         let mut mapped = MappedSubresource { data: ptr::null_mut(), row_pitch: 0, depth_pitch: 0 };
-        // SAFETY: Slots 46 (`CopySubresourceRegion`), 14 (`Map`), 15 (`Unmap`) on `ID3D11DeviceContext`.
-        unsafe {
-            let copy_region: unsafe extern "system" fn(
-                *mut c_void,
-                *mut c_void,
-                u32,
-                u32,
-                u32,
-                u32,
-                *mut c_void,
-                u32,
-                *const D3d11Box,
-            ) = std::mem::transmute(*self.ctx.vtbl().add(46));
-            let map: unsafe extern "system" fn(
-                *mut c_void,
-                *mut c_void,
-                u32,
-                u32,
-                u32,
-                *mut MappedSubresource,
-            ) -> HResult = std::mem::transmute(*self.ctx.vtbl().add(14));
-            let unmap: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) =
-                std::mem::transmute(*self.ctx.vtbl().add(15));
-
-            copy_region(self.ctx.raw(), staging.raw(), 0, 0, 0, 0, src.raw(), 0, &region);
-            let hr = map(self.ctx.raw(), staging.raw(), 0, D3D11_MAP_READ, 0, &mut mapped);
-            if hr < 0 || mapped.data.is_null() {
-                return Err(ComputeError(format!("D3D11 Map failed: 0x{:08x}", hr as u32)));
-            }
-            ptr::copy_nonoverlapping(mapped.data.cast::<u8>(), out.as_mut_ptr(), out.len());
-            unmap(self.ctx.raw(), staging.raw(), 0);
+        com_call!(
+            self.ctx,
+            46,
+            fn(*mut c_void, u32, u32, u32, u32, *mut c_void, u32, *const D3d11Box) -> (),
+            staging.raw(),
+            0,
+            0,
+            0,
+            0,
+            src.raw(),
+            0,
+            &region
+        );
+        let hr = com_call!(
+            self.ctx,
+            14,
+            fn(*mut c_void, u32, u32, u32, *mut MappedSubresource) -> HResult,
+            staging.raw(),
+            0,
+            D3D11_MAP_READ,
+            0,
+            &mut mapped
+        );
+        if hr < 0 || mapped.data.is_null() {
+            return Err(ComputeError(format!("D3D11 Map failed: 0x{:08x}", hr as u32)));
         }
+        // SAFETY: `mapped.data` is a readable staging buffer of `out.len()` bytes while mapped.
+        unsafe { ptr::copy_nonoverlapping(mapped.data.cast::<u8>(), out.as_mut_ptr(), out.len()) };
+        com_call!(self.ctx, 15, fn(*mut c_void, u32) -> (), staging.raw(), 0);
         Ok(())
     }
 }
@@ -559,10 +498,9 @@ impl ComputeBackend for DirectComputeBackend {
         if count == 0 || out_rgba.len() < byte_len {
             return Err(ComputeError("invalid box shadow output buffer".into()));
         }
-        Self::ensure_rw_buf(&self.device, &mut self.buf_a, count)?;
-        Self::ensure_staging(&self.device, &mut self.staging, count)?;
-        let hx = params.rect.w * 0.5;
-        let hy = params.rect.h * 0.5;
+        ensure_rw_buf(&self.device, &mut self.buf_a, count)?;
+        ensure_staging(&self.device, &mut self.staging, count)?;
+        let (hx, hy) = (params.rect.w * 0.5, params.rect.h * 0.5);
         let cb = ShadowCb {
             width: params.width,
             height: params.height,
@@ -575,7 +513,7 @@ impl ComputeBackend for DirectComputeBackend {
             radius: params.radius.max(0.0).min(hx).min(hy),
             _pad: [0.0; 3],
         };
-        self.update_subresource(&self.shadow_cb, (&cb as *const ShadowCb).cast());
+        self.update_subresource(&self.shadow_cb, ptr::null(), (&cb as *const ShadowCb).cast(), 0, 0);
         let dst = self.buf_a.as_ref().unwrap();
         self.dispatch_kernel(
             &self.shadow_cs,
@@ -605,21 +543,20 @@ impl ComputeBackend for DirectComputeBackend {
             out_rgba[..byte_len].copy_from_slice(&src_rgba[..byte_len]);
             return Ok(());
         }
-        Self::ensure_rw_buf(&self.device, &mut self.buf_a, count)?;
-        Self::ensure_rw_buf(&self.device, &mut self.buf_b, count)?;
-        Self::ensure_staging(&self.device, &mut self.staging, count)?;
+        ensure_rw_buf(&self.device, &mut self.buf_a, count)?;
+        ensure_rw_buf(&self.device, &mut self.buf_b, count)?;
+        ensure_staging(&self.device, &mut self.staging, count)?;
 
         let r = radius.min(32);
-        let weights = gaussian_weights(r);
         let mut packed_w = [[0.0f32; 4]; 9];
-        for (i, &w) in weights.iter().enumerate() {
+        for (i, &w) in gaussian_weights(r).iter().enumerate() {
             packed_w[i / 4][i % 4] = w;
         }
         let cb = BlurCb { width, height, radius: r as i32, _pad: 0, weights: packed_w };
-        self.update_subresource(&self.blur_cb, (&cb as *const BlurCb).cast());
-        let buf_a = self.buf_a.as_ref().unwrap();
-        let buf_b = self.buf_b.as_ref().unwrap();
-        self.update_buffer_region(&buf_a.buf, &src_rgba[..byte_len]);
+        self.update_subresource(&self.blur_cb, ptr::null(), (&cb as *const BlurCb).cast(), 0, 0);
+        let (buf_a, buf_b) = (self.buf_a.as_ref().unwrap(), self.buf_b.as_ref().unwrap());
+        let region = D3d11Box::rows(byte_len as u32);
+        self.update_subresource(&buf_a.buf, &region, src_rgba.as_ptr().cast(), byte_len as u32, 0);
 
         let (gx, gy) = (width.div_ceil(16), height.div_ceil(16));
         self.dispatch_kernel(&self.blur_h_cs, &self.blur_cb, buf_a.srv.as_ref(), buf_b.uav.as_ref().unwrap(), gx, gy);
@@ -642,15 +579,15 @@ impl ComputeBackend for DirectComputeBackend {
         if src_count == 0 || dst_count == 0 || src_rgba.len() < src_bytes || out_rgba.len() < dst_bytes {
             return Err(ComputeError("invalid scale buffer".into()));
         }
-        Self::ensure_rw_buf(&self.device, &mut self.buf_a, src_count)?;
-        Self::ensure_rw_buf(&self.device, &mut self.buf_b, dst_count)?;
-        Self::ensure_staging(&self.device, &mut self.staging, dst_count)?;
+        ensure_rw_buf(&self.device, &mut self.buf_a, src_count)?;
+        ensure_rw_buf(&self.device, &mut self.buf_b, dst_count)?;
+        ensure_staging(&self.device, &mut self.staging, dst_count)?;
 
         let cb = ScaleCb { src_w, src_h, dst_w, dst_h };
-        self.update_subresource(&self.scale_cb, (&cb as *const ScaleCb).cast());
-        let buf_a = self.buf_a.as_ref().unwrap();
-        let buf_b = self.buf_b.as_ref().unwrap();
-        self.update_buffer_region(&buf_a.buf, &src_rgba[..src_bytes]);
+        self.update_subresource(&self.scale_cb, ptr::null(), (&cb as *const ScaleCb).cast(), 0, 0);
+        let (buf_a, buf_b) = (self.buf_a.as_ref().unwrap(), self.buf_b.as_ref().unwrap());
+        let region = D3d11Box::rows(src_bytes as u32);
+        self.update_subresource(&buf_a.buf, &region, src_rgba.as_ptr().cast(), src_bytes as u32, 0);
         self.dispatch_kernel(
             &self.scale_cs,
             &self.scale_cb,
@@ -663,9 +600,63 @@ impl ComputeBackend for DirectComputeBackend {
     }
 }
 
+fn grow_cap(slot: &Option<GpuBuf>, elems: u32) -> Option<u32> {
+    let needed = elems.max(64);
+    (!slot.as_ref().is_some_and(|b| b.elems >= needed)).then(|| needed.next_power_of_two())
+}
+
+fn ensure_rw_buf(device: &ComPtr, slot: &mut Option<GpuBuf>, elems: u32) -> Result<(), ComputeError> {
+    let Some(cap) = grow_cap(slot, elems) else {
+        return Ok(());
+    };
+    let desc = BufferDesc {
+        byte_width: cap * 4,
+        usage: D3D11_USAGE_DEFAULT,
+        bind_flags: D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
+        cpu_access_flags: 0,
+        misc_flags: D3D11_RESOURCE_MISC_BUFFER_STRUCTURED,
+        structure_byte_stride: 4,
+    };
+    let buf = create_buffer(device, &desc)?;
+    let srv_desc = SrvDesc {
+        format: 0,
+        view_dimension: D3D_SRV_DIMENSION_BUFFER,
+        first_element: 0,
+        num_elements: cap,
+        _pad: [0; 2],
+    };
+    let srv = create_srv(device, &buf, &srv_desc)?;
+    let uav_desc = UavDesc {
+        format: 0,
+        view_dimension: D3D11_UAV_DIMENSION_BUFFER,
+        first_element: 0,
+        num_elements: cap,
+        flags: 0,
+    };
+    let uav = create_uav(device, &buf, &uav_desc)?;
+    *slot = Some(GpuBuf { buf, srv: Some(srv), uav: Some(uav), elems: cap });
+    Ok(())
+}
+
+fn ensure_staging(device: &ComPtr, slot: &mut Option<GpuBuf>, elems: u32) -> Result<(), ComputeError> {
+    let Some(cap) = grow_cap(slot, elems) else {
+        return Ok(());
+    };
+    let desc = BufferDesc {
+        byte_width: cap * 4,
+        usage: D3D11_USAGE_STAGING,
+        bind_flags: 0,
+        cpu_access_flags: D3D11_CPU_ACCESS_READ,
+        misc_flags: 0,
+        structure_byte_stride: 0,
+    };
+    let buf = create_buffer(device, &desc)?;
+    *slot = Some(GpuBuf { buf, srv: None, uav: None, elems: cap });
+    Ok(())
+}
+
 fn compile_cs(device: &ComPtr, compile_fn: FnD3DCompile, entry: &[u8]) -> Result<ComPtr, ComputeError> {
-    let mut blob_ptr: *mut c_void = ptr::null_mut();
-    let mut err_ptr: *mut c_void = ptr::null_mut();
+    let (mut blob_ptr, mut err_ptr): (*mut c_void, *mut c_void) = (ptr::null_mut(), ptr::null_mut());
     // SAFETY: `HLSL_KERNELS` is valid UTF-8 HLSL source and `entry`/`cs_5_0` are NUL-terminated ASCII strings.
     let hr = unsafe {
         compile_fn(
@@ -688,23 +679,21 @@ fn compile_cs(device: &ComPtr, compile_fn: FnD3DCompile, entry: &[u8]) -> Result
     }
     let blob = ComPtr(blob_ptr);
     // SAFETY: Slots 3 (`GetBufferPointer`) and 4 (`GetBufferSize`) on `ID3DBlob`, slot 18 (`CreateComputeShader`) on `ID3D11Device`.
-    unsafe {
-        let get_ptr: unsafe extern "system" fn(*mut c_void) -> *const c_void = std::mem::transmute(*blob.vtbl().add(3));
-        let get_size: unsafe extern "system" fn(*mut c_void) -> usize = std::mem::transmute(*blob.vtbl().add(4));
-        let create_cs: unsafe extern "system" fn(
-            *mut c_void,
-            *const c_void,
-            usize,
-            *mut c_void,
-            *mut *mut c_void,
-        ) -> HResult = std::mem::transmute(*device.vtbl().add(18));
-        let mut cs_ptr: *mut c_void = ptr::null_mut();
-        let hr = create_cs(device.raw(), get_ptr(blob.raw()), get_size(blob.raw()), ptr::null_mut(), &mut cs_ptr);
-        if hr < 0 || cs_ptr.is_null() {
-            return Err(ComputeError(format!("CreateComputeShader failed: 0x{:08x}", hr as u32)));
-        }
-        Ok(ComPtr(cs_ptr))
+    let (code_ptr, code_size) = (com_call!(blob, 3, fn() -> *const c_void), com_call!(blob, 4, fn() -> usize));
+    let mut cs_ptr: *mut c_void = ptr::null_mut();
+    let hr = com_call!(
+        device,
+        18,
+        fn(*const c_void, usize, *mut c_void, *mut *mut c_void) -> HResult,
+        code_ptr,
+        code_size,
+        ptr::null_mut(),
+        &mut cs_ptr
+    );
+    if hr < 0 || cs_ptr.is_null() {
+        return Err(ComputeError(format!("CreateComputeShader failed: 0x{:08x}", hr as u32)));
     }
+    Ok(ComPtr(cs_ptr))
 }
 
 fn create_cb(device: &ComPtr, byte_width: u32) -> Result<ComPtr, ComputeError> {
@@ -722,12 +711,14 @@ fn create_cb(device: &ComPtr, byte_width: u32) -> Result<ComPtr, ComputeError> {
 
 fn create_buffer(device: &ComPtr, desc: &BufferDesc) -> Result<ComPtr, ComputeError> {
     let mut ptr_out: *mut c_void = ptr::null_mut();
-    // SAFETY: Slot 3 on `ID3D11Device` is `CreateBuffer`.
-    let hr = unsafe {
-        let f: unsafe extern "system" fn(*mut c_void, *const BufferDesc, *const c_void, *mut *mut c_void) -> HResult =
-            std::mem::transmute(*device.vtbl().add(3));
-        f(device.raw(), desc, ptr::null(), &mut ptr_out)
-    };
+    let hr = com_call!(
+        device,
+        3,
+        fn(*const BufferDesc, *const c_void, *mut *mut c_void) -> HResult,
+        desc,
+        ptr::null(),
+        &mut ptr_out
+    );
     if hr < 0 || ptr_out.is_null() {
         return Err(ComputeError(format!("CreateBuffer failed: 0x{:08x}", hr as u32)));
     }
@@ -736,28 +727,33 @@ fn create_buffer(device: &ComPtr, desc: &BufferDesc) -> Result<ComPtr, ComputeEr
 
 fn create_srv(device: &ComPtr, buf: &ComPtr, desc: &SrvDesc) -> Result<ComPtr, ComputeError> {
     let mut ptr_out: *mut c_void = ptr::null_mut();
-    // SAFETY: Slot 7 on `ID3D11Device` is `CreateShaderResourceView`.
-    let hr = unsafe {
-        let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const SrvDesc, *mut *mut c_void) -> HResult =
-            std::mem::transmute(*device.vtbl().add(7));
-        f(device.raw(), buf.raw(), desc, &mut ptr_out)
-    };
-    if hr < 0 || ptr_out.is_null() {
-        return Err(ComputeError(format!("CreateShaderResourceView failed: 0x{:08x}", hr as u32)));
-    }
-    Ok(ComPtr(ptr_out))
+    let hr = com_call!(
+        device,
+        7,
+        fn(*mut c_void, *const SrvDesc, *mut *mut c_void) -> HResult,
+        buf.raw(),
+        desc,
+        &mut ptr_out
+    );
+    view_result(hr, ptr_out, "CreateShaderResourceView")
 }
 
 fn create_uav(device: &ComPtr, buf: &ComPtr, desc: &UavDesc) -> Result<ComPtr, ComputeError> {
     let mut ptr_out: *mut c_void = ptr::null_mut();
-    // SAFETY: Slot 8 on `ID3D11Device` is `CreateUnorderedAccessView`.
-    let hr = unsafe {
-        let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const UavDesc, *mut *mut c_void) -> HResult =
-            std::mem::transmute(*device.vtbl().add(8));
-        f(device.raw(), buf.raw(), desc, &mut ptr_out)
-    };
+    let hr = com_call!(
+        device,
+        8,
+        fn(*mut c_void, *const UavDesc, *mut *mut c_void) -> HResult,
+        buf.raw(),
+        desc,
+        &mut ptr_out
+    );
+    view_result(hr, ptr_out, "CreateUnorderedAccessView")
+}
+
+fn view_result(hr: HResult, ptr_out: *mut c_void, name: &str) -> Result<ComPtr, ComputeError> {
     if hr < 0 || ptr_out.is_null() {
-        return Err(ComputeError(format!("CreateUnorderedAccessView failed: 0x{:08x}", hr as u32)));
+        return Err(ComputeError(format!("{name} failed: 0x{:08x}", hr as u32)));
     }
     Ok(ComPtr(ptr_out))
 }
@@ -768,7 +764,7 @@ mod tests {
     use crate::effects::{cpu_box_shadow, cpu_gaussian_blur, cpu_scale_bilinear};
 
     fn max_channel_diff(a: &[u8], b: &[u8]) -> u8 {
-        a.iter().zip(b.iter()).map(|(&x, &y)| x.abs_diff(y)).max().unwrap_or(0)
+        a.iter().zip(b).map(|(&x, &y)| x.abs_diff(y)).max().unwrap_or(0)
     }
 
     #[test]
@@ -776,8 +772,8 @@ mod tests {
         let Some(mut gpu) = DirectComputeBackend::try_new() else {
             return;
         };
-
         let (w, h) = (96u32, 72u32);
+        let n = (w * h * 4) as usize;
         let params = ShadowParams {
             width: w,
             height: h,
@@ -786,31 +782,27 @@ mod tests {
             blur: 12.0,
             color: [15, 23, 42, 180],
         };
-        let mut cpu_shadow = vec![0u8; (w * h * 4) as usize];
-        let mut gpu_shadow = vec![0u8; (w * h * 4) as usize];
+        let (mut cpu_shadow, mut gpu_shadow) = (vec![0u8; n], vec![0u8; n]);
         cpu_box_shadow(params, &mut cpu_shadow);
         gpu.render_box_shadow(params, &mut gpu_shadow).unwrap();
         assert!(max_channel_diff(&cpu_shadow, &gpu_shadow) <= 1, "box shadow parity exceeded 1 LSB");
 
-        let mut src = vec![0u8; (w * h * 4) as usize];
-        for y in 0..h as usize {
-            for x in 0..w as usize {
-                let i = (y * w as usize + x) * 4;
-                src[i] = ((x * 5) % 256) as u8;
-                src[i + 1] = ((y * 7) % 256) as u8;
-                src[i + 2] = (((x + y) * 3) % 256) as u8;
-                src[i + 3] = 255;
-            }
-        }
-        let mut cpu_blur = vec![0u8; src.len()];
-        let mut gpu_blur = vec![0u8; src.len()];
+        let src: Vec<u8> = (0..n)
+            .map(|i| match i % 4 {
+                0 => (((i / 4) % w as usize * 5) % 256) as u8,
+                1 => (((i / 4) / w as usize * 7) % 256) as u8,
+                2 => ((((i / 4) % w as usize + (i / 4) / w as usize) * 3) % 256) as u8,
+                _ => 255,
+            })
+            .collect();
+        let (mut cpu_blur, mut gpu_blur) = (vec![0u8; n], vec![0u8; n]);
         cpu_gaussian_blur(w, h, 8, &src, &mut cpu_blur);
         gpu.gaussian_blur(w, h, 8, &src, &mut gpu_blur).unwrap();
         assert!(max_channel_diff(&cpu_blur, &gpu_blur) <= 1, "gaussian blur parity exceeded 1 LSB");
 
         let (dw, dh) = (144u32, 108u32);
-        let mut cpu_scaled = vec![0u8; (dw * dh * 4) as usize];
-        let mut gpu_scaled = vec![0u8; (dw * dh * 4) as usize];
+        let dn = (dw * dh * 4) as usize;
+        let (mut cpu_scaled, mut gpu_scaled) = (vec![0u8; dn], vec![0u8; dn]);
         cpu_scale_bilinear(w, h, dw, dh, &src, &mut cpu_scaled);
         gpu.scale_bilinear(w, h, dw, dh, &src, &mut gpu_scaled).unwrap();
         assert!(max_channel_diff(&cpu_scaled, &gpu_scaled) <= 1, "bilinear scale parity exceeded 1 LSB");

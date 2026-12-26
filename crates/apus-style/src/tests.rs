@@ -65,9 +65,9 @@ fn sets_supported_properties_and_rejects_unknown() {
     s.set("gap", "12px").unwrap();
     s.set("padding", "8px 16px").unwrap();
     s.set("background", "#ffffff").unwrap();
-    assert_eq!(s.flex_direction, FlexDirection::Row);
-    assert_eq!(s.gap, 12.0);
-    assert_eq!(s.padding, Edges { top: 8.0, right: 16.0, bottom: 8.0, left: 16.0 });
+    assert_eq!(s.layout.flex_direction, FlexDirection::Row);
+    assert_eq!(s.layout.gap, 12.0);
+    assert_eq!(s.layout.padding, Edges { top: 8.0, right: 16.0, bottom: 8.0, left: 16.0 });
     assert_eq!(s.background, Some(Color { r: 255, g: 255, b: 255, a: 255 }));
     let e = s.set("not-a-property", "1px").unwrap_err();
     assert_eq!(e.property, "not-a-property");
@@ -76,14 +76,14 @@ fn sets_supported_properties_and_rejects_unknown() {
 #[test]
 fn parses_overlay_outline_and_per_side_edges() {
     let mut s = Style::default();
-    assert_eq!(s.z_index, 0);
+    assert_eq!(s.layout.z_index, 0);
     assert_eq!(s.outline_width, 0.0);
     assert_eq!(s.outline_color, None);
 
     s.set("z-index", "7").unwrap();
-    assert_eq!(s.z_index, 7);
+    assert_eq!(s.layout.z_index, 7);
     s.set("z-index", "-3").unwrap();
-    assert_eq!(s.z_index, -3);
+    assert_eq!(s.layout.z_index, -3);
 
     s.set("outline", "2px solid #ff8800").unwrap();
     assert_eq!(s.outline_width, 2.0);
@@ -101,9 +101,9 @@ fn parses_overlay_outline_and_per_side_edges() {
 
     s.set("padding-top", "4px").unwrap();
     s.set("padding-left", "12px").unwrap();
-    assert_eq!(s.padding, Edges { top: 4.0, right: 0.0, bottom: 0.0, left: 12.0 });
+    assert_eq!(s.layout.padding, Edges { top: 4.0, right: 0.0, bottom: 0.0, left: 12.0 });
     s.set("margin-bottom", "6px").unwrap();
-    assert_eq!(s.margin.bottom, 6.0);
+    assert_eq!(s.layout.margin.bottom, 6.0);
     s.set("border-left-width", "2px").unwrap();
     s.set("border-left-color", "transparent").unwrap();
     assert_eq!(s.borders.left, BorderEdge { width: 2.0, color: Some(Color::TRANSPARENT) });
@@ -132,7 +132,7 @@ fn rejects_invalid_overlay_and_outline_values() {
         assert_eq!(e.property, property, "value `{value}`");
         assert!(!e.message.is_empty(), "value `{value}`");
     }
-    assert_eq!(s.z_index, 0);
+    assert_eq!(s.layout.z_index, 0);
     assert_eq!(s.outline_width, 0.0);
     assert_eq!(s.outline_color, None);
 }
@@ -140,24 +140,24 @@ fn rejects_invalid_overlay_and_outline_values() {
 #[test]
 fn parses_grid_tracks_and_spans() {
     let mut s = Style::default();
-    assert_eq!(s.display, Display::Flex);
-    assert!(s.grid_template_columns.is_empty());
-    assert!(s.grid_template_rows.is_empty());
-    assert_eq!((s.grid_column_span, s.grid_row_span), (1, 1));
+    assert_eq!(s.layout.display, Display::Flex);
+    assert!(s.layout.grid_template_columns.is_empty());
+    assert!(s.layout.grid_template_rows.is_empty());
+    assert_eq!((s.layout.grid_column_span, s.layout.grid_row_span), (1, 1));
 
     s.set("display", "grid").unwrap();
-    assert_eq!(s.display, Display::Grid);
+    assert_eq!(s.layout.display, Display::Grid);
     s.set("grid-template-columns", "100px 25% 1fr 2fr auto").unwrap();
     assert_eq!(
-        s.grid_template_columns,
+        s.layout.grid_template_columns,
         vec![GridTrack::Px(100.0), GridTrack::Percent(25.0), GridTrack::Fr(1.0), GridTrack::Fr(2.0), GridTrack::Auto,]
     );
     s.set("grid-template-rows", "0 40px").unwrap();
-    assert_eq!(s.grid_template_rows, vec![GridTrack::Px(0.0), GridTrack::Px(40.0)]);
+    assert_eq!(s.layout.grid_template_rows, vec![GridTrack::Px(0.0), GridTrack::Px(40.0)]);
     s.set("grid-column", "span 2").unwrap();
-    assert_eq!((s.grid_column_span, s.grid_row_span), (2, 1));
+    assert_eq!((s.layout.grid_column_span, s.layout.grid_row_span), (2, 1));
     s.set("grid-row", "span 3").unwrap();
-    assert_eq!((s.grid_column_span, s.grid_row_span), (2, 3));
+    assert_eq!((s.layout.grid_column_span, s.layout.grid_row_span), (2, 3));
 }
 
 #[test]
@@ -184,7 +184,7 @@ fn rejects_invalid_grid_values_with_structured_errors() {
         assert_eq!(e.property, property, "value `{value}`");
         assert!(!e.message.is_empty(), "value `{value}`");
     }
-    assert!(s.grid_template_columns.is_empty());
-    assert!(s.grid_template_rows.is_empty());
-    assert_eq!(s.display, Display::Flex);
+    assert!(s.layout.grid_template_columns.is_empty());
+    assert!(s.layout.grid_template_rows.is_empty());
+    assert_eq!(s.layout.display, Display::Flex);
 }

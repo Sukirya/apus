@@ -97,7 +97,7 @@ export default function Counter() {
       >
         <Text class="text-base text-[#f8fafc]">Overlay Panel</Text>
         <Text class="text-sm text-[#c7d2fe]">
-          Count is {count()} (x2 = {doubled()}).
+          Count is {count()} (x2 = {doubled()} ).
         </Text>
         <Button label="Close" bg="#4f46e5" onClick={() => showOverlay.set(false)} />
       </View>

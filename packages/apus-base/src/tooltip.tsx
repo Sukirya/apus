@@ -7,7 +7,7 @@ import type {
   PointerEvent,
   ViewProps,
 } from "@apus/runtime";
-import { mergeRef } from "./utils";
+import { disabledState, mergeRef, pressHandlers } from "./utils";
 
 let nextTooltipId = 0;
 
@@ -37,6 +37,8 @@ export function Tooltip({
   disabled = false,
   onClick,
   onKeyDown,
+  onPointerEnter,
+  onPointerLeave,
   onFocus,
   onBlur,
   children,
@@ -44,6 +46,7 @@ export function Tooltip({
   ...rest
 }: TooltipProps) {
   const open = signal(false);
+  let focused = false;
   const anchor = signal<ElementRef | null>(null);
   const tooltipId = `apus-tooltip-${++nextTooltipId}`;
   const toggle = () => {
@@ -53,39 +56,34 @@ export function Tooltip({
     <View
       {...rest}
       ref={mergeRef((handle) => anchor.set(handle), ref)}
-      focusable={!disabled}
-      disabled={disabled}
       aria-describedby={open() ? tooltipId : undefined}
-      aria-disabled={disabled ? "true" : undefined}
       data-state={open() ? "open" : "closed"}
-      data-disabled={disabled ? "" : undefined}
+      {...disabledState(() => disabled)}
       onPointerDownOutside={() => open.set(false)}
+      onPointerEnter={(event) => {
+        if (!disabled) open.set(true);
+        onPointerEnter?.(event);
+      }}
+      onPointerLeave={(event) => {
+        if (!focused) open.set(false);
+        onPointerLeave?.(event);
+      }}
       onFocus={() => {
+        focused = true;
         if (!disabled) open.set(true);
         onFocus?.();
       }}
       onBlur={() => {
+        focused = false;
         open.set(false);
         onBlur?.();
       }}
-      onClick={(event) => {
-        if (disabled) {
-          event.preventDefault();
-          return;
-        }
-        toggle();
-        onClick?.(event);
-      }}
-      onKeyDown={(event) => {
-        if (event.key === "enter" || event.key === "space" || event.key === " ") {
-          event.preventDefault();
-          toggle();
-        } else if (event.key === "escape") {
+      {...pressHandlers(() => disabled, toggle, onClick, onKeyDown, (event) => {
+        if (event.key === "escape") {
           event.preventDefault();
           open.set(false);
         }
-        onKeyDown?.(event);
-      }}
+      })}
     >
       {children}
       <Show when={open()}>

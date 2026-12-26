@@ -105,92 +105,50 @@ impl GridTrack {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FlexDirection {
-    Row,
-    Column,
+macro_rules! keywords {
+    ($name:ident { $($variant:ident => $pattern:pat),+ }) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum $name { $($variant),+ }
+
+        impl $name {
+            fn parse(property: &str, value: &str) -> Result<Self, StyleError> {
+                match value {
+                    $($pattern => Ok(Self::$variant),)+
+                    _ => Err(unsupported(property, value)),
+                }
+            }
+        }
+    };
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FlexWrap {
-    NoWrap,
-    Wrap,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AlignItems {
-    Start,
-    Center,
-    End,
-    Stretch,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum JustifyContent {
-    Start,
-    Center,
-    End,
-    SpaceBetween,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TextAlign {
-    Start,
-    Center,
-    End,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Position {
-    Relative,
-    Absolute,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Overflow {
-    Visible,
-    Hidden,
-    Scroll,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Cursor {
-    Auto,
-    Default,
-    Pointer,
-    Text,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UserSelect {
-    None,
-    Text,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FontFamily {
-    SansSerif,
-    Monospace,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FontWeight {
-    Normal,
-    Bold,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ObjectFit {
-    Cover,
-    Contain,
-    Fill,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScrollStick {
-    None,
-    Bottom,
-}
+keywords! { Display { Flex => "flex", Grid => "grid", None => "none" } }
+keywords! { FlexDirection { Row => "row", Column => "column" } }
+keywords! { FlexWrap { NoWrap => "nowrap", Wrap => "wrap" } }
+keywords! { AlignItems {
+    Start => "flex-start" | "start",
+    Center => "center",
+    End => "flex-end" | "end",
+    Stretch => "stretch"
+} }
+keywords! { JustifyContent {
+    Start => "flex-start" | "start",
+    Center => "center",
+    End => "flex-end" | "end",
+    SpaceBetween => "space-between"
+} }
+keywords! { FontStyle { Normal => "normal", Italic => "italic" | "oblique" } }
+keywords! { TextAlign { Start => "left" | "start", Center => "center", End => "right" | "end" } }
+keywords! { Position { Relative => "relative", Absolute => "absolute" } }
+keywords! { Overflow { Visible => "visible", Hidden => "hidden", Scroll => "scroll" | "auto" } }
+keywords! { Cursor { Auto => "auto", Default => "default", Pointer => "pointer", Text => "text" } }
+keywords! { UserSelect { None => "none", Text => "text" } }
+keywords! { FontFamily {
+    SansSerif => "sans-serif" | "sans" | "system-ui",
+    Monospace => "monospace" | "mono" | "code"
+} }
+keywords! { FontWeight { Normal => "normal" | "400", Medium => "500", Bold => "bold" | "600" | "700" } }
+keywords! { ObjectFit { Cover => "cover", Contain => "contain", Fill => "fill" } }
+keywords! { ScrollStick { None => "none", Bottom => "bottom" } }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransitionEasing {
@@ -260,6 +218,10 @@ pub struct Borders {
 }
 
 impl Borders {
+    fn edges_mut(&mut self) -> impl Iterator<Item = &mut BorderEdge> {
+        [&mut self.top, &mut self.right, &mut self.bottom, &mut self.left].into_iter()
+    }
+
     pub fn uniform(width: f32, color: Option<Color>) -> Self {
         let edge = BorderEdge { width, color };
         Self { top: edge, right: edge, bottom: edge, left: edge }
@@ -278,8 +240,9 @@ impl Borders {
     }
 }
 
+/// Properties consumed by layout: box generation, sizing, flow, overflow clipping, z-order, and text metrics.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Style {
+pub struct LayoutStyle {
     pub display: Display,
     pub flex_direction: FlexDirection,
     pub flex_wrap: FlexWrap,
@@ -298,25 +261,15 @@ pub struct Style {
     pub grid_template_rows: Vec<GridTrack>,
     pub grid_column_span: u32,
     pub grid_row_span: u32,
-    pub background: Option<Color>,
-    pub background_gradient: Option<LinearGradient>,
-    pub color: Option<Color>,
     pub border_radius: f32,
-    pub borders: Borders,
-    pub outline_width: f32,
-    pub outline_color: Option<Color>,
-    pub box_shadow: Option<BoxShadow>,
-    pub opacity: f32,
-    pub cursor: Cursor,
     pub z_index: i32,
-    pub user_select: UserSelect,
     pub font_size: Option<f32>,
+    pub line_height: Option<f32>,
+    pub letter_spacing: f32,
+    pub truncate: bool,
     pub font_family: FontFamily,
     pub font_weight: FontWeight,
-    pub object_fit: ObjectFit,
     pub scroll_stick: ScrollStick,
-    pub text_align: TextAlign,
-    pub transition: Option<TransitionSpec>,
     pub flex_grow: f32,
     pub flex_shrink: f32,
     pub position: Position,
@@ -327,16 +280,43 @@ pub struct Style {
     pub overflow: Overflow,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Display {
-    Flex,
-    Grid,
-    None,
+/// Properties consumed only by painting and interaction feedback.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaintStyle {
+    pub background: Option<Color>,
+    pub background_gradient: Option<LinearGradient>,
+    pub color: Option<Color>,
+    pub borders: Borders,
+    pub outline_width: f32,
+    pub outline_color: Option<Color>,
+    pub caret_color: Option<Color>,
+    pub box_shadow: Option<BoxShadow>,
+    pub opacity: f32,
+    pub cursor: Cursor,
+    pub user_select: UserSelect,
+    pub object_fit: ObjectFit,
+    pub font_style: FontStyle,
+    pub text_align: TextAlign,
+    pub transition: Option<TransitionSpec>,
 }
 
-impl Default for Style {
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Style {
+    pub layout: LayoutStyle,
+    pub paint: PaintStyle,
+}
+
+impl std::ops::Deref for Style {
+    type Target = PaintStyle;
+
+    fn deref(&self) -> &PaintStyle {
+        &self.paint
+    }
+}
+
+impl Default for LayoutStyle {
     fn default() -> Self {
-        Style {
+        LayoutStyle {
             display: Display::Flex,
             flex_direction: FlexDirection::Column,
             flex_wrap: FlexWrap::NoWrap,
@@ -355,25 +335,15 @@ impl Default for Style {
             grid_template_rows: Vec::new(),
             grid_column_span: 1,
             grid_row_span: 1,
-            background: None,
-            background_gradient: None,
-            color: None,
             border_radius: 0.0,
-            borders: Borders::default(),
-            outline_width: 0.0,
-            outline_color: None,
-            box_shadow: None,
-            opacity: 1.0,
-            cursor: Cursor::Auto,
             z_index: 0,
-            user_select: UserSelect::None,
             font_size: None,
+            line_height: None,
+            letter_spacing: 0.0,
+            truncate: false,
             font_family: FontFamily::SansSerif,
             font_weight: FontWeight::Normal,
-            object_fit: ObjectFit::Cover,
             scroll_stick: ScrollStick::None,
-            text_align: TextAlign::Start,
-            transition: None,
             flex_grow: 0.0,
             flex_shrink: 1.0,
             position: Position::Relative,
@@ -386,8 +356,170 @@ impl Default for Style {
     }
 }
 
+impl Default for PaintStyle {
+    fn default() -> Self {
+        PaintStyle {
+            background: None,
+            background_gradient: None,
+            color: None,
+            borders: Borders::default(),
+            outline_width: 0.0,
+            outline_color: None,
+            caret_color: None,
+            box_shadow: None,
+            opacity: 1.0,
+            cursor: Cursor::Auto,
+            user_select: UserSelect::None,
+            object_fit: ObjectFit::Cover,
+            font_style: FontStyle::Normal,
+            text_align: TextAlign::Start,
+            transition: None,
+        }
+    }
+}
+
+macro_rules! style_fields {
+    (|$key:ident, $value:ident| $( $name:literal => $variant:ident($ty:ty) -> $($field:ident).+ = $parse:expr; )+) => {
+        #[derive(Clone, Debug, PartialEq)]
+        pub enum StyleMutation {
+            $($variant($ty),)+
+            Background(Color), BackgroundGradient(LinearGradient),
+            Border(BorderEdge), BorderWidth(f32), BorderColor(Color),
+            Outline { width: f32, color: Option<Color> },
+        }
+
+        impl StyleMutation {
+            pub fn parse($key: &str, input: &str) -> Result<Self, StyleError> {
+                let $value = input.trim();
+                match $key {
+                    $($name => Ok(Self::$variant($parse)),)+
+                    _ => Self::parse_shorthand($key, $value),
+                }
+            }
+
+            pub fn apply(&self, style: &mut Style) {
+                let paint = &mut style.paint;
+                match self {
+                    $(Self::$variant(v) => style.$($field).+ = v.clone().into(),)+
+                    Self::Background(color) => {
+                        paint.background = Some(*color);
+                        paint.background_gradient = None;
+                    }
+                    Self::BackgroundGradient(gradient) => {
+                        paint.background_gradient = Some(*gradient);
+                        paint.background = None;
+                    }
+                    Self::Border(edge) => paint.borders.set_all(*edge),
+                    Self::BorderWidth(width) => paint.borders.edges_mut().for_each(|e| e.width = *width),
+                    Self::BorderColor(color) => paint.borders.edges_mut().for_each(|e| e.color = Some(*color)),
+                    Self::Outline { width, color } => {
+                        paint.outline_width = *width;
+                        paint.outline_color = *color;
+                    }
+                }
+            }
+        }
+    };
+}
+
+style_fields! { |key, value|
+    "display" => Display(Display) -> layout.display = Display::parse(key, value)?;
+    "flex-direction" => FlexDirection(FlexDirection) -> layout.flex_direction = FlexDirection::parse(key, value)?;
+    "flex-wrap" => FlexWrap(FlexWrap) -> layout.flex_wrap = FlexWrap::parse(key, value)?;
+    "align-items" => AlignItems(AlignItems) -> layout.align_items = AlignItems::parse(key, value)?;
+    "justify-content" => JustifyContent(JustifyContent) -> layout.justify_content = JustifyContent::parse(key, value)?;
+    "width" => Width(Dimension) -> layout.width = parse_dim(key, value)?;
+    "height" => Height(Dimension) -> layout.height = parse_dim(key, value)?;
+    "min-width" => MinWidth(Dimension) -> layout.min_width = parse_dim(key, value)?;
+    "min-height" => MinHeight(Dimension) -> layout.min_height = parse_dim(key, value)?;
+    "max-width" => MaxWidth(Dimension) -> layout.max_width = parse_dim(key, value)?;
+    "max-height" => MaxHeight(Dimension) -> layout.max_height = parse_dim(key, value)?;
+    "padding" => Padding(Edges) -> layout.padding = parse_edges(key, value)?;
+    "padding-top" => PaddingTop(f32) -> layout.padding.top = parse_px(key, value)?;
+    "padding-right" => PaddingRight(f32) -> layout.padding.right = parse_px(key, value)?;
+    "padding-bottom" => PaddingBottom(f32) -> layout.padding.bottom = parse_px(key, value)?;
+    "padding-left" => PaddingLeft(f32) -> layout.padding.left = parse_px(key, value)?;
+    "margin" => Margin(Edges) -> layout.margin = parse_edges(key, value)?;
+    "margin-top" => MarginTop(f32) -> layout.margin.top = parse_px(key, value)?;
+    "margin-right" => MarginRight(f32) -> layout.margin.right = parse_px(key, value)?;
+    "margin-bottom" => MarginBottom(f32) -> layout.margin.bottom = parse_px(key, value)?;
+    "margin-left" => MarginLeft(f32) -> layout.margin.left = parse_px(key, value)?;
+    "gap" => Gap(f32) -> layout.gap = parse_px(key, value)?;
+    "grid-template-columns" => GridTemplateColumns(Vec<GridTrack>) -> layout.grid_template_columns = parse_grid_tracks(key, value)?;
+    "grid-template-rows" => GridTemplateRows(Vec<GridTrack>) -> layout.grid_template_rows = parse_grid_tracks(key, value)?;
+    "grid-column" => GridColumnSpan(u32) -> layout.grid_column_span = parse_grid_span(key, value)?;
+    "grid-row" => GridRowSpan(u32) -> layout.grid_row_span = parse_grid_span(key, value)?;
+    "color" => Color(Color) -> paint.color = parse_color(key, value)?;
+    "border-radius" => BorderRadius(f32) -> layout.border_radius = parse_px(key, value)?;
+    "border-top-width" => BorderTopWidth(f32) -> paint.borders.top.width = parse_px(key, value)?.max(0.0);
+    "border-right-width" => BorderRightWidth(f32) -> paint.borders.right.width = parse_px(key, value)?.max(0.0);
+    "border-bottom-width" => BorderBottomWidth(f32) -> paint.borders.bottom.width = parse_px(key, value)?.max(0.0);
+    "border-left-width" => BorderLeftWidth(f32) -> paint.borders.left.width = parse_px(key, value)?.max(0.0);
+    "border-top-color" => BorderTopColor(Color) -> paint.borders.top.color = parse_color(key, value)?;
+    "border-right-color" => BorderRightColor(Color) -> paint.borders.right.color = parse_color(key, value)?;
+    "border-bottom-color" => BorderBottomColor(Color) -> paint.borders.bottom.color = parse_color(key, value)?;
+    "border-left-color" => BorderLeftColor(Color) -> paint.borders.left.color = parse_color(key, value)?;
+    "border-top" => BorderTop(BorderEdge) -> paint.borders.top = parse_border_edge(key, value)?;
+    "border-right" => BorderRight(BorderEdge) -> paint.borders.right = parse_border_edge(key, value)?;
+    "border-bottom" => BorderBottom(BorderEdge) -> paint.borders.bottom = parse_border_edge(key, value)?;
+    "border-left" => BorderLeft(BorderEdge) -> paint.borders.left = parse_border_edge(key, value)?;
+    "box-shadow" => BoxShadow(Option<BoxShadow>) -> paint.box_shadow = match value { "none" => None, _ => Some(parse_box_shadow(key, value)?) };
+    "outline-width" => OutlineWidth(f32) -> paint.outline_width = parse_outline_width(key, value)?;
+    "outline-color" => OutlineColor(Color) -> paint.outline_color = parse_color(key, value)?;
+    "caret-color" => CaretColor(Color) -> paint.caret_color = parse_color(key, value)?;
+    "z-index" => ZIndex(i32) -> layout.z_index = value.parse::<i32>().map_err(|_| err(key, format!("invalid integer `{value}`")))?;
+    "cursor" => Cursor(Cursor) -> paint.cursor = Cursor::parse(key, value)?;
+    "user-select" => UserSelect(UserSelect) -> paint.user_select = UserSelect::parse(key, value)?;
+    "opacity" => Opacity(f32) -> paint.opacity = parse_f32(key, value)?.clamp(0.0, 1.0);
+    "line-height" => LineHeight(f32) -> layout.line_height = parse_text_length(key, value)?;
+    "letter-spacing" => LetterSpacing(f32) -> layout.letter_spacing = parse_text_length(key, value)?;
+    "text-overflow" => TextOverflow(bool) -> layout.truncate = match value {
+        "ellipsis" => true,
+        "clip" => false,
+        _ => return Err(unsupported(key, value)),
+    };
+    "font-size" => FontSize(f32) -> layout.font_size = parse_px(key, value)?;
+    "font-family" => FontFamily(FontFamily) -> layout.font_family = FontFamily::parse(key, value)?;
+    "font-weight" => FontWeight(FontWeight) -> layout.font_weight = FontWeight::parse(key, value)?;
+    "object-fit" => ObjectFit(ObjectFit) -> paint.object_fit = ObjectFit::parse(key, value)?;
+    "scroll-stick" => ScrollStick(ScrollStick) -> layout.scroll_stick = ScrollStick::parse(key, value)?;
+    "transition" => Transition(Option<TransitionSpec>) -> paint.transition = match value { "none" => None, _ => Some(parse_transition(key, value)?) };
+    "font-style" => FontStyle(FontStyle) -> paint.font_style = FontStyle::parse(key, value)?;
+    "text-align" => TextAlign(TextAlign) -> paint.text_align = TextAlign::parse(key, value)?;
+    "flex-grow" => FlexGrow(f32) -> layout.flex_grow = parse_f32(key, value)?;
+    "flex-shrink" => FlexShrink(f32) -> layout.flex_shrink = parse_f32(key, value)?;
+    "position" => Position(Position) -> layout.position = Position::parse(key, value)?;
+    "top" => Top(f32) -> layout.top = parse_px(key, value)?;
+    "left" => Left(f32) -> layout.left = parse_px(key, value)?;
+    "right" => Right(f32) -> layout.right = parse_px(key, value)?;
+    "bottom" => Bottom(f32) -> layout.bottom = parse_px(key, value)?;
+    "overflow" => Overflow(Overflow) -> layout.overflow = Overflow::parse(key, value)?;
+}
+
+impl StyleMutation {
+    fn parse_shorthand(key: &str, value: &str) -> Result<Self, StyleError> {
+        Ok(match key {
+            "background" | "background-color" => match parse_linear_gradient(value) {
+                Some(gradient) => Self::BackgroundGradient(gradient),
+                None => Self::Background(parse_color(key, value)?),
+            },
+            "border" => Self::Border(parse_border_edge(key, value)?),
+            "border-width" => Self::BorderWidth(parse_px(key, value)?.max(0.0)),
+            "border-color" => Self::BorderColor(parse_color(key, value)?),
+            "outline" if value == "none" => Self::Outline { width: 0.0, color: None },
+            "outline" => {
+                let (width, color) = parse_outline(key, value)?;
+                Self::Outline { width, color: Some(color) }
+            }
+            _ => return Err(err(key, format!("unsupported property `{key}`"))),
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StyleCondition {
+    MinWidth(u16),
+    Dark,
     Hover,
     Active,
     Focus,
@@ -478,12 +610,16 @@ pub const STYLE_PROPERTIES: &[StyleProperty] = &[
     StyleProperty { name: "cursor", syntax: "auto | default | pointer | text", example: "pointer" },
     StyleProperty { name: "user-select", syntax: "none | text", example: "text" },
     StyleProperty { name: "opacity", syntax: "<number 0..1>", example: "0.5" },
+    StyleProperty { name: "line-height", syntax: "<px>", example: "24px" },
+    StyleProperty { name: "letter-spacing", syntax: "<px>", example: "0.5px" },
+    StyleProperty { name: "text-overflow", syntax: "clip | ellipsis", example: "ellipsis" },
     StyleProperty { name: "font-size", syntax: "<px>", example: "16px" },
     StyleProperty { name: "font-family", syntax: "sans-serif | sans | system-ui | monospace | mono | code", example: "sans-serif" },
-    StyleProperty { name: "font-weight", syntax: "normal | 400 | bold | 600 | 700", example: "bold" },
+    StyleProperty { name: "font-weight", syntax: "normal | 400 | 500 | bold | 600 | 700", example: "bold" },
     StyleProperty { name: "object-fit", syntax: "cover | contain | fill", example: "cover" },
     StyleProperty { name: "scroll-stick", syntax: "none | bottom", example: "bottom" },
     StyleProperty { name: "transition", syntax: "none | [<property>] <duration> [linear | ease-in | ease-out | ease | ease-in-out]; <duration> = <n>ms | <n>s", example: "200ms ease-out" },
+    StyleProperty { name: "font-style", syntax: "normal | italic | oblique", example: "italic" },
     StyleProperty { name: "text-align", syntax: "left | start | center | right | end", example: "center" },
     StyleProperty { name: "flex-grow", syntax: "<number>", example: "1" },
     StyleProperty { name: "flex-shrink", syntax: "<number>", example: "0" },
@@ -501,6 +637,7 @@ pub const STYLE_PROPERTIES: &[StyleProperty] = &[
     StyleProperty { name: "outline", syntax: "none | <px> <color> | <px> solid <color>", example: "2px solid #ff8800" },
     StyleProperty { name: "outline-width", syntax: "<px>", example: "2px" },
     StyleProperty { name: "outline-color", syntax: "transparent | #rgb | #rrggbb | #rrggbbaa", example: "#ff8800" },
+    StyleProperty { name: "caret-color", syntax: "transparent | #rgb | #rrggbb | #rrggbbaa", example: "#ff8800" },
 ];
 
 fn err(property: &str, message: impl Into<String>) -> StyleError {
@@ -509,6 +646,14 @@ fn err(property: &str, message: impl Into<String>) -> StyleError {
 
 fn unsupported(property: &str, value: &str) -> StyleError {
     err(property, format!("unsupported {property} `{value}`"))
+}
+
+fn parse_text_length(property: &str, value: &str) -> Result<f32, StyleError> {
+    let px = parse_px(property, value)?;
+    if !px.is_finite() || (property == "line-height" && px <= 0.0) {
+        return Err(err(property, format!("invalid length `{value}`")));
+    }
+    Ok(px)
 }
 
 fn parse_px(property: &str, value: &str) -> Result<f32, StyleError> {
@@ -546,222 +691,7 @@ impl Style {
     }
 
     pub fn set(&mut self, property: &str, value: &str) -> Result<(), StyleError> {
-        let value = value.trim();
-        match property {
-            "display" => {
-                self.display = match value {
-                    "flex" => Display::Flex,
-                    "grid" => Display::Grid,
-                    "none" => Display::None,
-                    _ => return Err(unsupported(property, value)),
-                }
-            }
-            "flex-direction" => {
-                self.flex_direction = match value {
-                    "row" => FlexDirection::Row,
-                    "column" => FlexDirection::Column,
-                    _ => return Err(unsupported(property, value)),
-                }
-            }
-            "flex-wrap" => {
-                self.flex_wrap = match value {
-                    "nowrap" => FlexWrap::NoWrap,
-                    "wrap" => FlexWrap::Wrap,
-                    _ => return Err(unsupported(property, value)),
-                }
-            }
-            "align-items" => {
-                self.align_items = match value {
-                    "flex-start" | "start" => AlignItems::Start,
-                    "center" => AlignItems::Center,
-                    "flex-end" | "end" => AlignItems::End,
-                    "stretch" => AlignItems::Stretch,
-                    _ => return Err(unsupported(property, value)),
-                }
-            }
-            "justify-content" => {
-                self.justify_content = match value {
-                    "flex-start" | "start" => JustifyContent::Start,
-                    "center" => JustifyContent::Center,
-                    "flex-end" | "end" => JustifyContent::End,
-                    "space-between" => JustifyContent::SpaceBetween,
-                    _ => return Err(unsupported(property, value)),
-                }
-            }
-            "width" => self.width = Some(parse_dim(property, value)?),
-            "height" => self.height = Some(parse_dim(property, value)?),
-            "min-width" => self.min_width = Some(parse_dim(property, value)?),
-            "min-height" => self.min_height = Some(parse_dim(property, value)?),
-            "max-width" => self.max_width = Some(parse_dim(property, value)?),
-            "max-height" => self.max_height = Some(parse_dim(property, value)?),
-            "padding" => self.padding = parse_edges(property, value)?,
-            "padding-top" => self.padding.top = parse_px(property, value)?,
-            "padding-right" => self.padding.right = parse_px(property, value)?,
-            "padding-bottom" => self.padding.bottom = parse_px(property, value)?,
-            "padding-left" => self.padding.left = parse_px(property, value)?,
-            "margin" => self.margin = parse_edges(property, value)?,
-            "margin-top" => self.margin.top = parse_px(property, value)?,
-            "margin-right" => self.margin.right = parse_px(property, value)?,
-            "margin-bottom" => self.margin.bottom = parse_px(property, value)?,
-            "margin-left" => self.margin.left = parse_px(property, value)?,
-            "gap" => self.gap = parse_px(property, value)?,
-            "grid-template-columns" => {
-                self.grid_template_columns = parse_grid_tracks(property, value)?;
-            }
-            "grid-template-rows" => {
-                self.grid_template_rows = parse_grid_tracks(property, value)?;
-            }
-            "grid-column" => self.grid_column_span = parse_grid_span(property, value)?,
-            "grid-row" => self.grid_row_span = parse_grid_span(property, value)?,
-            "background" | "background-color" => {
-                if let Some(grad) = parse_linear_gradient(value) {
-                    self.background_gradient = Some(grad);
-                    self.background = None;
-                } else {
-                    self.background = Some(parse_color(property, value)?);
-                    self.background_gradient = None;
-                }
-            }
-            "color" => self.color = Some(parse_color(property, value)?),
-            "border-radius" => self.border_radius = parse_px(property, value)?,
-            "border-width" => {
-                let width = parse_px(property, value)?.max(0.0);
-                for edge in
-                    [&mut self.borders.top, &mut self.borders.right, &mut self.borders.bottom, &mut self.borders.left]
-                {
-                    edge.width = width;
-                }
-            }
-            "border-top-width" => self.borders.top.width = parse_px(property, value)?.max(0.0),
-            "border-right-width" => self.borders.right.width = parse_px(property, value)?.max(0.0),
-            "border-bottom-width" => self.borders.bottom.width = parse_px(property, value)?.max(0.0),
-            "border-left-width" => self.borders.left.width = parse_px(property, value)?.max(0.0),
-            "border-color" => {
-                let color = parse_color(property, value)?;
-                for edge in
-                    [&mut self.borders.top, &mut self.borders.right, &mut self.borders.bottom, &mut self.borders.left]
-                {
-                    edge.color = Some(color);
-                }
-            }
-            "border-top-color" => self.borders.top.color = Some(parse_color(property, value)?),
-            "border-right-color" => self.borders.right.color = Some(parse_color(property, value)?),
-            "border-bottom-color" => self.borders.bottom.color = Some(parse_color(property, value)?),
-            "border-left-color" => self.borders.left.color = Some(parse_color(property, value)?),
-            "border" => self.borders.set_all(parse_border_edge(property, value)?),
-            "border-top" => self.borders.top = parse_border_edge(property, value)?,
-            "border-right" => self.borders.right = parse_border_edge(property, value)?,
-            "border-bottom" => self.borders.bottom = parse_border_edge(property, value)?,
-            "border-left" => self.borders.left = parse_border_edge(property, value)?,
-            "box-shadow" => {
-                self.box_shadow = match value {
-                    "none" => None,
-                    _ => Some(parse_box_shadow(property, value)?),
-                };
-            }
-            "outline" => {
-                if value == "none" {
-                    self.outline_width = 0.0;
-                    self.outline_color = None;
-                } else {
-                    let (width, color) = parse_outline(property, value)?;
-                    self.outline_width = width;
-                    self.outline_color = Some(color);
-                }
-            }
-            "outline-width" => {
-                self.outline_width = parse_outline_width(property, value)?;
-            }
-            "outline-color" => {
-                self.outline_color = Some(parse_color(property, value)?);
-            }
-            "z-index" => {
-                self.z_index = value.parse::<i32>().map_err(|_| err(property, format!("invalid integer `{value}`")))?;
-            }
-            "cursor" => {
-                self.cursor = match value {
-                    "auto" => Cursor::Auto,
-                    "default" => Cursor::Default,
-                    "pointer" => Cursor::Pointer,
-                    "text" => Cursor::Text,
-                    _ => return Err(unsupported(property, value)),
-                }
-            }
-            "user-select" => {
-                self.user_select = match value {
-                    "none" => UserSelect::None,
-                    "text" => UserSelect::Text,
-                    _ => return Err(unsupported(property, value)),
-                }
-            }
-            "opacity" => self.opacity = parse_f32(property, value)?.clamp(0.0, 1.0),
-            "font-size" => self.font_size = Some(parse_px(property, value)?),
-            "font-family" => {
-                self.font_family = match value {
-                    "sans-serif" | "sans" | "system-ui" => FontFamily::SansSerif,
-                    "monospace" | "mono" | "code" => FontFamily::Monospace,
-                    _ => return Err(unsupported(property, value)),
-                }
-            }
-            "font-weight" => {
-                self.font_weight = match value {
-                    "normal" | "400" => FontWeight::Normal,
-                    "bold" | "600" | "700" => FontWeight::Bold,
-                    _ => return Err(unsupported(property, value)),
-                }
-            }
-            "object-fit" => {
-                self.object_fit = match value {
-                    "cover" => ObjectFit::Cover,
-                    "contain" => ObjectFit::Contain,
-                    "fill" => ObjectFit::Fill,
-                    _ => return Err(unsupported(property, value)),
-                }
-            }
-            "scroll-stick" => {
-                self.scroll_stick = match value {
-                    "none" => ScrollStick::None,
-                    "bottom" => ScrollStick::Bottom,
-                    _ => return Err(unsupported(property, value)),
-                }
-            }
-            "transition" => {
-                self.transition = match value {
-                    "none" => None,
-                    _ => Some(parse_transition(property, value)?),
-                };
-            }
-            "text-align" => {
-                self.text_align = match value {
-                    "left" | "start" => TextAlign::Start,
-                    "center" => TextAlign::Center,
-                    "right" | "end" => TextAlign::End,
-                    _ => return Err(unsupported(property, value)),
-                }
-            }
-            "flex-grow" => self.flex_grow = parse_f32(property, value)?,
-            "flex-shrink" => self.flex_shrink = parse_f32(property, value)?,
-            "position" => {
-                self.position = match value {
-                    "relative" => Position::Relative,
-                    "absolute" => Position::Absolute,
-                    _ => return Err(unsupported(property, value)),
-                }
-            }
-            "top" => self.top = Some(parse_px(property, value)?),
-            "left" => self.left = Some(parse_px(property, value)?),
-            "right" => self.right = Some(parse_px(property, value)?),
-            "bottom" => self.bottom = Some(parse_px(property, value)?),
-            "overflow" => {
-                self.overflow = match value {
-                    "visible" => Overflow::Visible,
-                    "hidden" => Overflow::Hidden,
-                    "scroll" | "auto" => Overflow::Scroll,
-                    _ => return Err(unsupported(property, value)),
-                }
-            }
-            _ => return Err(err(property, format!("unsupported property `{property}`"))),
-        }
+        StyleMutation::parse(property, value)?.apply(self);
         Ok(())
     }
 }

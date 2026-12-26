@@ -1,5 +1,6 @@
-import { View, signal } from "@apus/runtime";
+import { View } from "@apus/runtime";
 import type { KeyEvent, PointerEvent, ViewProps } from "@apus/runtime";
+import { pressHandlers, useControlled } from "./utils";
 
 export interface ToggleProps extends Omit<ViewProps, "role" | "onClick" | "onKeyDown"> {
   checked?: boolean;
@@ -19,13 +20,8 @@ function createToggle(role: "checkbox" | "switch") {
     onKeyDown,
     ...rest
   }: ToggleProps) {
-    const inner = signal(defaultChecked);
-    const isChecked = () => (checked !== undefined ? checked : inner());
-    const toggle = () => {
-      const next = !isChecked();
-      if (checked === undefined) inner.set(next);
-      onCheckedChange?.(next);
-    };
+    const [isChecked, setChecked] = useControlled(() => checked, defaultChecked, onCheckedChange);
+    const toggle = () => setChecked(!isChecked());
     return (
       <View
         {...rest}
@@ -36,21 +32,7 @@ function createToggle(role: "checkbox" | "switch") {
         aria-disabled={disabled ? "true" : undefined}
         data-state={isChecked() ? "checked" : "unchecked"}
         data-disabled={disabled ? "" : undefined}
-        onClick={(event) => {
-          if (disabled) {
-            event.preventDefault();
-            return;
-          }
-          toggle();
-          onClick?.(event);
-        }}
-        onKeyDown={(event) => {
-          if (event.key === "enter" || event.key === "space" || event.key === " ") {
-            event.preventDefault();
-            if (!disabled) toggle();
-          }
-          onKeyDown?.(event);
-        }}
+        {...pressHandlers(() => disabled, toggle, onClick, onKeyDown)}
       />
     );
   };

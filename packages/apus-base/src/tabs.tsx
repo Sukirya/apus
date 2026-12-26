@@ -1,6 +1,6 @@
-import { Show, View, createContext, onCleanup, signal, useContext } from "@apus/runtime";
+import { Show, View, createContext, signal, useContext } from "@apus/runtime";
 import type { ElementRef, KeyEvent, PointerEvent, Signal, ViewProps } from "@apus/runtime";
-import { mergeRef } from "./utils";
+import { mergeRef, registerEntry, useControlled } from "./utils";
 
 interface TabsTriggerEntry {
   value: () => string;
@@ -38,14 +38,8 @@ export function Tabs({
   orientation = "horizontal",
   ...rest
 }: TabsProps) {
-  const inner = signal(defaultValue);
+  const [current, setValue] = useControlled(() => value, defaultValue, onValueChange);
   const activeIndex = signal(0);
-  const current = () => (value !== undefined ? value : inner());
-  const setValue = (next: string) => {
-    if (next === current()) return;
-    if (value === undefined) inner.set(next);
-    onValueChange?.(next);
-  };
   const ctx: TabsContextValue = {
     value: current,
     setValue,
@@ -65,29 +59,27 @@ export interface TabsListProps extends Omit<ViewProps, "role"> {}
 export function TabsList({ onKeyDown, ...rest }: TabsListProps) {
   const ctx = useTabs();
   const move = (event: KeyEvent) => {
-    const triggers = ctx.triggers.filter((entry) => !entry.disabled());
-    if (triggers.length === 0) return;
+    const enabled = ctx.triggers.filter((entry) => !entry.disabled());
+    if (enabled.length === 0) return;
     const vertical = ctx.orientation() === "vertical";
     const previousKey = vertical ? "up" : "left";
     const nextKey = vertical ? "down" : "right";
     let direction = 0;
     if (event.key === previousKey) direction = -1;
     else if (event.key === nextKey) direction = 1;
-    else if (event.key === "home") direction = -2;
-    else if (event.key === "end") direction = 2;
+    else if (event.key === "home" || event.key === "end") direction = event.key === "end" ? 2 : -2;
     else return;
     event.preventDefault();
-    const currentIndex = triggers.findIndex((entry) => entry.value() === ctx.value());
+    const currentIndex = enabled.findIndex((entry) => entry.value() === ctx.value());
     let nextIndex = 0;
-    if (direction === 2) {
-      nextIndex = triggers.length - 1;
-    } else if (direction !== -2) {
+    if (direction === 2) nextIndex = enabled.length - 1;
+    else if (direction !== -2) {
       const base = currentIndex < 0 ? 0 : currentIndex;
-      nextIndex = (base + direction + triggers.length) % triggers.length;
+      nextIndex = (base + direction + enabled.length) % enabled.length;
     }
-    const target = triggers[nextIndex];
+    const target = enabled[nextIndex];
     ctx.setValue(target.value());
-    ctx.activeIndex.set(nextIndex);
+    ctx.activeIndex.set(ctx.triggers.indexOf(target));
     target.el()?.focus();
   };
   return (
@@ -124,11 +116,7 @@ export function TabsTrigger({
     el: () => el(),
     disabled: () => disabled,
   };
-  ctx.triggers.push(entry);
-  onCleanup(() => {
-    const index = ctx.triggers.indexOf(entry);
-    if (index >= 0) ctx.triggers.splice(index, 1);
-  });
+  registerEntry(ctx.triggers, entry);
   const selected = () => ctx.value() === value;
   const select = () => {
     if (disabled) return;

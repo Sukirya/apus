@@ -12,7 +12,7 @@ const REMOVED_INTRINSICS = {
   img: "Image",
 };
 
-const RUNTIME_TAGS = new Set(["View", "ScrollView", "Portal", "Text", "Input", "Image", "Show", "For"]);
+const RUNTIME_TAGS = new Set(["View", "ScrollView", "Portal", "Text", "Input", "Image", "Show", "For", "VirtualFor"]);
 
 const APUS_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const BASE_PACKAGE_ROOT = resolve(APUS_ROOT, "packages", "apus-base");
@@ -26,14 +26,7 @@ const STYLE_PROPERTIES = new Set(
 const RUNTIME_TYPES = fileURLToPath(
   new URL("../../apus-runtime/src/index.d.ts", import.meta.url)
 );
-const JSX_SHIM_PATH = resolve(dirname(fileURLToPath(import.meta.url)), "__apus_jsx.d.ts");
-const JSX_SHIM_SOURCE = `
-declare namespace JSX {
-  type Element = number;
-  interface ElementChildrenAttribute { children: {}; }
-  interface IntrinsicElements {}
-}
-`;
+const PROJECT_TYPES = fileURLToPath(new URL("./project.d.ts", import.meta.url));
 
 const TYPE_CHECK_OPTIONS = {
   target: ts.ScriptTarget.ES2022,
@@ -57,35 +50,135 @@ function isStaticExpr(expr) {
   );
 }
 
-function normalizeJsxText(raw) {
-  return raw.replace(/\s+/g, " ").trim();
+function cleanJsxText(raw) {
+  const lines = raw.split(/\r\n|\n|\r/);
+  let lastNonEmptyLine = 0;
+  for (let i = 0; i < lines.length; i++) {
+    if (/[^ \t]/.test(lines[i])) lastNonEmptyLine = i;
+  }
+  let out = "";
+  for (let i = 0; i < lines.length; i++) {
+    const isFirstLine = i === 0;
+    const isLastLine = i === lines.length - 1;
+    let line = lines[i].replace(/\t/g, " ");
+    if (!isFirstLine) line = line.replace(/^ +/, "");
+    if (!isLastLine) line = line.replace(/ +$/, "");
+    if (line.length > 0) {
+      if (i !== lastNonEmptyLine) line += " ";
+      out += line;
+    }
+  }
+  return out;
 }
 
-function wrapGetterFn(factory, expr) {
-  return factory.createArrowFunction(
-    undefined,
-    undefined,
-    [],
-    undefined,
-    factory.createToken(ts.SyntaxKind.EqualsGreaterThanToken),
-    expr
+const IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+function makeBuilders(factory) {
+  const nameNode = (name) => (IDENT_RE.test(name) ? factory.createIdentifier(name) : factory.createStringLiteral(name));
+  const arrow = (expr) =>
+    factory.createArrowFunction(
+      undefined,
+      undefined,
+      [],
+      undefined,
+      factory.createToken(ts.SyntaxKind.EqualsGreaterThanToken),
+      expr
+    );
+  return {
+    factory,
+    str: (text) => factory.createStringLiteral(text),
+    num: (value) => factory.createNumericLiteral(value),
+    arr: (items) => factory.createArrayLiteralExpression(items, false),
+    obj: (props) => factory.createObjectLiteralExpression(props, false),
+    prop: (name, value) => factory.createPropertyAssignment(nameNode(name), value),
+    getter: (name, expr) =>
+      factory.createGetAccessorDeclaration(
+        undefined,
+        nameNode(name),
+        [],
+        undefined,
+        factory.createBlock([factory.createReturnStatement(expr)], false)
+      ),
+    arrow,
+    spread: (expr) => factory.createSpreadElement(expr),
+    paren: (expr) => factory.createParenthesizedExpression(expr),
+    bin: (left, op, right) => factory.createBinaryExpression(left, op, right),
+  };
+}
+
+function classSpecToAst(b, compiled) {
+  const pair = ([k, v]) => b.arr([b.str(k), b.str(v)]);
+  const variants = compiled.variants.map(([conds, k, v]) =>
+    b.arr([b.arr(conds.map((c) => b.str(c))), b.str(k), b.str(v)])
   );
+  const props = [b.prop("b", b.arr(compiled.base.map(pair))), b.prop("v", b.arr(variants))];
+  if (compiled.isGroup) props.push(b.prop("g", b.num(1)));
+  return b.obj(props);
 }
 
-function createPropName(factory, name) {
-  return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name)
-    ? factory.createIdentifier(name)
-    : factory.createStringLiteral(name);
+function walkClassValue(b, expr, ops) {
+  const recurse = (node) => walkClassValue(b, node, ops);
+  const { factory: f } = b;
+
+  if (ts.isStringLiteralLike(expr)) return ops.literal(expr);
+  if (ts.isIdentifier(expr) && expr.text === "undefined") return { node: expr, isStatic: true };
+  if (ts.isAsExpression(expr) || ts.isSatisfiesExpression(expr)) return recurse(expr.expression);
+  if (ts.isParenthesizedExpression(expr)) {
+    const inner = recurse(expr.expression);
+    return { node: b.paren(inner.node), isStatic: inner.isStatic };
+  }
+  if (ts.isArrayLiteralExpression(expr)) {
+    let allStatic = true;
+    const elements = expr.elements.map((el) => {
+      if (ts.isSpreadElement(el)) {
+        allStatic = false;
+        return b.spread(ops.spread(el.expression));
+      }
+      const res = recurse(el);
+      if (!res.isStatic) allStatic = false;
+      return res.node;
+    });
+    return { node: b.arr(elements), isStatic: allStatic };
+  }
+  if (ts.isConditionalExpression(expr)) {
+    const whenTrue = recurse(expr.whenTrue);
+    const whenFalse = recurse(expr.whenFalse);
+    return {
+      node: f.createConditionalExpression(
+        ops.visit(expr.condition),
+        expr.questionToken,
+        whenTrue.node,
+        expr.colonToken,
+        whenFalse.node
+      ),
+      isStatic: false,
+    };
+  }
+  const opKind = ts.isBinaryExpression(expr) ? expr.operatorToken.kind : -1;
+  if (
+    opKind === ts.SyntaxKind.AmpersandAmpersandToken ||
+    opKind === ts.SyntaxKind.BarBarToken ||
+    opKind === ts.SyntaxKind.QuestionQuestionToken
+  ) {
+    const left = opKind === ts.SyntaxKind.AmpersandAmpersandToken ? ops.visit(expr.left) : recurse(expr.left).node;
+    return { node: b.bin(left, expr.operatorToken, recurse(expr.right).node), isStatic: false };
+  }
+  if (isStaticExpr(expr)) return { node: expr, isStatic: true };
+  return { node: ops.dynamic(expr), isStatic: false };
 }
 
-function createGetterProp(factory, name, expr) {
-  return factory.createGetAccessorDeclaration(
-    undefined,
-    createPropName(factory, name),
-    [],
-    undefined,
-    factory.createBlock([factory.createReturnStatement(expr)], false)
-  );
+function transformClassValueExpr(b, expr, visit, knownTokens, literals) {
+  return walkClassValue(b, expr, {
+    visit,
+    spread: visit,
+    literal: (node) => ({
+      node: classSpecToAst(b, compileClassString(node.text, { knownTokens })),
+      isStatic: true,
+    }),
+    dynamic: (node) => literals.has(node.pos)
+      ? classSpecToAst(b, compileClassString(literals.get(node.pos), { knownTokens }))
+      : visit(node),
+  });
 }
 
 function tagNameToExpr(factory, tagName) {
@@ -101,37 +194,30 @@ function tagNameToExpr(factory, tagName) {
   return factory.createIdentifier(tagName.getText());
 }
 
+function isJsxNode(node) {
+  return ts.isJsxElement(node) || ts.isJsxSelfClosingElement(node) || ts.isJsxFragment(node);
+}
+
 function containsJsx(node) {
   if (!node) return false;
+  if (isJsxNode(node)) return true;
   let found = false;
-  const walk = (n) => {
-    if (found) return;
-    if (ts.isJsxElement(n) || ts.isJsxSelfClosingElement(n) || ts.isJsxFragment(n)) {
-      found = true;
-      return;
-    }
-    ts.forEachChild(n, walk);
-  };
-  walk(node);
+  ts.forEachChild(node, (child) => {
+    if (!found && containsJsx(child)) found = true;
+  });
   return found;
 }
 
-function extractKnownTokens(sourceFile) {
-  const tokens = new Set();
+function extractKnownTokens(sourceFile, checker, tokens = new Set()) {
   const walk = (node) => {
-    if (
-      ts.isCallExpression(node) &&
-      ts.isIdentifier(node.expression) &&
-      node.expression.text === "defineTheme" &&
-      node.arguments.length >= 1 &&
-      ts.isObjectLiteralExpression(node.arguments[0])
-    ) {
-      for (const prop of node.arguments[0].properties) {
-        if (!ts.isPropertyAssignment(prop) && !ts.isShorthandPropertyAssignment(prop)) continue;
-        const name = prop.name;
-        if (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) {
-          tokens.add(name.text.replace(/^--/, ""));
-        }
+    const theme = ts.isCallExpression(node) && ts.isIdentifier(node.expression) &&
+      (node.expression.text === "defineTheme" || declarationOf(node.expression, checker)?.name?.text === "defineTheme");
+    const value = theme ? node.arguments[0] :
+      ts.isJsxAttribute(node) && node.name.text === "tokens" ? node.initializer?.expression : null;
+    if (value) {
+      const type = checker.getTypeAtLocation(value);
+      for (const part of type.isUnion() ? type.types : [type]) {
+        for (const prop of part.getProperties()) tokens.add(prop.name.replace(/^--/, ""));
       }
     }
     ts.forEachChild(node, walk);
@@ -140,155 +226,33 @@ function extractKnownTokens(sourceFile) {
   return tokens;
 }
 
-function classSpecToAst(factory, compiled) {
-  const baseArr = factory.createArrayLiteralExpression(
-    compiled.base.map(([k, v]) =>
-      factory.createArrayLiteralExpression(
-        [factory.createStringLiteral(k), factory.createStringLiteral(v)],
-        false
-      )
-    ),
-    false
-  );
-  const variantsArr = factory.createArrayLiteralExpression(
-    compiled.variants.map(([conds, k, v]) =>
-      factory.createArrayLiteralExpression(
-        [
-          factory.createArrayLiteralExpression(
-            conds.map((c) => factory.createStringLiteral(c)),
-            false
-          ),
-          factory.createStringLiteral(k),
-          factory.createStringLiteral(v),
-        ],
-        false
-      )
-    ),
-    false
-  );
-  const props = [
-    factory.createPropertyAssignment(factory.createIdentifier("b"), baseArr),
-    factory.createPropertyAssignment(factory.createIdentifier("v"), variantsArr),
-  ];
-  if (compiled.isGroup) {
-    props.push(
-      factory.createPropertyAssignment(factory.createIdentifier("g"), factory.createNumericLiteral(1))
-    );
-  }
-  return factory.createObjectLiteralExpression(props, false);
-}
-
-function transformClassValueExpr(factory, expr, visit, knownTokens) {
-  if (ts.isStringLiteralLike(expr)) {
-    const compiled = compileClassString(expr.text, { knownTokens });
-    return { node: classSpecToAst(factory, compiled), isStatic: true };
-  }
-  if (ts.isParenthesizedExpression(expr)) {
-    const inner = transformClassValueExpr(factory, expr.expression, visit, knownTokens);
-    return { node: factory.createParenthesizedExpression(inner.node), isStatic: inner.isStatic };
-  }
-  if (ts.isArrayLiteralExpression(expr)) {
-    let allStatic = true;
-    const elements = expr.elements.map((el) => {
-      if (ts.isSpreadElement(el)) {
-        allStatic = false;
-        return factory.createSpreadElement(visit(el.expression));
-      }
-      const res = transformClassValueExpr(factory, el, visit, knownTokens);
-      if (!res.isStatic) allStatic = false;
-      return res.node;
-    });
-    return { node: factory.createArrayLiteralExpression(elements, false), isStatic: allStatic };
-  }
-  if (ts.isConditionalExpression(expr)) {
-    const cond = visit(expr.condition);
-    const whenTrue = transformClassValueExpr(factory, expr.whenTrue, visit, knownTokens);
-    const whenFalse = transformClassValueExpr(factory, expr.whenFalse, visit, knownTokens);
-    return {
-      node: factory.createConditionalExpression(
-        cond,
-        expr.questionToken,
-        whenTrue.node,
-        expr.colonToken,
-        whenFalse.node
-      ),
-      isStatic: false,
-    };
-  }
-  if (
-    ts.isBinaryExpression(expr) &&
-    (expr.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
-      expr.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
-      expr.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)
-  ) {
-    const left =
-      expr.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
-        ? visit(expr.left)
-        : transformClassValueExpr(factory, expr.left, visit, knownTokens).node;
-    const right = transformClassValueExpr(factory, expr.right, visit, knownTokens).node;
-    return {
-      node: factory.createBinaryExpression(left, expr.operatorToken, right),
-      isStatic: false,
-    };
-  }
-  if (isStaticExpr(expr)) {
-    return { node: expr, isStatic: true };
-  }
-  return { node: visit(expr), isStatic: false };
-}
-
 function buildTextContentExpr(factory, children, visit) {
   const parts = [];
   let hasDynamic = false;
 
   for (const child of children) {
     if (ts.isJsxText(child)) {
-      const text = normalizeJsxText(child.getText());
-      if (text.length > 0) {
-        parts.push({ dynamic: false, value: text });
-      }
+      const text = cleanJsxText(child.text);
+      if (text.length > 0) parts.push(text);
     } else if (ts.isJsxExpression(child) && child.expression) {
       const visited = visit(child.expression);
       if (ts.isStringLiteralLike(visited) || ts.isNumericLiteral(visited)) {
-        parts.push({ dynamic: false, value: visited.text });
+        parts.push(visited.text);
       } else {
         hasDynamic = true;
-        parts.push({ dynamic: true, expr: visited });
+        parts.push(visited);
       }
     }
   }
 
-  if (parts.length === 0) {
-    return { expr: factory.createStringLiteral(""), dynamic: false };
-  }
+  if (parts.length === 0) return { expr: factory.createStringLiteral(""), dynamic: false };
+  if (!hasDynamic) return { expr: factory.createStringLiteral(parts.join("")), dynamic: false };
 
-  if (!hasDynamic) {
-    return { expr: factory.createStringLiteral(parts.map((p) => p.value).join(" ")), dynamic: false };
+  const terms = parts.map((p) => (typeof p === "string" ? factory.createStringLiteral(p) : p));
+  let expr = terms[0];
+  for (let i = 1; i < terms.length; i++) {
+    expr = factory.createBinaryExpression(expr, ts.SyntaxKind.PlusToken, terms[i]);
   }
-
-  let expr;
-  if (parts.length === 1 && parts[0].dynamic) {
-    expr = parts[0].expr;
-  } else {
-    const terms = parts.map((p) =>
-      p.dynamic ? p.expr : factory.createStringLiteral(p.value)
-    );
-    expr = terms[0];
-    for (let i = 1; i < terms.length; i++) {
-      const needSpace =
-        (!parts[i - 1].dynamic && !parts[i - 1].value.endsWith(" ")) ||
-        (!parts[i].dynamic && !parts[i].value.startsWith(" "));
-      if (needSpace && (parts[i - 1].dynamic || parts[i].dynamic)) {
-        expr = factory.createBinaryExpression(
-          expr,
-          ts.SyntaxKind.PlusToken,
-          factory.createStringLiteral(" ")
-        );
-      }
-      expr = factory.createBinaryExpression(expr, ts.SyntaxKind.PlusToken, terms[i]);
-    }
-  }
-
   return { expr, dynamic: true };
 }
 
@@ -350,7 +314,7 @@ function rewritePropsDestructuring(factory, context, fnNode, used) {
 
   const propsIdent = factory.createIdentifier("__apus_props");
   const makePropRead = (binding) => {
-    const access = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(binding.propKey)
+    const access = IDENT_RE.test(binding.propKey)
       ? factory.createPropertyAccessExpression(propsIdent, factory.createIdentifier(binding.propKey))
       : factory.createElementAccessExpression(propsIdent, factory.createStringLiteral(binding.propKey));
     if (!binding.initializer) return access;
@@ -369,62 +333,46 @@ function rewritePropsDestructuring(factory, context, fnNode, used) {
     );
   };
 
-  const replaceInNode = (node, shadowed) => {
+  const shadowedNames = (node) => {
+    const names = new Set();
     if (ts.isBlock(node)) {
-      const nextShadowed = new Set(shadowed);
-      collectBlockDecls(node.statements, nextShadowed);
-      return ts.visitEachChild(node, (child) => replaceInNode(child, nextShadowed), context);
-    }
-
-    if (
+      collectBlockDecls(node.statements, names);
+    } else if (
       ts.isFunctionDeclaration(node) ||
       ts.isFunctionExpression(node) ||
       ts.isArrowFunction(node) ||
       ts.isMethodDeclaration(node)
     ) {
-      const nextShadowed = new Set(shadowed);
-      if (node.name && ts.isIdentifier(node.name)) nextShadowed.add(node.name.text);
-      for (const p of node.parameters) collectPatternNames(p.name, nextShadowed);
-      return ts.visitEachChild(node, (child) => replaceInNode(child, nextShadowed), context);
-    }
-
-    if (ts.isCatchClause(node) && node.variableDeclaration) {
-      const nextShadowed = new Set(shadowed);
-      collectPatternNames(node.variableDeclaration.name, nextShadowed);
-      return ts.visitEachChild(node, (child) => replaceInNode(child, nextShadowed), context);
-    }
-
-    if (ts.isForStatement(node) || ts.isForInStatement(node) || ts.isForOfStatement(node)) {
-      const nextShadowed = new Set(shadowed);
+      if (node.name && ts.isIdentifier(node.name)) names.add(node.name.text);
+      for (const p of node.parameters) collectPatternNames(p.name, names);
+    } else if (ts.isCatchClause(node) && node.variableDeclaration) {
+      collectPatternNames(node.variableDeclaration.name, names);
+    } else if (ts.isForStatement(node) || ts.isForInStatement(node) || ts.isForOfStatement(node)) {
       if (node.initializer && ts.isVariableDeclarationList(node.initializer)) {
-        for (const decl of node.initializer.declarations) collectPatternNames(decl.name, nextShadowed);
+        for (const decl of node.initializer.declarations) collectPatternNames(decl.name, names);
       }
+    } else {
+      return null;
+    }
+    return names;
+  };
+
+  const replaceInNode = (node, shadowed) => {
+    const names = shadowedNames(node);
+    if (names) {
+      const nextShadowed = new Set(shadowed);
+      for (const name of names) nextShadowed.add(name);
       return ts.visitEachChild(node, (child) => replaceInNode(child, nextShadowed), context);
     }
 
-    if (ts.isVariableDeclaration(node)) {
-      return factory.updateVariableDeclaration(
-        node,
-        node.name,
-        node.exclamationToken,
-        node.type,
-        node.initializer ? replaceInNode(node.initializer, shadowed) : undefined
-      );
+    if (ts.isVariableDeclaration(node) || ts.isJsxAttribute(node)) {
+      return ts.visitEachChild(node, child => child === node.initializer ? replaceInNode(child, shadowed) : child, context);
     }
-
-    if (ts.isPropertyAccessExpression(node)) {
-      return factory.updatePropertyAccessExpression(
-        node,
-        replaceInNode(node.expression, shadowed),
-        node.name
-      );
-    }
-
-    if (ts.isPropertyAssignment(node)) {
-      const name = ts.isComputedPropertyName(node.name)
-        ? factory.updateComputedPropertyName(node.name, replaceInNode(node.name.expression, shadowed))
-        : node.name;
-      return factory.updatePropertyAssignment(node, name, replaceInNode(node.initializer, shadowed));
+    if (ts.isPropertyAccessExpression(node) || ts.isPropertyAssignment(node)) {
+      return ts.visitEachChild(node, child => {
+        if (child === node.name && !ts.isComputedPropertyName(child)) return child;
+        return replaceInNode(child, shadowed);
+      }, context);
     }
 
     if (ts.isShorthandPropertyAssignment(node)) {
@@ -438,30 +386,8 @@ function rewritePropsDestructuring(factory, context, fnNode, used) {
       return node;
     }
 
-    if (ts.isJsxAttribute(node)) {
-      return factory.updateJsxAttribute(
-        node,
-        node.name,
-        node.initializer ? replaceInNode(node.initializer, shadowed) : undefined
-      );
-    }
-
-    if (ts.isJsxOpeningElement(node)) {
-      return factory.updateJsxOpeningElement(
-        node,
-        node.tagName,
-        node.typeArguments,
-        replaceInNode(node.attributes, shadowed)
-      );
-    }
-
-    if (ts.isJsxSelfClosingElement(node)) {
-      return factory.updateJsxSelfClosingElement(
-        node,
-        node.tagName,
-        node.typeArguments,
-        replaceInNode(node.attributes, shadowed)
-      );
+    if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+      return ts.visitEachChild(node, child => child === node.attributes ? replaceInNode(child, shadowed) : child, context);
     }
 
     if (ts.isTypeNode(node)) {
@@ -490,33 +416,14 @@ function rewritePropsDestructuring(factory, context, fnNode, used) {
   let newBody = replaceInNode(fnNode.body, initialShadowed);
   if (restName) {
     used.add("splitProps");
-    const splitStmt = factory.createVariableStatement(
-      undefined,
-      factory.createVariableDeclarationList(
-        [
-          factory.createVariableDeclaration(
-            factory.createArrayBindingPattern([
-              factory.createOmittedExpression(),
-              factory.createBindingElement(undefined, undefined, factory.createIdentifier(restName)),
-            ]),
-            undefined,
-            undefined,
-            factory.createCallExpression(
-              factory.createIdentifier("__apus_splitProps"),
-              undefined,
-              [
-                propsIdent,
-                factory.createArrayLiteralExpression(
-                  pickedKeys.map((k) => factory.createStringLiteral(k)),
-                  false
-                ),
-              ]
-            )
-          ),
-        ],
-        ts.NodeFlags.Const
-      )
-    );
+    const restPattern = factory.createArrayBindingPattern([
+      factory.createOmittedExpression(),
+      factory.createBindingElement(undefined, undefined, restName),
+    ]);
+    const keys = factory.createArrayLiteralExpression(pickedKeys.map(k => factory.createStringLiteral(k)));
+    const split = factory.createCallExpression(factory.createIdentifier("__apus_splitProps"), undefined, [propsIdent, keys]);
+    const declaration = factory.createVariableDeclaration(restPattern, undefined, undefined, split);
+    const splitStmt = factory.createVariableStatement(undefined, factory.createVariableDeclarationList([declaration], ts.NodeFlags.Const));
     if (ts.isBlock(newBody)) {
       newBody = factory.updateBlock(newBody, [splitStmt, ...newBody.statements]);
     } else {
@@ -524,50 +431,11 @@ function rewritePropsDestructuring(factory, context, fnNode, used) {
     }
   }
 
-  const newFirstParam = factory.updateParameterDeclaration(
-    firstParam,
-    firstParam.modifiers,
-    firstParam.dotDotDotToken,
-    propsIdent,
-    firstParam.questionToken,
-    firstParam.type,
-    firstParam.initializer
-  );
-  const newParams = [newFirstParam, ...fnNode.parameters.slice(1)];
-
-  if (ts.isFunctionDeclaration(fnNode)) {
-    return factory.updateFunctionDeclaration(
-      fnNode,
-      fnNode.modifiers,
-      fnNode.asteriskToken,
-      fnNode.name,
-      fnNode.typeParameters,
-      newParams,
-      fnNode.type,
-      newBody
-    );
-  }
-  if (ts.isArrowFunction(fnNode)) {
-    return factory.updateArrowFunction(
-      fnNode,
-      fnNode.modifiers,
-      fnNode.typeParameters,
-      newParams,
-      fnNode.type,
-      fnNode.equalsGreaterThanToken,
-      newBody
-    );
-  }
-  return factory.updateFunctionExpression(
-    fnNode,
-    fnNode.modifiers,
-    fnNode.asteriskToken,
-    fnNode.name,
-    fnNode.typeParameters,
-    newParams,
-    fnNode.type,
-    newBody
-  );
+  return ts.visitEachChild(fnNode, child => {
+    if (child === fnNode.body) return newBody;
+    if (child !== firstParam) return child;
+    return ts.visitEachChild(firstParam, part => part === firstParam.name ? propsIdent : part, context);
+  }, context);
 }
 
 function findImportedSignalName(sourceFile) {
@@ -590,34 +458,27 @@ function instrumentHmrSignalsInStatements(factory, statements, scopeName, signal
     if (!ts.isVariableStatement(stmt)) return stmt;
     let changed = false;
     const decls = stmt.declarationList.declarations.map((decl) => {
+      const init = decl.initializer;
       if (
-        ts.isIdentifier(decl.name) &&
-        decl.initializer &&
-        ts.isCallExpression(decl.initializer) &&
-        ts.isIdentifier(decl.initializer.expression) &&
-        decl.initializer.expression.text === signalIdentName &&
-        decl.initializer.arguments.length === 1
+        !ts.isIdentifier(decl.name) ||
+        !init ||
+        !ts.isCallExpression(init) ||
+        !ts.isIdentifier(init.expression) ||
+        init.expression.text !== signalIdentName ||
+        init.arguments.length !== 1
       ) {
-        const varName = decl.name.text;
-        const idx = counts.get(varName) ?? 0;
-        counts.set(varName, idx + 1);
-        const key = `${scopeName}:${varName}#${idx}`;
-        used.add("__hmrSignal");
-        changed = true;
-        const call = factory.createCallExpression(
-          factory.createIdentifier("__apus___hmrSignal"),
-          decl.initializer.typeArguments,
-          [factory.createStringLiteral(key), decl.initializer.arguments[0]]
-        );
-        return factory.updateVariableDeclaration(
-          decl,
-          decl.name,
-          decl.exclamationToken,
-          decl.type,
-          call
-        );
+        return decl;
       }
-      return decl;
+      const varName = decl.name.text;
+      const idx = counts.get(varName) ?? 0;
+      counts.set(varName, idx + 1);
+      used.add("__hmrSignal");
+      changed = true;
+      const call = factory.createCallExpression(factory.createIdentifier("__apus___hmrSignal"), init.typeArguments, [
+        factory.createStringLiteral(`${scopeName}:${varName}#${idx}`),
+        init.arguments[0],
+      ]);
+      return factory.updateVariableDeclaration(decl, decl.name, decl.exclamationToken, decl.type, call);
     });
     if (!changed) return stmt;
     return factory.updateVariableStatement(
@@ -631,6 +492,7 @@ function instrumentHmrSignalsInStatements(factory, statements, scopeName, signal
 function createApusTransformer(options) {
   return (context) => {
     const { factory } = context;
+    const b = makeBuilders(factory);
     const runtimeCall = (name, args) =>
       factory.createCallExpression(
         factory.createIdentifier(`__apus_${name}`),
@@ -640,10 +502,16 @@ function createApusTransformer(options) {
 
     return (sourceFile) => {
       const used = new Set();
-      const knownTokens = extractKnownTokens(sourceFile);
+      const { knownTokens, literals } = options;
       const signalIdentName = options.hmr ? findImportedSignalName(sourceFile) : null;
       const moduleScope = options.scope ?? "module";
       let defaultExportName = null;
+
+      const childrenProp = (value) => b.prop("children", value);
+      const showProps = (when, branches) => runtimeCall("Show", [b.obj([
+        b.getter("when", when),
+        ...branches.map(([name, node]) => b.prop(name, b.arrow(b.arr([node])))),
+      ])]);
 
       function transformChildExpr(expr, visit) {
         if (
@@ -652,52 +520,15 @@ function createApusTransformer(options) {
           containsJsx(expr.right)
         ) {
           used.add("Show");
-          return runtimeCall("Show", [
-            factory.createObjectLiteralExpression(
-              [
-                createGetterProp(factory, "when", visit(expr.left)),
-                factory.createPropertyAssignment(
-                  factory.createIdentifier("children"),
-                  wrapGetterFn(
-                    factory,
-                    factory.createArrayLiteralExpression([visit(expr.right)], false)
-                  )
-                ),
-              ],
-              false
-            ),
-          ]);
+          return showProps(visit(expr.left), [["children", visit(expr.right)]]);
         }
-
-        if (
-          ts.isConditionalExpression(expr) &&
-          (containsJsx(expr.whenTrue) || containsJsx(expr.whenFalse))
-        ) {
+        if (ts.isConditionalExpression(expr) && (containsJsx(expr.whenTrue) || containsJsx(expr.whenFalse))) {
           used.add("Show");
-          return runtimeCall("Show", [
-            factory.createObjectLiteralExpression(
-              [
-                createGetterProp(factory, "when", visit(expr.condition)),
-                factory.createPropertyAssignment(
-                  factory.createIdentifier("children"),
-                  wrapGetterFn(
-                    factory,
-                    factory.createArrayLiteralExpression([visit(expr.whenTrue)], false)
-                  )
-                ),
-                factory.createPropertyAssignment(
-                  factory.createIdentifier("fallback"),
-                  wrapGetterFn(
-                    factory,
-                    factory.createArrayLiteralExpression([visit(expr.whenFalse)], false)
-                  )
-                ),
-              ],
-              false
-            ),
+          return showProps(visit(expr.condition), [
+            ["children", visit(expr.whenTrue)],
+            ["fallback", visit(expr.whenFalse)],
           ]);
         }
-
         return visit(expr);
       }
 
@@ -705,28 +536,12 @@ function createApusTransformer(options) {
         const out = [];
         for (const child of children) {
           if (ts.isJsxText(child)) {
-            const cleaned = normalizeJsxText(child.getText());
+            const cleaned = cleanJsxText(child.text);
             if (cleaned.length > 0) {
               used.add("Text");
-              out.push(
-                runtimeCall("Text", [
-                  factory.createObjectLiteralExpression(
-                    [
-                      factory.createPropertyAssignment(
-                        factory.createIdentifier("children"),
-                        factory.createStringLiteral(cleaned)
-                      ),
-                    ],
-                    false
-                  ),
-                ])
-              );
+              out.push(runtimeCall("Text", [b.obj([childrenProp(b.str(cleaned))])]));
             }
-          } else if (
-            ts.isJsxElement(child) ||
-            ts.isJsxSelfClosingElement(child) ||
-            ts.isJsxFragment(child)
-          ) {
+          } else if (ts.isJsxElement(child) || ts.isJsxSelfClosingElement(child) || ts.isJsxFragment(child)) {
             out.push(visit(child));
           } else if (ts.isJsxExpression(child) && child.expression) {
             out.push(transformChildExpr(child.expression, visit));
@@ -739,13 +554,13 @@ function createApusTransformer(options) {
         const chunks = [];
         let currentProps = [];
         let hasSpread = false;
-
         const flushCurrent = () => {
           if (currentProps.length > 0) {
-            chunks.push(factory.createObjectLiteralExpression(currentProps, false));
+            chunks.push(b.obj(currentProps));
             currentProps = [];
           }
         };
+        const push = (name, value) => currentProps.push(b.prop(name, value));
 
         for (const attr of attributes.properties) {
           if (ts.isJsxSpreadAttribute(attr)) {
@@ -756,138 +571,89 @@ function createApusTransformer(options) {
           }
 
           const name = attr.name.getText();
-          const propName = createPropName(factory, name);
-
           if (!attr.initializer) {
-            currentProps.push(factory.createPropertyAssignment(propName, factory.createTrue()));
+            push(name, factory.createTrue());
             continue;
           }
 
           if (name === "class") {
             if (ts.isStringLiteral(attr.initializer)) {
-              const compiled = compileClassString(attr.initializer.text, { knownTokens });
+              push(name, classSpecToAst(b, compileClassString(attr.initializer.text, { knownTokens })));
+            } else if (ts.isJsxExpression(attr.initializer) && attr.initializer.expression) {
+              const res = transformClassValueExpr(b, attr.initializer.expression, visit, knownTokens, literals);
               currentProps.push(
-                factory.createPropertyAssignment(propName, classSpecToAst(factory, compiled))
+                res.isStatic ? b.prop(name, res.node) : b.getter(name, res.node)
               );
-              continue;
-            }
-            if (ts.isJsxExpression(attr.initializer) && attr.initializer.expression) {
-              const res = transformClassValueExpr(
-                factory,
-                attr.initializer.expression,
-                visit,
-                knownTokens
-              );
-              if (res.isStatic) {
-                currentProps.push(factory.createPropertyAssignment(propName, res.node));
-              } else {
-                currentProps.push(createGetterProp(factory, name, res.node));
-              }
-              continue;
             }
             continue;
           }
 
           if (ts.isStringLiteral(attr.initializer)) {
-            currentProps.push(
-              factory.createPropertyAssignment(
-                propName,
-                factory.createStringLiteral(attr.initializer.text)
-              )
-            );
+            push(name, factory.createStringLiteral(attr.initializer.text));
             continue;
           }
 
-          if (!ts.isJsxExpression(attr.initializer) || !attr.initializer.expression) {
-            continue;
-          }
-
+          if (!ts.isJsxExpression(attr.initializer) || !attr.initializer.expression) continue;
           const inner = visit(attr.initializer.expression);
 
           if (tagText === "Show" && name === "fallback") {
-            const val = ts.isArrowFunction(inner) ? inner : wrapGetterFn(factory, inner);
-            currentProps.push(factory.createPropertyAssignment(propName, val));
+            push(name, ts.isArrowFunction(inner) ? inner : b.arrow(inner));
             continue;
           }
 
-          const isEvent = /^on[A-Z]/.test(name);
-          const isStaticOrFn =
-            isEvent ||
-            (tagText === "For" && name === "key") ||
+          const keep =
+            /^on[A-Z]/.test(name) ||
+            ((tagText === "For" || tagText === "VirtualFor") && name === "key") ||
             isStaticExpr(inner) ||
             ts.isArrowFunction(inner) ||
             ts.isFunctionExpression(inner);
-
-          if (isStaticOrFn) {
-            currentProps.push(factory.createPropertyAssignment(propName, inner));
-          } else {
-            currentProps.push(createGetterProp(factory, name, inner));
-          }
+          if (keep) push(name, inner);
+          else currentProps.push(b.getter(name, inner));
         }
 
-        for (const extra of extraProps) {
-          currentProps.push(extra);
-        }
+        currentProps.push(...extraProps);
 
-        if (!hasSpread) {
-          return factory.createObjectLiteralExpression(currentProps, false);
-        }
-
+        if (!hasSpread) return b.obj(currentProps);
         flushCurrent();
         used.add("mergeProps");
         return runtimeCall("mergeProps", chunks);
       }
 
-      function transformJsx(tagNameNode, attributes, children, visit) {
+      function transformJsx(opening, children, visit) {
+        const { tagName: tagNameNode, attributes } = opening;
         const tagText = tagNameNode.getText();
         const extraProps = [];
+        if (options.sourceLocations && RUNTIME_TAGS.has(tagText)) {
+          const { line, column } = positionAt(sourceFile, opening);
+          const location = `${options.scope ?? sourceFile.fileName}:${line}:${column}`;
+          extraProps.push(b.prop("data-apus-source", b.str(location)));
+        }
 
         if (tagText === "Text") {
           const textContent = buildTextContentExpr(factory, children, visit);
           if (textContent.dynamic) {
-            extraProps.push(createGetterProp(factory, "children", textContent.expr));
+            extraProps.push(b.getter("children", textContent.expr));
           } else if (children.length > 0) {
-            extraProps.push(
-              factory.createPropertyAssignment(
-                factory.createIdentifier("children"),
-                textContent.expr
-              )
-            );
-          }
-        } else if (tagText === "For") {
-          const childExprs = transformChildren(children, visit);
-          if (childExprs.length === 1) {
-            extraProps.push(
-              factory.createPropertyAssignment(factory.createIdentifier("children"), childExprs[0])
-            );
-          } else if (childExprs.length > 1) {
-            extraProps.push(
-              factory.createPropertyAssignment(
-                factory.createIdentifier("children"),
-                factory.createArrayLiteralExpression(childExprs, false)
-              )
-            );
+            extraProps.push(childrenProp(textContent.expr));
           }
         } else {
           const childExprs = transformChildren(children, visit);
-          if (childExprs.length > 0) {
-            const arr = factory.createArrayLiteralExpression(childExprs, false);
+          if (tagText === "For") {
+            if (childExprs.length === 1) extraProps.push(childrenProp(childExprs[0]));
+            else if (childExprs.length > 1) {
+              extraProps.push(childrenProp(b.arr(childExprs)));
+            }
+          } else if (childExprs.length > 0) {
+            const arr = b.arr(childExprs);
             const rootTag = tagText.split(".")[0];
             const customComponent = !RUNTIME_TAGS.has(tagText) && /^[A-Z]/.test(rootTag);
             const lazy = tagText === "Show" || tagText.endsWith(".Provider") || customComponent;
-            extraProps.push(
-              factory.createPropertyAssignment(
-                factory.createIdentifier("children"),
-                lazy ? wrapGetterFn(factory, arr) : arr
-              )
-            );
+            extraProps.push(childrenProp(lazy ? b.arrow(arr) : arr));
           }
         }
 
         const propsExpr = buildPropsExpr(attributes, extraProps, tagText, visit);
-        return factory.createCallExpression(tagNameToExpr(factory, tagNameNode), undefined, [
-          propsExpr,
-        ]);
+        return factory.createCallExpression(tagNameToExpr(factory, tagNameNode), undefined, [propsExpr]);
       }
 
       const visit = (node) => {
@@ -902,21 +668,13 @@ function createApusTransformer(options) {
           }
         }
         if (ts.isJsxElement(node)) {
-          return transformJsx(
-            node.openingElement.tagName,
-            node.openingElement.attributes,
-            node.children,
-            visit
-          );
+          return transformJsx(node.openingElement, node.children, visit);
         }
         if (ts.isJsxSelfClosingElement(node)) {
-          return transformJsx(node.tagName, node.attributes, [], visit);
+          return transformJsx(node, [], visit);
         }
         if (ts.isJsxFragment(node)) {
-          return factory.createArrayLiteralExpression(
-            transformChildren(node.children, visit),
-            false
-          );
+          return b.arr(transformChildren(node.children, visit));
         }
         return ts.visitEachChild(node, visit, context);
       };
@@ -965,24 +723,10 @@ function createApusTransformer(options) {
       }
 
       const shouldMount = options.autoMount && defaultExportName !== null;
-      const specifiers = ["Text", "Show", "splitProps", "mergeProps", "__hmrSignal"]
-        .filter((name) => used.has(name))
-        .map((name) =>
-          factory.createImportSpecifier(
-            false,
-            factory.createIdentifier(name),
-            factory.createIdentifier(`__apus_${name}`)
-          )
-        );
-      if (shouldMount) {
-        specifiers.push(
-          factory.createImportSpecifier(
-            false,
-            factory.createIdentifier("mount"),
-            factory.createIdentifier("__apus_mount")
-          )
-        );
-      }
+      if (shouldMount) used.add("mount");
+      const specifiers = ["Text", "Show", "splitProps", "mergeProps", "__hmrSignal", "mount"]
+        .filter(name => used.has(name))
+        .map(name => factory.createImportSpecifier(false, factory.createIdentifier(name), factory.createIdentifier('__apus_' + name)));
 
       const finalStatements = [];
       if (specifiers.length > 0) {
@@ -996,15 +740,8 @@ function createApusTransformer(options) {
       }
       finalStatements.push(...statements);
       if (shouldMount) {
-        finalStatements.push(
-          factory.createExpressionStatement(
-            factory.createCallExpression(
-              factory.createIdentifier("__apus_mount"),
-              undefined,
-              [factory.createIdentifier(defaultExportName)]
-            )
-          )
-        );
+        const mount = runtimeCall("mount", [factory.createIdentifier(defaultExportName)]);
+        finalStatements.push(factory.createExpressionStatement(mount));
       }
 
       return factory.updateSourceFile(sourceFile, finalStatements);
@@ -1051,54 +788,74 @@ function positionAt(sourceFile, node) {
   return { line: pos.line + 1, column: pos.character + 1 };
 }
 
-function validateClassExpr(sourceFile, expr, knownTokens, diagnostics) {
-  if (ts.isStringLiteralLike(expr)) {
-    const { errors } = compileClassString(expr.text, { knownTokens });
-    for (const err of errors) {
-      diagnostics.push({
-        code: err.code,
-        message: err.message,
-        ...positionAt(sourceFile, expr),
-      });
-    }
-    return;
+function diagnosticAt(sourceFile, code, message, node) {
+  return { code, message, ...positionAt(sourceFile, node) };
+}
+
+function declarationOf(node, checker) {
+  const symbol = checker.getSymbolAtLocation(node);
+  return symbol && (symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol).valueDeclaration;
+}
+
+function constInitializer(node, checker) {
+  const decl = declarationOf(node, checker);
+  if (!decl || !ts.isVariableDeclaration(decl) || !(decl.parent.flags & ts.NodeFlags.Const)) return null;
+  let value = decl.initializer;
+  while (value && (ts.isParenthesizedExpression(value) || ts.isAsExpression(value) || ts.isSatisfiesExpression(value))) {
+    value = value.expression;
   }
-  if (ts.isParenthesizedExpression(expr)) {
-    validateClassExpr(sourceFile, expr.expression, knownTokens, diagnostics);
-    return;
-  }
-  if (ts.isArrayLiteralExpression(expr)) {
-    for (const el of expr.elements) {
-      if (!ts.isSpreadElement(el)) validateClassExpr(sourceFile, el, knownTokens, diagnostics);
-    }
-    return;
-  }
-  if (ts.isConditionalExpression(expr)) {
-    validateClassExpr(sourceFile, expr.whenTrue, knownTokens, diagnostics);
-    validateClassExpr(sourceFile, expr.whenFalse, knownTokens, diagnostics);
-    return;
-  }
-  if (
-    ts.isBinaryExpression(expr) &&
-    (expr.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
-      expr.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
-      expr.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)
-  ) {
-    if (expr.operatorToken.kind !== ts.SyntaxKind.AmpersandAmpersandToken) {
-      validateClassExpr(sourceFile, expr.left, knownTokens, diagnostics);
-    }
-    validateClassExpr(sourceFile, expr.right, knownTokens, diagnostics);
-  }
+  return value;
+}
+
+function isPropsParameter(node, checker) {
+  if (!ts.isIdentifier(node)) return false;
+  const decl = declarationOf(node, checker);
+  return decl && ts.isParameter(decl) && decl.parent.parameters[0] === decl;
+}
+
+function validateClassExpr(sourceFile, expr, knownTokens, diagnostics, checker, literals) {
+  walkClassValue(makeBuilders(ts.factory), expr, {
+    visit: (node) => node,
+    spread: (node) => {
+      diagnostics.push(diagnosticAt(sourceFile, "APUS_CLASS_SPREAD",
+        "class arrays accept nested arrays directly. Remove the spread and use literal class entries", node));
+      return node;
+    },
+    literal: (node) => {
+      const { errors } = compileClassString(node.text, { knownTokens });
+      for (const err of errors) diagnostics.push(diagnosticAt(sourceFile, err.code, err.message, node));
+      return { node, isStatic: true };
+    },
+    dynamic: (node) => {
+      if (ts.isPropertyAccessExpression(node) && node.name.text === "class" && isPropsParameter(node.expression, checker)) return node;
+      if (ts.isIdentifier(node)) {
+        const decl = declarationOf(node, checker);
+        if (decl && ts.isBindingElement(decl) && decl.propertyName?.text === "class" && ts.isParameter(decl.parent.parent)) return node;
+        const value = constInitializer(node, checker);
+        if (value && ts.isStringLiteralLike(value)) {
+          literals.set(node.pos, value.text);
+          for (const err of compileClassString(value.text, { knownTokens }).errors) {
+            diagnostics.push(diagnosticAt(sourceFile, err.code, err.message, node));
+          }
+          return node;
+        }
+      }
+      diagnostics.push(
+        diagnosticAt(
+          sourceFile,
+          "APUS_CLASS_DYNAMIC",
+          "dynamic `class` values cannot be compiled; use string literals, arrays, conditionals, or logical expressions",
+          node
+        )
+      );
+      return node;
+    },
+  });
 }
 
 function validateStyleAttribute(sourceFile, attr, diagnostics) {
-  const report = (key, node) => {
-    diagnostics.push({
-      code: "APUS_STYLE_UNKNOWN",
-      message: `unknown style property \`${key}\``,
-      ...positionAt(sourceFile, node),
-    });
-  };
+  const report = (key, node) =>
+    diagnostics.push(diagnosticAt(sourceFile, "APUS_STYLE_UNKNOWN", `unknown style property \`${key}\``, node));
   const initializer = attr.initializer;
   if (!initializer) return;
   if (ts.isStringLiteral(initializer)) {
@@ -1136,39 +893,81 @@ function validateStyleAttribute(sourceFile, attr, diagnostics) {
   }
 }
 
-function validateApusSyntax(source, filename) {
-  const sourceFile = ts.createSourceFile(
-    filename,
-    source,
-    ts.ScriptTarget.ES2022,
-    true,
-    ts.ScriptKind.TSX
-  );
-  const knownTokens = extractKnownTokens(sourceFile);
+function validateJsxTextChildren(sourceFile, node, tag, diagnostics) {
+  if (tag === "Text") return;
+  for (const child of node.children ?? []) {
+    if (ts.isJsxText(child) && cleanJsxText(child.text).length > 0) {
+      diagnostics.push(
+        diagnosticAt(sourceFile, "APUS_TEXT_CHILD", `raw text inside <${tag}> is not rendered; wrap it in <Text>`, child)
+      );
+    } else if (ts.isJsxExpression(child) && child.expression && ts.isStringLiteralLike(child.expression)) {
+      diagnostics.push(
+        diagnosticAt(
+          sourceFile,
+          "APUS_TEXT_CHILD",
+          `string child inside <${tag}> is not rendered; wrap it in <Text>`,
+          child.expression
+        )
+      );
+    }
+  }
+}
+
+function readsReactiveList(expr, checker) {
+  if (ts.isParenthesizedExpression(expr) || ts.isAsExpression(expr)) return readsReactiveList(expr.expression, checker);
+  if (ts.isPropertyAccessExpression(expr)) {
+    return isPropsParameter(expr.expression, checker) || readsReactiveList(expr.expression, checker);
+  }
+  if (!ts.isCallExpression(expr)) return false;
+  if (!ts.isPropertyAccessExpression(expr.expression)) return true;
+  const receiver = expr.expression.expression;
+  if (ts.isIdentifier(receiver) && ["Array", "Object"].includes(receiver.text)) return false;
+  return readsReactiveList(expr.expression, checker) || !checker.isArrayType(checker.getTypeAtLocation(receiver));
+}
+
+function validateApusSyntax(sourceFile, knownTokens, checker, literals) {
   const diagnostics = [];
   const visit = (node) => {
     if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
       const tag = node.tagName.getText(sourceFile);
       if (REMOVED_INTRINSICS[tag]) {
-        diagnostics.push({
-          code: "APUS_INTRINSIC_REMOVED",
-          message: `use \`<${REMOVED_INTRINSICS[tag]}>\` imported from "@apus/runtime" instead of \`<${tag}>\``,
-          ...positionAt(sourceFile, node.tagName),
-        });
+        diagnostics.push(
+          diagnosticAt(
+            sourceFile,
+            "APUS_INTRINSIC_REMOVED",
+            `use \`<${REMOVED_INTRINSICS[tag]}>\` imported from "@apus/runtime" instead of \`<${tag}>\``,
+            node.tagName
+          )
+        );
       }
       for (const attr of node.attributes.properties) {
-        if (!ts.isJsxAttribute(attr)) continue;
+        if (ts.isJsxSpreadAttribute(attr)) {
+          const value = ts.isIdentifier(attr.expression) ? constInitializer(attr.expression, checker) : attr.expression;
+          if (value && ts.isObjectLiteralExpression(value) && value.properties.some(p => p.name?.text === "class")) {
+            diagnostics.push(diagnosticAt(sourceFile, "APUS_CLASS_SPREAD", "move class out of the spread and into a JSX class attribute", attr));
+          }
+          continue;
+        }
         const attrName = attr.name.getText(sourceFile);
         if (attrName === "style") {
           validateStyleAttribute(sourceFile, attr, diagnostics);
         } else if (attrName === "class" && attr.initializer) {
           if (ts.isStringLiteral(attr.initializer)) {
-            validateClassExpr(sourceFile, attr.initializer, knownTokens, diagnostics);
+            validateClassExpr(sourceFile, attr.initializer, knownTokens, diagnostics, checker, literals);
           } else if (ts.isJsxExpression(attr.initializer) && attr.initializer.expression) {
-            validateClassExpr(sourceFile, attr.initializer.expression, knownTokens, diagnostics);
+            validateClassExpr(sourceFile, attr.initializer.expression, knownTokens, diagnostics, checker, literals);
           }
         }
       }
+    } else if (ts.isJsxExpression(node) && !ts.isJsxAttribute(node.parent) && node.expression) {
+      const expr = node.expression;
+      if (ts.isCallExpression(expr) && ts.isPropertyAccessExpression(expr.expression) &&
+          expr.expression.name.text === "map" && containsJsx(expr) && readsReactiveList(expr.expression.expression, checker)) {
+        diagnostics.push(diagnosticAt(sourceFile, "APUS_REACTIVE_MAP",
+          "a JSX .map() runs only once. Use <For each={rows()}>{row => <Text>{row()}</Text>}</For> for updates, or store a static list in a const", expr));
+      }
+    } else if (ts.isJsxElement(node)) {
+      validateJsxTextChildren(sourceFile, node, node.openingElement.tagName.getText(sourceFile), diagnostics);
     }
     ts.forEachChild(node, visit);
   };
@@ -1193,12 +992,19 @@ function resolveFileCandidate(base) {
 function resolveImportSpecifier(specifier, containingFile) {
   if (specifier === "@apus/runtime") return { external: true, path: null };
   let base = null;
-  if (specifier === "@apus/base") {
+  if (specifier === "@apus/icons") {
+    base = resolve(APUS_ROOT, "packages", "apus-icons", "src", "index.tsx");
+  } else if (specifier === "@apus/chat") {
+    base = resolve(APUS_ROOT, "packages", "apus-chat", "src", "index.ts");
+  } else if (specifier === "@apus/base") {
     base = BASE_ENTRY;
   } else if (specifier.startsWith("@apus/base/")) {
     base = resolve(BASE_PACKAGE_ROOT, "src", specifier.slice("@apus/base/".length));
   } else if (specifier.startsWith(".") || isAbsolute(specifier)) {
     base = resolve(dirname(containingFile), specifier);
+    if (base.endsWith(".svg") || base.endsWith(".png")) {
+      return { path: base, mime: base.endsWith(".svg") ? "image/svg+xml" : "image/png" };
+    }
   }
   if (!base) return null;
   const resolved = resolveFileCandidate(base);
@@ -1238,6 +1044,13 @@ function collectModuleSpecifiers(sourceFile) {
       if (!typeOnly) {
         found.push({ specifier: node.moduleSpecifier.text, node: node.moduleSpecifier });
       }
+    } else if (
+      ts.isCallExpression(node) &&
+      node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+      node.arguments.length === 1 &&
+      ts.isStringLiteralLike(node.arguments[0])
+    ) {
+      found.push({ specifier: node.arguments[0].text, node: node.arguments[0] });
     }
     ts.forEachChild(node, visit);
   };
@@ -1283,116 +1096,70 @@ function decodeVlq(segment) {
 }
 
 function decodeMappings(mappings) {
-  const lines = [];
-  let prevSource = 0;
-  let prevOrigLine = 0;
-  let prevOrigCol = 0;
-  for (const lineText of String(mappings || "").split(";")) {
+  let origLine = 0;
+  let origCol = 0;
+  return mappings.split(";").map(line => {
     const segments = [];
-    if (lineText.length > 0) {
-      let prevGenCol = 0;
-      for (const segmentText of lineText.split(",")) {
-        if (!segmentText) continue;
-        const values = decodeVlq(segmentText);
-        if (values.length === 0) continue;
-        prevGenCol += values[0];
-        if (values.length >= 4) {
-          prevSource += values[1];
-          prevOrigLine += values[2];
-          prevOrigCol += values[3];
-          segments.push({ genCol: prevGenCol, origLine: prevOrigLine, origCol: prevOrigCol });
-        }
-      }
+    let genCol = 0;
+    for (const text of line.split(",")) {
+      if (!text) continue;
+      const [column, , lineDelta, colDelta] = decodeVlq(text);
+      genCol += column;
+      if (colDelta === undefined) continue;
+      origLine += lineDelta;
+      origCol += colDelta;
+      segments.push({ genCol, origLine, origCol });
     }
-    lines.push(segments);
-  }
-  return lines;
-}
-
-function mapOriginalPosition(esmLines, cjsSegment) {
-  const candidates = esmLines[cjsSegment.origLine];
-  if (!candidates || candidates.length === 0) return null;
-  let chosen = null;
-  for (const candidate of candidates) {
-    if (candidate.genCol <= cjsSegment.origCol) chosen = candidate;
-    else break;
-  }
-  return chosen ?? candidates[0];
+    return segments;
+  });
 }
 
 function composeModuleMappings(esmMap, cjsMap) {
-  const esmLines = decodeMappings(esmMap.mappings);
-  const cjsLines = decodeMappings(cjsMap.mappings);
-  return cjsLines.map((segments) =>
-    segments
-      .map((segment) => {
-        const original = mapOriginalPosition(esmLines, segment);
-        if (!original) return null;
-        return { genCol: segment.genCol, origLine: original.origLine, origCol: original.origCol };
-      })
-      .filter(Boolean)
-  );
+  const original = decodeMappings(esmMap.mappings);
+  return decodeMappings(cjsMap.mappings).map(line => {
+    const mapped = [];
+    for (const { genCol, origLine, origCol } of line) {
+      const candidates = original[origLine];
+      if (!candidates?.length) continue;
+      const source = candidates.findLast(s => s.genCol <= origCol) ?? candidates[0];
+      mapped.push({ ...source, genCol });
+    }
+    return mapped;
+  });
 }
 
-function composeBundleMap(moduleMaps, lineCount, sources, sourcesContent) {
-  const byLine = new Map();
-  for (const entry of moduleMaps) {
-    for (let i = 0; i < entry.lines.length; i++) {
-      const segments = entry.lines[i];
-      if (segments.length === 0) continue;
-      const line = entry.startLine + i;
-      if (line >= lineCount) break;
-      const target = byLine.get(line) ?? [];
-      for (const segment of segments) {
-        target.push({
-          genCol: segment.genCol,
-          source: entry.sourceIndex,
-          origLine: segment.origLine,
-          origCol: segment.origCol,
-        });
-      }
-      byLine.set(line, target);
-    }
-  }
-
-  let mappings = "";
+function composeBundleMap(modules, lineCount) {
+  const lines = Array(lineCount).fill("");
   let prevSource = 0;
-  let prevOrigLine = 0;
-  let prevOrigCol = 0;
-  for (let lineIndex = 0; lineIndex < lineCount; lineIndex++) {
-    if (lineIndex > 0) mappings += ";";
-    const segments = byLine.get(lineIndex);
-    if (!segments) continue;
-    segments.sort((a, b) => a.genCol - b.genCol);
-    let prevGenCol = 0;
-    segments.forEach((segment, index) => {
-      if (index > 0) mappings += ",";
-      mappings +=
-        encodeVlq(segment.genCol - prevGenCol) +
-        encodeVlq(segment.source - prevSource) +
-        encodeVlq(segment.origLine - prevOrigLine) +
-        encodeVlq(segment.origCol - prevOrigCol);
-      prevGenCol = segment.genCol;
-      prevSource = segment.source;
-      prevOrigLine = segment.origLine;
-      prevOrigCol = segment.origCol;
+  let prevLine = 0;
+  let prevColumn = 0;
+  modules.forEach(({ startLine, mappings }, source) => {
+    mappings.forEach((segments, offset) => {
+      let prevGenerated = 0;
+      lines[startLine + offset] = segments.map(({ genCol, origLine, origCol }) => {
+        const deltas = [genCol - prevGenerated, source - prevSource, origLine - prevLine, origCol - prevColumn];
+        prevGenerated = genCol;
+        prevSource = source;
+        prevLine = origLine;
+        prevColumn = origCol;
+        return deltas.map(encodeVlq).join("");
+      }).join(",");
     });
-  }
-
+  });
   return JSON.stringify({
     version: 3,
     file: "",
     sourceRoot: "",
-    sources,
-    sourcesContent,
+    sources: modules.map(item => item.module.id),
+    sourcesContent: modules.map(item => item.module.source),
     names: [],
-    mappings,
+    mappings: lines.join(";"),
   });
 }
 
 export function bundleTsx(
   entryPath,
-  { autoMount = true, hmr = false, reuseProgram = false, check = true } = {}
+  { autoMount = true, hmr = false, sourceLocations = false, reuseProgram = false, check = true } = {}
 ) {
   const entryAbs = resolve(entryPath);
   const entryDir = dirname(entryAbs);
@@ -1403,9 +1170,16 @@ export function bundleTsx(
 
   const displayName = (module) => (module.isEntry ? entryLabel : module.id);
 
-  const visit = (absPath) => {
+  const visit = (absPath, mime) => {
     const key = ts.sys.useCaseSensitiveFileNames ? absPath : absPath.toLowerCase();
     if (modules.has(key)) return modules.get(key);
+    const id = moduleIdFor(absPath, entryDir);
+    if (mime) {
+      const asset = { path: absPath, id, deps: {}, source: null, mime };
+      modules.set(key, asset);
+      order.push(asset);
+      return asset;
+    }
     let source;
     try {
       source = readFileSync(absPath, "utf8");
@@ -1428,7 +1202,7 @@ export function bundleTsx(
     );
     const module = {
       path: absPath,
-      id: moduleIdFor(absPath, entryDir),
+      id,
       source,
       sourceFile,
       deps: {},
@@ -1450,7 +1224,7 @@ export function bundleTsx(
         continue;
       }
       module.deps[specifier] = resolved.external ? "@apus/runtime" : moduleIdFor(resolved.path, entryDir);
-      if (!resolved.external) visit(resolved.path);
+      if (!resolved.external) visit(resolved.path, resolved.mime);
     }
     return module;
   };
@@ -1460,15 +1234,32 @@ export function bundleTsx(
     return { code: "", map: null, diagnostics: dedupeDiagnostics(diagnostics), modules: order.map((m) => m.path) };
   }
 
+  const program = createTypeProgram(entry.source, entry.path, reuseProgram, check);
+  const knownTokens = new Set();
+  for (const module of order) {
+    const file = program.getSourceFile(module.path);
+    if (file) extractKnownTokens(file, program.getTypeChecker(), knownTokens);
+  }
   const compiledModules = [];
   for (const module of order) {
+    if (module.mime) {
+      try {
+        const src = `data:${module.mime};base64,${readFileSync(module.path, "base64")}`;
+        compiledModules.push({ module, bodyLines: [`exports.default = ${JSON.stringify(src)};`], mappings: [] });
+      } catch (err) {
+        diagnostics.push({ code: "APUS_MODULE_READ", message: err.message, file: module.id, line: 0, column: 0 });
+      }
+      continue;
+    }
     const compiled = compileTsx(module.source, {
       filename: module.path,
       autoMount: autoMount && module.isEntry,
       hmr,
-      reuseProgram: reuseProgram && module.isEntry,
+      program,
+      knownTokens,
       scope: module.id,
-      check: check && module.isEntry,
+      sourceLocations,
+      check,
     });
     for (const diagnostic of compiled.diagnostics) {
       diagnostics.push({ ...diagnostic, file: diagnostic.file ?? displayName(module) });
@@ -1496,7 +1287,7 @@ export function bundleTsx(
     compiledModules.push({
       module,
       bodyLines: cjsCode.split("\n"),
-      lines: composeModuleMappings(esmMap, cjsMap),
+      mappings: composeModuleMappings(esmMap, cjsMap),
     });
   }
 
@@ -1516,25 +1307,17 @@ export function bundleTsx(
     "  return def.exports;",
     "}",
   ];
-  const moduleMaps = [];
-  for (let index = 0; index < compiledModules.length; index++) {
-    const item = compiledModules[index];
+  for (const item of compiledModules) {
     lines.push(
       `__apus_define(${JSON.stringify(item.module.id)}, ${JSON.stringify(item.module.deps)}, function (exports, require) {`
     );
-    const startLine = lines.length;
+    item.startLine = lines.length;
     lines.push(...item.bodyLines);
     lines.push("});");
-    moduleMaps.push({ lines: item.lines, startLine, sourceIndex: index });
   }
   lines.push(`__apus_load(${JSON.stringify(entry.id)});`);
   const code = `${lines.join("\n")}\n`;
-  const map = composeBundleMap(
-    moduleMaps,
-    lines.length,
-    compiledModules.map((item) => item.module.id),
-    compiledModules.map((item) => item.module.source)
-  );
+  const map = composeBundleMap(compiledModules, lines.length);
 
   return {
     code,
@@ -1547,19 +1330,16 @@ export function bundleTsx(
 const cachedStaticSourceFiles = new Map();
 let lastTypeCheckProgram = null;
 
-function typeCheck(source, filename, reuseProgram = false) {
+function createTypeProgram(source, filename, reuseProgram, check) {
   const sourcePath = resolve(filename);
-  const options = TYPE_CHECK_OPTIONS;
+  const options = { ...TYPE_CHECK_OPTIONS, noLib: !check, allowJs: true };
   const host = ts.createCompilerHost(options);
   const defaultGetSourceFile = host.getSourceFile.bind(host);
   const defaultFileExists = host.fileExists.bind(host);
   const defaultReadFile = host.readFile.bind(host);
   const virtualSource = (fileName) => {
     if (samePath(fileName, sourcePath)) {
-      return { text: source, kind: ts.ScriptKind.TSX };
-    }
-    if (samePath(fileName, JSX_SHIM_PATH)) {
-      return { text: JSX_SHIM_SOURCE, kind: ts.ScriptKind.TS };
+      return { text: source, kind: scriptKindFor(filename) };
     }
     return null;
   };
@@ -1571,15 +1351,7 @@ function typeCheck(source, filename, reuseProgram = false) {
   };
   host.getSourceFile = (fileName, languageVersion, onError, shouldCreateNewSourceFile) => {
     if (samePath(fileName, sourcePath)) {
-      return ts.createSourceFile(fileName, source, languageVersion, true, ts.ScriptKind.TSX);
-    }
-    if (samePath(fileName, JSX_SHIM_PATH)) {
-      let cached = cachedStaticSourceFiles.get(JSX_SHIM_PATH);
-      if (!cached) {
-        cached = ts.createSourceFile(fileName, JSX_SHIM_SOURCE, languageVersion, true, ts.ScriptKind.TS);
-        cachedStaticSourceFiles.set(JSX_SHIM_PATH, cached);
-      }
-      return cached;
+      return ts.createSourceFile(fileName, source, languageVersion, true, scriptKindFor(filename));
     }
     if (!shouldCreateNewSourceFile && fileName.endsWith(".d.ts")) {
       const key = ts.sys.useCaseSensitiveFileNames ? fileName : fileName.toLowerCase();
@@ -1601,7 +1373,7 @@ function typeCheck(source, filename, reuseProgram = false) {
           isExternalLibraryImport: false,
         };
       }
-      if (name === "@apus/base" || name.startsWith("@apus/base/")) {
+      if (name.startsWith("@apus/")) {
         const resolved = resolveImportSpecifier(name, containingFile);
         if (resolved && !resolved.external) {
           return {
@@ -1615,7 +1387,7 @@ function typeCheck(source, filename, reuseProgram = false) {
     });
 
   const program = ts.createProgram({
-    rootNames: [sourcePath, JSX_SHIM_PATH],
+    rootNames: [sourcePath, PROJECT_TYPES],
     options,
     host,
     oldProgram: reuseProgram ? lastTypeCheckProgram ?? undefined : undefined,
@@ -1623,10 +1395,13 @@ function typeCheck(source, filename, reuseProgram = false) {
   if (reuseProgram) {
     lastTypeCheckProgram = program;
   }
-  const sourceFile = program.getSourceFile(sourcePath);
+  return program;
+}
+
+function typeCheck(program, sourceFile, entry) {
   const raw = [
-    ...program.getOptionsDiagnostics(),
-    ...program.getGlobalDiagnostics(),
+    ...(entry ? program.getOptionsDiagnostics() : []),
+    ...(entry ? program.getGlobalDiagnostics() : []),
     ...(sourceFile ? program.getSyntacticDiagnostics(sourceFile) : []),
     ...(sourceFile ? program.getSemanticDiagnostics(sourceFile) : []),
   ];
@@ -1648,9 +1423,19 @@ export function compileTsx(
     hmr = false,
     reuseProgram = false,
     scope = null,
+    sourceLocations = false,
     check = true,
+    program = createTypeProgram(source, filename, reuseProgram, check),
+    knownTokens,
   } = {}
 ) {
+  const checkedFile = program.getSourceFile(resolve(filename));
+  const sourceFile = checkedFile ?? ts.createSourceFile(
+    filename, source, ts.ScriptTarget.ES2022, true, scriptKindFor(filename)
+  );
+  knownTokens ??= extractKnownTokens(sourceFile, program.getTypeChecker());
+  const literals = new Map();
+  const apusDiagnostics = validateApusSyntax(sourceFile, knownTokens, program.getTypeChecker(), literals);
   const result = ts.transpileModule(source, {
     fileName: filename,
     reportDiagnostics: true,
@@ -1661,20 +1446,16 @@ export function compileTsx(
       sourceMap: true,
     },
     transformers: {
-      before: [createApusTransformer({ autoMount, hmr, scope })],
+      before: [createApusTransformer({ autoMount, hmr, scope, sourceLocations, knownTokens, literals })],
     },
   });
 
-  const apusDiagnostics = validateApusSyntax(source, filename);
-  const stylePositions = new Set(
-    apusDiagnostics.filter((d) => d.code === "APUS_STYLE_UNKNOWN").map((d) => `${d.line}:${d.column}`)
-  );
-  const intrinsicPositions = new Set(
-    apusDiagnostics
-      .filter((d) => d.code === "APUS_INTRINSIC_REMOVED")
-      .map((d) => `${d.line}:${d.column}`)
-  );
-  const typeDiagnostics = (check ? typeCheck(source, filename, reuseProgram) : []).filter(
+  const positionsOf = (code) =>
+    new Set(apusDiagnostics.filter((d) => d.code === code).map((d) => `${d.line}:${d.column}`));
+  const stylePositions = positionsOf("APUS_STYLE_UNKNOWN");
+  const intrinsicPositions = positionsOf("APUS_INTRINSIC_REMOVED");
+  const entry = samePath(filename, program.getRootFileNames()[0]);
+  const typeDiagnostics = (check && checkedFile ? typeCheck(program, sourceFile, entry) : []).filter(
     (d) =>
       !(d.code === 2353 && stylePositions.has(`${d.line}:${d.column}`)) &&
       !(d.code === 2339 && intrinsicPositions.has(`${d.line}:${d.column}`))

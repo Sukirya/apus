@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { mkdirSync, readFileSync, watch, writeFileSync } from "node:fs";
+import { mkdirSync, watch, writeFileSync } from "node:fs";
 import { basename, dirname, relative, resolve } from "node:path";
 import { bundleTsx } from "./compiler.mjs";
 
@@ -12,13 +12,10 @@ if (!inputArg || !outputArg) {
 const inputPath = resolve(inputArg);
 const outPath = resolve(outputArg);
 const mapPath = `${outPath}.map`;
-const mapName = basename(mapPath);
-const targetBase = basename(inputPath).toLowerCase();
 
 let version = 0;
-let lastSource = null;
 let debounceTimer = null;
-const watchedFiles = new Set([targetBase]);
+const watchedFiles = new Set();
 const dirWatchers = new Map();
 
 function emit(obj) {
@@ -31,10 +28,10 @@ function normalizeFile(filePath) {
 
 function syncWatchers(modulePaths) {
   watchedFiles.clear();
-  watchedFiles.add(targetBase);
+  watchedFiles.add(normalizeFile(inputPath));
   const dirs = new Set([dirname(inputPath)]);
   for (const modulePath of modulePaths) {
-    watchedFiles.add(normalizeFile(basename(modulePath)));
+    watchedFiles.add(normalizeFile(modulePath));
     dirs.add(dirname(modulePath));
   }
   for (const [dir, watcher] of dirWatchers) {
@@ -48,13 +45,10 @@ function syncWatchers(modulePaths) {
     try {
       const watcher = watch(dir, { persistent: true }, (_eventType, filename) => {
         if (!filename) return;
-        const name = normalizeFile(filename.toString());
+        const name = normalizeFile(resolve(dir, filename.toString()));
         if (!watchedFiles.has(name)) return;
         if (debounceTimer !== null) clearTimeout(debounceTimer);
-        debounceTimer = setTimeout(() => {
-          debounceTimer = null;
-          rebuild(false);
-        }, 40);
+        debounceTimer = setTimeout(rebuild, 40);
       });
       dirWatchers.set(dir, watcher);
     } catch {
@@ -63,20 +57,8 @@ function syncWatchers(modulePaths) {
   }
 }
 
-function rebuild(force = false) {
-  let source;
-  try {
-    source = readFileSync(inputPath, "utf8");
-  } catch (err) {
-    emit({
-      type: "error",
-      ms: 0,
-      lines: [`${inputArg}: failed to read source (${err.message})`],
-    });
-    return;
-  }
-  if (!force && source === lastSource) return;
-
+function rebuild() {
+  debounceTimer = null;
   const t0 = performance.now();
   const result = bundleTsx(inputPath, {
     autoMount: true,
@@ -96,7 +78,6 @@ function rebuild(force = false) {
     return;
   }
 
-  lastSource = source;
   const { code, map } = result;
   const mapData = map ? JSON.parse(map) : null;
   if (mapData) {
@@ -114,7 +95,7 @@ function rebuild(force = false) {
   emit({ type: "ok", path: outPath, ms, version });
 }
 
-rebuild(true);
+rebuild();
 
 function closeWatchers() {
   for (const watcher of dirWatchers.values()) watcher.close();

@@ -14,17 +14,10 @@ const ALLOWED_INTERNAL_DEPS = {
   "apus-layout": ["apus-style", "apus-text"],
   "apus-render": ["apus-gpu", "apus-text"],
   "apus-anim": [],
-  "apus-runtime": [
-    "apus-gpu",
-    "apus-text",
-    "apus-style",
-    "apus-layout",
-    "apus-render",
-    "apus-anim",
-  ],
-  "apus-js": ["apus-gpu", "apus-text", "apus-runtime"],
-  "apus-platform": ["apus-gpu", "apus-text"],
-  "apus-cli": [
+  "apus-runtime": ["apus-gpu", "apus-text", "apus-style", "apus-layout", "apus-anim"],
+  "apus-js": ["apus-runtime"],
+  "apus-platform": ["apus-gpu"],
+  "apus-app": [
     "apus-gpu",
     "apus-text",
     "apus-style",
@@ -35,6 +28,7 @@ const ALLOWED_INTERNAL_DEPS = {
     "apus-js",
     "apus-platform",
   ],
+  "apus-cli": ["apus-app", "apus-gpu", "apus-js", "apus-render", "apus-runtime", "apus-style"],
 };
 
 function run(cmd, args, opts = {}) {
@@ -70,10 +64,12 @@ function validateCargoGraph(packages, workspaceNames, allowlist) {
       continue;
     }
     const allowedSet = new Set(allowedInternal);
+    const actualInternal = new Set();
 
     for (const dep of pkg.dependencies) {
       const isInternal = workspaceNames.has(dep.name) || dep.name.startsWith("apus-");
       if (isInternal) {
+        actualInternal.add(dep.name);
         if (!allowedSet.has(dep.name)) {
           const hint =
             pkg.name === "apus-render" && dep.name === "apus-style"
@@ -96,6 +92,14 @@ function validateCargoGraph(packages, workspaceNames, allowlist) {
         const section = isDev ? "cargoDev" : "cargo";
         errors.push(
           `[deps] Unlisted external Cargo dependency "${dep.name}" in ${pkg.name} (kind=${dep.kind ?? "normal"}). Add it with justification to apus/deps-allowlist.json under "${section}", or remove it.`
+        );
+      }
+    }
+
+    for (const name of allowedSet) {
+      if (!actualInternal.has(name)) {
+        errors.push(
+          `[arch] Stale allowlist entry: ${pkg.name} lists "${name}" in ALLOWED_INTERNAL_DEPS but does not depend on it. Remove it so the layer map matches the real graph.`
         );
       }
     }
@@ -172,70 +176,34 @@ function verifySmokePng(pngOut, width, height) {
 function runSmoke() {
   const outDir = join(APUS_ROOT, "target", "verify", "smoke");
   mkdirSync(outDir, { recursive: true });
-  const jsOut = join(outDir, "chat.js");
-  const pngOut = join(outDir, "chat.png");
-  const baseJsOut = join(outDir, "base-parity.js");
-  const basePngOut = join(outDir, "base-parity.png");
-
-  run("node", [
-    join("packages", "apus-compiler", "src", "cli.mjs"),
-    join("examples", "chat.tsx"),
-    jsOut,
-  ]);
-
-  run("cargo", [
-    "run",
-    "--quiet",
-    "-p",
-    "apus-cli",
-    "--",
-    "render-js",
-    jsOut,
-    "--width",
-    "760",
-    "--height",
-    "500",
-    "--out",
-    pngOut,
-    "--stats",
-  ]);
-
-  const size = verifySmokePng(pngOut, 760, 500);
-  console.log(`[ok] smoke pipeline passed (${pngOut}, 760x500, ${size} bytes)`);
-
-  run("node", [
-    join("packages", "apus-compiler", "src", "cli.mjs"),
-    join("examples", "base-parity.tsx"),
-    baseJsOut,
-  ]);
-
-  run("cargo", [
-    "run",
-    "--quiet",
-    "-p",
-    "apus-cli",
-    "--",
-    "render-js",
-    baseJsOut,
-    "--width",
-    "1120",
-    "--height",
-    "760",
-    "--out",
-    basePngOut,
-    "--stats",
-  ]);
-
-  const baseSize = verifySmokePng(basePngOut, 1120, 760);
-  console.log(`[ok] smoke base parity passed (${basePngOut}, 1120x760, ${baseSize} bytes)`);
+  for (const [name, width, height] of [["chat", 760, 500], ["base-parity", 1120, 760], ["rich-chat", 560, 480], ["review-queue", 390, 440]]) {
+    const js = join(outDir, name + ".js");
+    const png = join(outDir, name + ".png");
+    run("node", [join("packages", "apus-compiler", "src", "cli.mjs"), join("examples", name + ".tsx"), js]);
+    run("cargo", [
+      "run", "--quiet", "-p", "apus-cli", "--", "render-js", js,
+      "--width", String(width), "--height", String(height), "--out", png, "--stats",
+      ...(name === "rich-chat" ? ["--wait", "80"] : []),
+    ]);
+    const size = verifySmokePng(png, width, height);
+    console.log("[ok] smoke", name, png, width + "x" + height, size, "bytes");
+  }
 }
 
 function runSelfTest() {
   const fakeWorkspace = new Set(Object.keys(ALLOWED_INTERNAL_DEPS));
   const emptyAllow = { cargo: new Set(), cargoDev: new Set(), npm: new Set() };
 
+  const fakePkg = (name, extra = []) => ({
+    name,
+    dependencies: [
+      ...(ALLOWED_INTERNAL_DEPS[name] ?? []).map((dep) => ({ name: dep, kind: null })),
+      ...extra,
+    ],
+  });
+
   const renderStyleViolation = validateCargoGraph(
-    [{ name: "apus-render", dependencies: [{ name: "apus-style", kind: null }] }],
+    [fakePkg("apus-render", [{ name: "apus-style", kind: null }])],
     fakeWorkspace,
     emptyAllow
   );
@@ -244,7 +212,7 @@ function runSelfTest() {
   }
 
   const runtimePlatformViolation = validateCargoGraph(
-    [{ name: "apus-runtime", dependencies: [{ name: "apus-platform", kind: null }] }],
+    [fakePkg("apus-runtime", [{ name: "apus-platform", kind: null }])],
     fakeWorkspace,
     emptyAllow
   );
@@ -253,12 +221,19 @@ function runSelfTest() {
   }
 
   const unlistedDepViolation = validateCargoGraph(
-    [{ name: "apus-style", dependencies: [{ name: "serde", kind: null }] }],
+    [fakePkg("apus-style", [{ name: "serde", kind: null }])],
     fakeWorkspace,
     emptyAllow
   );
   if (unlistedDepViolation.length !== 1 || !unlistedDepViolation[0].includes("deps-allowlist.json")) {
     throw new Error("self-test failed: expected unlisted external dep rejection");
+  }
+
+  if (
+    validateCargoGraph([fakePkg("apus-render")], fakeWorkspace, emptyAllow).length !== 0 ||
+    validateCargoGraph([fakePkg("apus-anim")], fakeWorkspace, emptyAllow).length !== 0
+  ) {
+    throw new Error("self-test failed: exact allowlist match should produce no errors");
   }
 
   console.log("[ok] self-test passed (3/3 violation classes caught)");
@@ -285,9 +260,14 @@ run("cargo", ["test", "--workspace"]);
 run("cargo", ["fmt", "--all", "--check"]);
 run("cargo", ["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]);
 run("node", [join("packages", "apus-runtime", "src", "runtime.test.mjs")]);
+run("node", [join("packages", "apus-runtime", "src", "chat.test.mjs")]);
 run("node", [join("packages", "apus-compiler", "src", "compiler.test.mjs")]);
 run("node", [join("packages", "apus-base", "src", "base.test.mjs")]);
+run("node", ["packages/apus-icons/src/icons.test.mjs"]);
+run("node", ["packages/apus-base/test/composition.test.mjs"]);
 
 if (args.has("--smoke")) {
   runSmoke();
+  run("node", ["--test", "scripts/interaction.test.mjs", "scripts/visual/pixels.test.mjs", "scripts/perf/run.test.mjs", "scripts/perf/native.test.mjs", "scripts/perf/layout-ab.test.mjs"]);
+  run("node", ["scripts/visual/run.mjs"]);
 }

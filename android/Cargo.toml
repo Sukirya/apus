@@ -1,0 +1,24 @@
+[workspace]
+
+[package]
+name = "apus-android"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+apus-gpu = { path = "../crates/apus-gpu" }
+apus-js = { path = "../crates/apus-js" }
+apus-render = { path = "../crates/apus-render" }
+apus-runtime = { path = "../crates/apus-runtime" }
+
+[profile.release]
+strip = true
+panic = "abort"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+rquickjs = { version = "0.9", default-features = false, features = ["bindgen"] }

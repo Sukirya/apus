@@ -1,0 +1,23 @@
+[package]
+name = "apus-desktop"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+apus-app = { path = "../../crates/apus-app" }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.release.package.apus-render]
+opt-level = 3
+
+[profile.release.package.apus-gpu]
+opt-level = 3

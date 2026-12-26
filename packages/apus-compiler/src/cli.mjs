@@ -1,16 +1,24 @@
 #!/usr/bin/env node
 import { mkdirSync, writeFileSync } from "node:fs";
 import { basename, dirname, relative, resolve } from "node:path";
+import { utilityInventory } from "./tailwind.mjs";
 import { bundleTsx } from "./compiler.mjs";
 
-const [, , input, output] = process.argv;
-if (!input) {
-  console.error("usage: node cli.mjs <input.tsx> [output.js]");
+const args = process.argv.slice(2);
+const sourceLocations = args.includes("--source-locations");
+const positional = args.filter(arg => arg !== "--source-locations");
+const [input, output] = positional;
+if (input === "--utilities") {
+  console.log(JSON.stringify(utilityInventory, null, 2));
+  process.exit(0);
+}
+if (!input || positional.length > 2 || positional.some(arg => arg.startsWith("--"))) {
+  console.error("usage: node cli.mjs <input.tsx> [output.js] [--source-locations]");
   process.exit(2);
 }
 
 const t0 = performance.now();
-const { code, map, diagnostics } = bundleTsx(input, { autoMount: true });
+const { code, map, diagnostics } = bundleTsx(input, { autoMount: true, sourceLocations });
 const ms = performance.now() - t0;
 
 if (diagnostics.length > 0) {

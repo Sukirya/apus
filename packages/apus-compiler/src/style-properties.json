@@ -44,12 +44,16 @@
   "cursor",
   "user-select",
   "opacity",
+  "line-height",
+  "letter-spacing",
+  "text-overflow",
   "font-size",
   "font-family",
   "font-weight",
   "object-fit",
   "scroll-stick",
   "transition",
+  "font-style",
   "text-align",
   "flex-grow",
   "flex-shrink",
@@ -66,5 +70,6 @@
   "z-index",
   "outline",
   "outline-width",
-  "outline-color"
+  "outline-color",
+  "caret-color"
 ]

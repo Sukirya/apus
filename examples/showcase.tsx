@@ -386,7 +386,7 @@ function IssueRow({ issue }: { issue: Issue }) {
           {isDone() && <Image src={ICON_CHECK} class="size-3" />}
         </View>
 
-        <Text class="w-[58px] shrink-0 text-[11px] font-mono text-faint">{issue.key}</Text>
+        <Text class="hidden sm:flex w-[58px] shrink-0 text-[11px] font-mono text-faint">{issue.key}</Text>
 
         <Text class="flex-1 text-[13px] font-semibold text-fg group-data-[done]:opacity-50">
           {issue.title}
@@ -395,7 +395,7 @@ function IssueRow({ issue }: { issue: Issue }) {
         <ToneBadge label={issue.priority} tone={priorityTone(issue.priority)} />
         <ToneBadge label={STATUS_LABEL[issue.status]} tone={statusTone(issue.status)} />
 
-        <View class="size-6 shrink-0 items-center justify-center rounded-full bg-accent-soft">
+        <View class="hidden sm:flex size-6 shrink-0 items-center justify-center rounded-full bg-accent-soft">
           <Text class="text-[10px] font-bold text-accent-fg">{issue.assignee}</Text>
         </View>
       </View>
@@ -405,7 +405,7 @@ function IssueRow({ issue }: { issue: Issue }) {
           <Text class="text-[10px] font-mono text-muted">{issue.area}</Text>
         </View>
         <Text class="flex-1 text-[11px] text-muted">{issue.summary}</Text>
-        <Text class="shrink-0 text-[10px] font-mono text-faint">{issue.updated}</Text>
+        <Text class="hidden sm:flex shrink-0 text-[10px] font-mono text-faint">{issue.updated}</Text>
       </View>
     </View>
   );
@@ -421,6 +421,7 @@ export default function Showcase() {
   const areaFilter = signal<"all" | Area>("all");
   const query = signal("");
   const draftTitle = signal("");
+  const panel = signal<"list" | "filters" | "details">("list");
   const selectedId = signal<number>(3);
 
   const filteredIssues = memo(() => {
@@ -508,13 +509,16 @@ export default function Showcase() {
 
   const actions: WorkspaceActions = {
     selectedId,
-    selectIssue: (id) => selectedId.set(id),
+    selectIssue: (id) => {
+      selectedId.set(id);
+      panel.set("details");
+    },
     toggleDone,
   };
 
   return (
     <View tokens={THEMES[theme()]} class="flex-row bg-page">
-      <View class="w-[220px] shrink-0 px-3 py-3.5 gap-4 bg-sidebar border-r border-r-line">
+      <View data-open={panel() === "filters"} class="hidden data-[open]:flex md:flex w-full md:w-[220px] shrink-0 px-3 py-3.5 gap-4 bg-sidebar border-r border-r-line">
         <View class="flex-row items-center justify-between px-1">
           <View class="flex-row items-center gap-2">
             <View class="size-7 items-center justify-center rounded-lg bg-[linear-gradient(135deg,#2563eb,#0ea5e9)]">
@@ -534,6 +538,9 @@ export default function Showcase() {
           </View>
         </View>
 
+        <View class="md:hidden">
+          <Button label="Show issues" onClick={() => panel.set("list")} />
+        </View>
         <View class="gap-1">
           <Text class="px-2 pb-1 text-[10px] font-semibold text-faint">VIEWS</Text>
           <NavItem
@@ -609,17 +616,20 @@ export default function Showcase() {
       </View>
 
       <WorkspaceContext.Provider value={actions}>
-        <View class="flex-1 flex-col">
-          <View class="shrink-0 flex-row items-center justify-between px-5 py-3 bg-panel border-b border-b-line">
+        <View data-panel={panel()} class="flex-1 flex-col data-[panel=filters]:hidden md:flex data-[panel=details]:hidden lg:flex">
+          <View class="shrink-0 gap-2 sm:flex-row sm:items-center sm:justify-between px-5 py-3 bg-panel border-b border-b-line">
             <View class="gap-0.5">
-              <Text class="text-base font-bold text-fg">Engineering Roadmap</Text>
+              <Text class="text-base font-bold tracking-tight text-fg">Engineering Roadmap</Text>
               <Text class="text-xs text-muted">
                 {filteredIssues().length} visible · {openCount()} open
               </Text>
             </View>
 
             <View class="flex-row items-center gap-2">
-              <View class="flex-row items-center gap-2 w-[210px] px-2.5 py-1.5 bg-input-bg border border-line rounded-lg">
+              <View class="md:hidden">
+                <Button label="Filters" size="sm" onClick={() => panel.set("filters")} />
+              </View>
+              <View class="flex-row items-center gap-2 flex-1 sm:flex-none sm:w-[210px] px-2.5 py-1.5 bg-input-bg border border-line rounded-lg">
                 <Image src={ICON_SEARCH} class="size-3.5 opacity-60" />
                 <Input
                   value={query()}
@@ -642,7 +652,7 @@ export default function Showcase() {
             </View>
           </View>
 
-          <View class="shrink-0 grid grid-cols-3 gap-3 px-5 pt-4">
+          <View class="hidden sm:grid shrink-0 grid-cols-3 gap-3 px-5 pt-4">
             <KpiCard
               label="ACTIVE WORK"
               value={String(openCount())}
@@ -697,8 +707,11 @@ export default function Showcase() {
         </View>
       </WorkspaceContext.Provider>
 
-      <View class="w-[300px] shrink-0 flex-col bg-panel border-l border-l-line">
+      <View data-open={panel() === "details"} class="hidden data-[open]:flex lg:flex flex-1 lg:flex-none lg:w-[300px] shrink-0 flex-col bg-panel border-l border-l-line">
         <View class="flex-row items-center justify-between px-4 py-3 border-b border-b-line">
+          <View class="lg:hidden">
+            <Button label="Back" size="sm" onClick={() => panel.set("list")} />
+          </View>
           <Text class="text-xs font-mono font-bold text-accent-fg">{selectedIssue().key}</Text>
           <ToneBadge
             label={STATUS_LABEL[selectedIssue().status]}

@@ -1,0 +1,16 @@
+[package]
+name = "apus-app"
+version.workspace = true
+edition.workspace = true
+description = "Apus application host: window loop, JS host wiring, dev HMR, and event dispatch"
+
+[dependencies]
+apus-gpu = { path = "../apus-gpu" }
+apus-text = { path = "../apus-text" }
+apus-style = { path = "../apus-style" }
+apus-layout = { path = "../apus-layout" }
+apus-render = { path = "../apus-render" }
+apus-anim = { path = "../apus-anim" }
+apus-runtime = { path = "../apus-runtime" }
+apus-js = { path = "../apus-js" }
+apus-platform = { path = "../apus-platform" }

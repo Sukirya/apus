@@ -1,6 +1,6 @@
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::cache::LruCache;
 pub use crate::png::decode_png;
 pub use crate::svg::rasterize_svg;
 
@@ -11,15 +11,16 @@ pub struct DecodedImage {
     pub pixels: Arc<[u8]>,
 }
 
-type ImageCacheMap = HashMap<(u32, u32), HashMap<String, Option<Arc<DecodedImage>>>>;
-
-struct ImageCache {
-    buckets: ImageCacheMap,
-    count: usize,
-}
+type ImageCacheKey = ((u32, u32), String);
+type ImageCache = LruCache<ImageCacheKey, Option<Arc<DecodedImage>>>;
 
 static IMAGE_CACHE: OnceLock<Mutex<ImageCache>> = OnceLock::new();
-const MAX_IMAGE_CACHE: usize = 256;
+const MAX_IMAGE_CACHE_ENTRIES: usize = 256;
+const MAX_IMAGE_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+pub(crate) fn image_weight(image: &Option<Arc<DecodedImage>>) -> usize {
+    image.as_ref().map_or(64, |img| img.pixels.len().max(64))
+}
 
 pub fn load_image(src: &str, target_w: u32, target_h: u32) -> Option<Arc<DecodedImage>> {
     let trimmed = src.trim();
@@ -27,30 +28,23 @@ pub fn load_image(src: &str, target_w: u32, target_h: u32) -> Option<Arc<Decoded
         return None;
     }
     let is_svg = trimmed.starts_with("<svg") || trimmed.starts_with("data:image/svg+xml") || trimmed.ends_with(".svg");
-    let size_key = if is_svg { (target_w.clamp(1, 1024), target_h.clamp(1, 1024)) } else { (0, 0) };
-    let cache = IMAGE_CACHE.get_or_init(|| Mutex::new(ImageCache { buckets: HashMap::new(), count: 0 }));
-    if let Some(hit) = cache.lock().expect("image cache lock").buckets.get(&size_key).and_then(|b| b.get(trimmed)) {
+    let (tw, th) = if is_svg { (target_w.clamp(1, 1024), target_h.clamp(1, 1024)) } else { (0, 0) };
+    let cache = IMAGE_CACHE.get_or_init(|| Mutex::new(LruCache::new(MAX_IMAGE_CACHE_ENTRIES, MAX_IMAGE_CACHE_BYTES)));
+    let key = ((tw, th), trimmed.to_string());
+    if let Some(hit) = cache.lock().expect("image cache lock").get(&key) {
         return hit.clone();
     }
-
     let decoded = if trimmed.starts_with("<svg") {
-        rasterize_svg(trimmed, size_key.0, size_key.1)
+        rasterize_svg(trimmed, tw, th)
     } else if trimmed.starts_with("data:") {
-        decode_data_url(trimmed, size_key.0, size_key.1)
+        decode_data_url(trimmed, tw, th)
     } else if trimmed.ends_with(".svg") {
-        std::fs::read_to_string(trimmed).ok().and_then(|s| rasterize_svg(&s, size_key.0, size_key.1))
+        std::fs::read_to_string(trimmed).ok().and_then(|s| rasterize_svg(&s, tw, th))
     } else {
         std::fs::read(trimmed).ok().and_then(|b| decode_png(&b))
     }
     .map(Arc::new);
-
-    let mut guard = cache.lock().expect("image cache lock");
-    if guard.count >= MAX_IMAGE_CACHE {
-        guard.buckets.clear();
-        guard.count = 0;
-    }
-    guard.buckets.entry(size_key).or_default().insert(trimmed.to_string(), decoded.clone());
-    guard.count += 1;
+    cache.lock().expect("image cache lock").insert(key, decoded.clone(), image_weight(&decoded));
     decoded
 }
 
@@ -59,8 +53,9 @@ fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let (Some(h), Some(l)) = ((b[i + 1] as char).to_digit(16), (b[i + 2] as char).to_digit(16)) {
+        let hex = |o: usize| (b.get(o).copied().map(|c| c as char)).and_then(|c| c.to_digit(16));
+        if b[i] == b'%' {
+            if let (Some(h), Some(l)) = (hex(i + 1), hex(i + 2)) {
                 out.push((h * 16 + l) as u8);
                 i += 3;
                 continue;
@@ -88,9 +83,7 @@ fn decode_data_url(src: &str, target_w: u32, target_h: u32) -> Option<DecodedIma
 
 pub(crate) fn base64_decode(input: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(input.len() * 3 / 4);
-    let mut buf = 0u32;
-    let mut bits = 0u32;
-    let mut padded = false;
+    let (mut buf, mut bits, mut padded) = (0u32, 0u32, false);
     for &b in input.as_bytes() {
         let v = match b {
             b'A'..=b'Z' => b - b'A',

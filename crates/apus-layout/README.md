@@ -7,6 +7,8 @@
 
 ## Invariants
 
+- Non-wrapping rows measure auto-height children at their post-shrink widths. Wrapped rows stretch within a line.
+
 - Grid containers (`display: grid`) resolve column tracks against inner width: `Npx` and `N%` are fixed, `fr` shares remaining space (after all fixed tracks and gaps), and `auto` in a column track shares remaining space equally with `fr` (simple behavior, not content-sized). An empty `grid-template-columns` defaults to a single column.
 - Row tracks resolve against inner height when known; `auto` rows take the tallest child in the row (plus margins), explicit `grid-template-rows` `px`/`%`/`fr` override, and `fr` rows split remaining space only when height is known. With unknown height (`measure`), `fr` rows fall back to content height.
 - Children flow row-major; `grid-column`/`grid-row: span N` reserve cells and the cursor skips occupied cells. Absolute children keep overlay semantics and paint after grid children.

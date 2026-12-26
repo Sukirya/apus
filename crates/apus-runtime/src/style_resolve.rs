@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use apus_anim::Easing as AnimEasing;
 use apus_gpu::{Color, DrawCmd, Rect as GpuRect};
 use apus_layout::Rect;
-use apus_style::{Style, StyleCondition, TransitionEasing};
+use apus_style::{Style, StyleCondition, StyleMutation, TransitionEasing, VariantRule};
 
 use crate::types::{NodeId, NodeKind, RuntimeError, TreeOp, UiNode};
 
@@ -17,37 +17,7 @@ pub(crate) fn to_anim_easing(e: TransitionEasing) -> AnimEasing {
 }
 
 pub(crate) fn style_affects_layout(a: &Style, b: &Style) -> bool {
-    a.display != b.display
-        || a.flex_direction != b.flex_direction
-        || a.flex_wrap != b.flex_wrap
-        || a.align_items != b.align_items
-        || a.justify_content != b.justify_content
-        || a.width != b.width
-        || a.height != b.height
-        || a.min_width != b.min_width
-        || a.min_height != b.min_height
-        || a.max_width != b.max_width
-        || a.max_height != b.max_height
-        || a.padding != b.padding
-        || a.margin != b.margin
-        || a.gap != b.gap
-        || a.font_size != b.font_size
-        || a.font_family != b.font_family
-        || a.font_weight != b.font_weight
-        || a.flex_grow != b.flex_grow
-        || a.flex_shrink != b.flex_shrink
-        || a.position != b.position
-        || a.top != b.top
-        || a.left != b.left
-        || a.right != b.right
-        || a.bottom != b.bottom
-        || a.overflow != b.overflow
-        || a.scroll_stick != b.scroll_stick
-        || a.grid_template_columns != b.grid_template_columns
-        || a.grid_template_rows != b.grid_template_rows
-        || a.grid_column_span != b.grid_column_span
-        || a.grid_row_span != b.grid_row_span
-        || a.z_index != b.z_index
+    a.layout != b.layout
 }
 
 pub(crate) fn scale_alpha(c: Color, opacity: f32) -> Color {
@@ -84,57 +54,127 @@ pub(crate) fn update_clip(cmds: &mut Vec<DrawCmd>, active: &mut Option<(GpuRect,
     *active = next;
 }
 
-pub(crate) fn validate_style_decl(id: NodeId, key: &str, value: &str) -> Result<(), RuntimeError> {
-    if !Style::is_known_property(key) {
-        return Err(RuntimeError::InvalidStyle { id, key: key.to_string(), value: value.to_string() });
-    }
-    if value.contains("var(--") {
-        return Ok(());
-    }
-    let mut probe = Style::default();
-    probe.set(key, value).map_err(|_| RuntimeError::InvalidStyle { id, key: key.to_string(), value: value.to_string() })
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum VarPart {
+    Lit(String),
+    Token { name: String, fallback: Option<String> },
 }
 
-pub(crate) fn lookup_token<'a>(nodes: &'a BTreeMap<NodeId, UiNode>, start: NodeId, name: &str) -> Option<&'a str> {
-    let mut cur = Some(start);
-    while let Some(id) = cur {
-        let node = nodes.get(&id)?;
-        if let Some(val) = node.tokens.get(name) {
-            return Some(val.as_str());
-        }
-        cur = node.parent;
-    }
-    None
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum DeclValue {
+    Static(StyleMutation),
+    Dynamic(Option<Vec<VarPart>>),
 }
 
-pub(crate) fn resolve_var_value(nodes: &BTreeMap<NodeId, UiNode>, id: NodeId, raw: &str) -> Option<String> {
-    if !raw.contains("var(--") {
-        return Some(raw.to_string());
-    }
-    let mut out = String::with_capacity(raw.len());
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct StyleDecl {
+    pub(crate) key: String,
+    pub(crate) value: DeclValue,
+}
+
+fn parse_var_parts(raw: &str) -> Option<Vec<VarPart>> {
+    let mut parts = Vec::new();
     let mut rest = raw;
     while let Some(start) = rest.find("var(--") {
-        out.push_str(&rest[..start]);
+        if start > 0 {
+            parts.push(VarPart::Lit(rest[..start].to_string()));
+        }
         let after = &rest[start + 6..];
         let close = after.find(')')?;
         let inner = &after[..close];
         let (name, fallback) = match inner.split_once(',') {
-            Some((n, fb)) => (n.trim(), Some(fb.trim())),
-            None => (inner.trim(), None),
+            Some((n, fb)) => (n.trim().to_string(), Some(fb.trim().to_string())),
+            None => (inner.trim().to_string(), None),
         };
-        if let Some(resolved) = lookup_token(nodes, id, name) {
-            out.push_str(resolved);
-        } else {
-            out.push_str(fallback?);
-        }
+        parts.push(VarPart::Token { name, fallback });
         rest = &after[close + 1..];
     }
-    out.push_str(rest);
-    Some(out)
+    if !rest.is_empty() {
+        parts.push(VarPart::Lit(rest.to_string()));
+    }
+    Some(parts)
+}
+
+impl StyleDecl {
+    pub(crate) fn compile_checked(id: NodeId, key: &str, value: &str) -> Result<StyleDecl, RuntimeError> {
+        if !Style::is_known_property(key) {
+            return Err(RuntimeError::InvalidStyle { id, key: key.to_string(), value: value.to_string() });
+        }
+        let decl_value = if value.contains("var(--") {
+            DeclValue::Dynamic(parse_var_parts(value))
+        } else {
+            match StyleMutation::parse(key, value) {
+                Ok(mutation) => DeclValue::Static(mutation),
+                Err(_) => {
+                    return Err(RuntimeError::InvalidStyle { id, key: key.to_string(), value: value.to_string() })
+                }
+            }
+        };
+        Ok(StyleDecl { key: key.to_string(), value: decl_value })
+    }
+
+    fn apply(&self, nodes: &BTreeMap<NodeId, UiNode>, id: NodeId, style: &mut Style) {
+        match &self.value {
+            DeclValue::Static(mutation) => mutation.apply(style),
+            DeclValue::Dynamic(parts) => {
+                let Some(parts) = parts else { return };
+                let mut out = String::new();
+                for part in parts {
+                    match part {
+                        VarPart::Lit(s) => out.push_str(s),
+                        VarPart::Token { name, fallback } => match lookup_token(nodes, id, name) {
+                            Some(resolved) => out.push_str(resolved),
+                            None => match fallback {
+                                Some(fb) => out.push_str(fb),
+                                None => return,
+                            },
+                        },
+                    }
+                }
+                let _ = style.set(&self.key, &out);
+            }
+        }
+    }
+}
+
+pub(crate) fn compile_decls(id: NodeId, decls: &[(String, String)]) -> Result<Vec<StyleDecl>, RuntimeError> {
+    decls.iter().map(|(k, v)| StyleDecl::compile_checked(id, k, v)).collect()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CompiledVariantRule {
+    pub(crate) conditions: Vec<StyleCondition>,
+    pub(crate) decl: StyleDecl,
+}
+
+pub(crate) fn compile_variants(id: NodeId, rules: &[VariantRule]) -> Result<Vec<CompiledVariantRule>, RuntimeError> {
+    rules
+        .iter()
+        .map(|rule| {
+            Ok(CompiledVariantRule {
+                conditions: rule.conditions.clone(),
+                decl: StyleDecl::compile_checked(id, &rule.key, &rule.value)?,
+            })
+        })
+        .collect()
+}
+
+fn style_chain(nodes: &BTreeMap<NodeId, UiNode>, mut next: Option<NodeId>) -> impl Iterator<Item = (NodeId, &UiNode)> {
+    std::iter::from_fn(move || {
+        let id = next?;
+        let node = nodes.get(&id)?;
+        next = if node.style_boundary.is_some() { None } else { node.parent };
+        Some((id, node))
+    })
+}
+
+pub(crate) fn lookup_token<'a>(nodes: &'a BTreeMap<NodeId, UiNode>, start: NodeId, name: &str) -> Option<&'a str> {
+    style_chain(nodes, Some(start)).find_map(|(_, node)| node.tokens.get(name).map(String::as_str))
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct InteractionState {
+    pub(crate) viewport_width: u16,
     pub(crate) hovered: Option<NodeId>,
     pub(crate) active: Option<NodeId>,
     pub(crate) focused: Option<NodeId>,
@@ -142,15 +182,7 @@ pub(crate) struct InteractionState {
 }
 
 pub(crate) fn find_group_ancestor(nodes: &BTreeMap<NodeId, UiNode>, id: NodeId) -> Option<NodeId> {
-    let mut cur = nodes.get(&id)?.parent;
-    while let Some(anc) = cur {
-        let node = nodes.get(&anc)?;
-        if node.is_group {
-            return Some(anc);
-        }
-        cur = node.parent;
-    }
-    None
+    style_chain(nodes, Some(id)).skip(1).find_map(|(id, node)| node.is_group.then_some(id))
 }
 
 pub(crate) fn condition_matches(
@@ -161,7 +193,15 @@ pub(crate) fn condition_matches(
     state: InteractionState,
     cond: &StyleCondition,
 ) -> bool {
+    let group = || group_id.and_then(|gid| nodes.get(&gid));
+    let group_focus = |slot: Option<NodeId>| {
+        group_id.is_some_and(|gid| nodes.get(&gid).is_some_and(|g| !g.disabled && slot == Some(gid)))
+    };
     match cond {
+        StyleCondition::MinWidth(min) => state.viewport_width >= *min,
+        StyleCondition::Dark => style_chain(nodes, Some(id))
+            .find_map(|(_, node)| node.data.get("theme"))
+            .is_some_and(|theme| theme == "dark"),
         StyleCondition::Hover => !node.disabled && state.hovered == Some(id),
         StyleCondition::Active => !node.disabled && state.active == Some(id),
         StyleCondition::Focus => !node.disabled && state.focused == Some(id),
@@ -169,20 +209,12 @@ pub(crate) fn condition_matches(
         StyleCondition::Disabled => node.disabled,
         StyleCondition::DataPresent(k) => node.data.contains_key(k),
         StyleCondition::DataEquals { key, value } => node.data.get(key).is_some_and(|v| v == value),
-        StyleCondition::GroupHover => {
-            group_id.is_some_and(|gid| nodes.get(&gid).is_some_and(|g| !g.disabled) && state.hovered == Some(gid))
-        }
-        StyleCondition::GroupActive => {
-            group_id.is_some_and(|gid| nodes.get(&gid).is_some_and(|g| !g.disabled) && state.active == Some(gid))
-        }
-        StyleCondition::GroupFocus => {
-            group_id.is_some_and(|gid| nodes.get(&gid).is_some_and(|g| !g.disabled) && state.focused == Some(gid))
-        }
-        StyleCondition::GroupDataPresent(k) => {
-            group_id.is_some_and(|gid| nodes.get(&gid).is_some_and(|g| g.data.contains_key(k)))
-        }
+        StyleCondition::GroupHover => group_focus(state.hovered),
+        StyleCondition::GroupActive => group_focus(state.active),
+        StyleCondition::GroupFocus => group_focus(state.focused),
+        StyleCondition::GroupDataPresent(k) => group().is_some_and(|g| g.data.contains_key(k)),
         StyleCondition::GroupDataEquals { key, value } => {
-            group_id.is_some_and(|gid| nodes.get(&gid).is_some_and(|g| g.data.get(key).is_some_and(|v| v == value)))
+            group().is_some_and(|g| g.data.get(key).is_some_and(|v| v == value))
         }
     }
 }
@@ -192,24 +224,19 @@ pub(crate) fn resolve_node_style(nodes: &BTreeMap<NodeId, UiNode>, id: NodeId, s
         return Style::default();
     };
     let mut style = Style::default();
-    let apply = |style: &mut Style, key: &str, value: &str| {
-        if let Some(resolved) = resolve_var_value(nodes, id, value) {
-            let _ = style.set(key, &resolved);
-        }
-    };
-    for (k, v) in &node.class_base {
-        apply(&mut style, k, v);
+    for decl in &node.class_base {
+        decl.apply(nodes, id, &mut style);
     }
     if !node.variant_rules.is_empty() {
         let group_id = find_group_ancestor(nodes, id);
         for rule in &node.variant_rules {
             if rule.conditions.iter().all(|c| condition_matches(nodes, id, node, group_id, state, c)) {
-                apply(&mut style, &rule.key, &rule.value);
+                rule.decl.apply(nodes, id, &mut style);
             }
         }
     }
-    for (k, v) in &node.inline_decls {
-        apply(&mut style, k, v);
+    for decl in &node.inline_decls {
+        decl.apply(nodes, id, &mut style);
     }
     style
 }
@@ -249,6 +276,7 @@ pub(crate) fn leaf_op_id(op: &TreeOp) -> Option<NodeId> {
         | TreeOp::SetPlaceholder { id, .. }
         | TreeOp::SetSrc { id, .. }
         | TreeOp::SetMultiline { id, .. }
+        | TreeOp::SetScrollY { id, .. }
         | TreeOp::SetAutoScroll { id, .. }
         | TreeOp::SetEvent { id, .. } => Some(*id),
         TreeOp::Create { .. }
@@ -261,49 +289,22 @@ pub(crate) fn leaf_op_id(op: &TreeOp) -> Option<NodeId> {
 }
 
 pub(crate) fn apply_leaf_update(node: &mut UiNode, op: &TreeOp) -> LeafEffect {
+    let effect = |changed: bool, kind: LeafEffect| if changed { kind } else { LeafEffect::None };
     match op {
         TreeOp::SetText { text, .. } => {
             let changed = node.set_text(text);
-            if changed {
-                node.undo_stack.clear();
-                node.redo_stack.clear();
-            }
-            if !changed {
-                LeafEffect::None
-            } else if node.kind == NodeKind::Text || node.multiline {
-                LeafEffect::Layout
-            } else {
-                LeafEffect::Paint
-            }
+            let layout = node.is_kind(NodeKind::Text) || node.is_multiline();
+            effect(changed, if layout { LeafEffect::Layout } else { LeafEffect::Paint })
         }
-        TreeOp::SetPlaceholder { text, .. } => {
-            if node.set_placeholder(text) {
-                LeafEffect::Paint
-            } else {
-                LeafEffect::None
-            }
+        TreeOp::SetPlaceholder { text, .. } => effect(node.set_placeholder(text), LeafEffect::Paint),
+        TreeOp::SetSrc { src, .. } => effect(node.set_src(src), LeafEffect::Paint),
+        TreeOp::SetMultiline { multiline, .. } => effect(node.set_multiline(*multiline), LeafEffect::Layout),
+        TreeOp::SetScrollY { y, .. } => {
+            let pinned = node.stick_to_bottom();
+            node.set_stick_to_bottom(false);
+            effect(node.set_scroll_y(y.max(0.0)) || pinned, LeafEffect::Layout)
         }
-        TreeOp::SetSrc { src, .. } => {
-            if node.set_src(src) {
-                LeafEffect::Paint
-            } else {
-                LeafEffect::None
-            }
-        }
-        TreeOp::SetMultiline { multiline, .. } => {
-            if node.set_multiline(*multiline) {
-                LeafEffect::Layout
-            } else {
-                LeafEffect::None
-            }
-        }
-        TreeOp::SetAutoScroll { enabled, .. } => {
-            if node.set_auto_scroll(*enabled) {
-                LeafEffect::Layout
-            } else {
-                LeafEffect::None
-            }
-        }
+        TreeOp::SetAutoScroll { enabled, .. } => effect(node.set_auto_scroll(*enabled), LeafEffect::Layout),
         TreeOp::SetEvent { event, handler, .. } => {
             node.set_event(*event, *handler);
             LeafEffect::None

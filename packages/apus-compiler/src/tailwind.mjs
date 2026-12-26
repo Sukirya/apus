@@ -1,96 +1,94 @@
-const STATIC_UTILITIES = {
-  flex: [["display", "flex"]],
-  grid: [["display", "grid"]],
-  hidden: [["display", "none"]],
-  "flex-row": [["flex-direction", "row"]],
-  "flex-col": [["flex-direction", "column"]],
-  "flex-wrap": [["flex-wrap", "wrap"]],
-  "flex-nowrap": [["flex-wrap", "nowrap"]],
-  "flex-1": [
-    ["flex-grow", "1"],
-    ["flex-shrink", "1"],
-  ],
-  "flex-none": [
-    ["flex-grow", "0"],
-    ["flex-shrink", "0"],
-  ],
-  grow: [["flex-grow", "1"]],
-  "grow-0": [["flex-grow", "0"]],
-  shrink: [["flex-shrink", "1"]],
-  "shrink-0": [["flex-shrink", "0"]],
-  "items-start": [["align-items", "start"]],
-  "items-center": [["align-items", "center"]],
-  "items-end": [["align-items", "end"]],
-  "items-stretch": [["align-items", "stretch"]],
-  "justify-start": [["justify-content", "start"]],
-  "justify-center": [["justify-content", "center"]],
-  "justify-end": [["justify-content", "end"]],
-  "justify-between": [["justify-content", "space-between"]],
-  relative: [["position", "relative"]],
-  absolute: [["position", "absolute"]],
-  "overflow-visible": [["overflow", "visible"]],
-  "overflow-hidden": [["overflow", "hidden"]],
-  "overflow-scroll": [["overflow", "scroll"]],
-  "overflow-auto": [["overflow", "auto"]],
-  "font-normal": [["font-weight", "400"]],
-  "font-medium": [["font-weight", "400"]],
-  "font-semibold": [["font-weight", "600"]],
-  "font-bold": [["font-weight", "700"]],
-  "font-sans": [["font-family", "sans-serif"]],
-  "font-mono": [["font-family", "monospace"]],
-  "text-left": [["text-align", "left"]],
-  "text-center": [["text-align", "center"]],
-  "text-right": [["text-align", "right"]],
-  "text-xs": [["font-size", "12px"]],
-  "text-sm": [["font-size", "14px"]],
-  "text-base": [["font-size", "16px"]],
-  "text-lg": [["font-size", "18px"]],
-  "text-xl": [["font-size", "20px"]],
-  "text-2xl": [["font-size", "24px"]],
-  "text-3xl": [["font-size", "30px"]],
-  "select-none": [["user-select", "none"]],
-  "select-text": [["user-select", "text"]],
-  "cursor-auto": [["cursor", "auto"]],
-  "cursor-default": [["cursor", "default"]],
-  "cursor-pointer": [["cursor", "pointer"]],
-  "cursor-text": [["cursor", "text"]],
-  "object-cover": [["object-fit", "cover"]],
-  "object-contain": [["object-fit", "contain"]],
-  "object-fill": [["object-fit", "fill"]],
-  "scroll-stick-bottom": [["scroll-stick", "bottom"]],
-  "scroll-stick-none": [["scroll-stick", "none"]],
-  "shadow-none": [["box-shadow", "none"]],
-  "shadow-sm": [["box-shadow", "0px 1px 2px #00000022"]],
-  shadow: [["box-shadow", "0px 2px 6px #00000033"]],
-  "shadow-md": [["box-shadow", "0px 4px 12px #00000044"]],
-  "shadow-lg": [["box-shadow", "0px 8px 20px #00000055"]],
-  "outline-none": [["outline", "none"]],
-  outline: [["outline-width", "1px"]],
-  "outline-0": [["outline-width", "0px"]],
-  "outline-1": [["outline-width", "1px"]],
-  "outline-2": [["outline-width", "2px"]],
-  "outline-4": [["outline-width", "4px"]],
-  border: [["border-width", "1px"]],
-  "border-0": [["border-width", "0px"]],
-  "border-2": [["border-width", "2px"]],
-  "border-4": [["border-width", "4px"]],
-  "border-t": [["border-top-width", "1px"]],
-  "border-r": [["border-right-width", "1px"]],
-  "border-b": [["border-bottom-width", "1px"]],
-  "border-l": [["border-left-width", "1px"]],
-  "border-t-0": [["border-top-width", "0px"]],
-  "border-r-0": [["border-right-width", "0px"]],
-  "border-b-0": [["border-bottom-width", "0px"]],
-  "border-l-0": [["border-left-width", "0px"]],
-  "border-t-2": [["border-top-width", "2px"]],
-  "border-r-2": [["border-right-width", "2px"]],
-  "border-b-2": [["border-bottom-width", "2px"]],
-  "border-l-2": [["border-left-width", "2px"]],
-  "border-t-4": [["border-top-width", "4px"]],
-  "border-r-4": [["border-right-width", "4px"]],
-  "border-b-4": [["border-bottom-width", "4px"]],
-  "border-l-4": [["border-left-width", "4px"]],
-};
+const SIDE_PROP = { t: "top", r: "right", b: "bottom", l: "left" };
+
+const STATIC_UTILITIES = {};
+function addStatic(prop, entries) {
+  for (const [key, value] of Object.entries(entries)) {
+    STATIC_UTILITIES[key] = [[prop, value]];
+  }
+}
+function addRaw(entries) {
+  for (const [key, value] of Object.entries(entries)) {
+    STATIC_UTILITIES[key] = value;
+  }
+}
+
+addStatic("display", { flex: "flex", grid: "grid", hidden: "none" });
+addStatic("flex-direction", { "flex-row": "row", "flex-col": "column" });
+addStatic("flex-wrap", { "flex-wrap": "wrap", "flex-nowrap": "nowrap" });
+addRaw({
+  "flex-1": [["flex-grow", "1"], ["flex-shrink", "1"]],
+  "flex-none": [["flex-grow", "0"], ["flex-shrink", "0"]],
+});
+addStatic("flex-grow", { grow: "1", "grow-0": "0" });
+addStatic("flex-shrink", { shrink: "1", "shrink-0": "0" });
+addStatic("align-items", { "items-start": "start", "items-center": "center", "items-end": "end", "items-stretch": "stretch" });
+addStatic("justify-content", {
+  "justify-start": "start",
+  "justify-center": "center",
+  "justify-end": "end",
+  "justify-between": "space-between",
+});
+addStatic("position", { relative: "relative", absolute: "absolute" });
+addStatic("overflow", {
+  "overflow-visible": "visible",
+  "overflow-hidden": "hidden",
+  "overflow-scroll": "scroll",
+  "overflow-auto": "auto",
+});
+addStatic("font-weight", {
+  "font-normal": "400",
+  "font-medium": "500",
+  "font-semibold": "600",
+  "font-bold": "700",
+});
+addStatic("font-style", { italic: "italic", "not-italic": "normal" });
+addStatic("text-overflow", { truncate: "ellipsis", "text-clip": "clip" });
+addStatic("letter-spacing", {
+  "tracking-tighter": "-0.8px", "tracking-tight": "-0.4px", "tracking-normal": "0px",
+  "tracking-wide": "0.4px", "tracking-wider": "0.8px", "tracking-widest": "1.6px",
+});
+addStatic("font-family", { "font-sans": "sans-serif", "font-mono": "monospace" });
+addStatic("text-align", { "text-left": "left", "text-center": "center", "text-right": "right" });
+addStatic("font-size", {
+  "text-xs": "12px",
+  "text-sm": "14px",
+  "text-base": "16px",
+  "text-lg": "18px",
+  "text-xl": "20px",
+  "text-2xl": "24px",
+  "text-3xl": "30px",
+  "text-4xl": "36px",
+  "text-5xl": "48px",
+  "text-6xl": "60px",
+});
+addStatic("user-select", { "select-none": "none", "select-text": "text" });
+addStatic("cursor", { "cursor-auto": "auto", "cursor-default": "default", "cursor-pointer": "pointer", "cursor-text": "text" });
+addStatic("object-fit", { "object-cover": "cover", "object-contain": "contain", "object-fill": "fill" });
+addStatic("scroll-stick", { "scroll-stick-bottom": "bottom", "scroll-stick-none": "none" });
+addStatic("box-shadow", {
+  "shadow-none": "none",
+  "shadow-sm": "0px 1px 2px #00000022",
+  shadow: "0px 2px 6px #00000033",
+  "shadow-md": "0px 4px 12px #00000044",
+  "shadow-lg": "0px 8px 20px #00000055",
+});
+addStatic("outline", { "outline-none": "none" });
+addStatic("outline-width", {
+  outline: "1px",
+  "outline-0": "0px",
+  "outline-1": "1px",
+  "outline-2": "2px",
+  "outline-4": "4px",
+});
+addStatic("border-width", { border: "1px", "border-0": "0px", "border-2": "2px", "border-4": "4px" });
+for (const side of ["t", "r", "b", "l"]) {
+  addStatic(`border-${SIDE_PROP[side]}-width`, { [`border-${side}`]: "1px" });
+}
+for (const [suffix, width] of [["-0", "0px"], ["-2", "2px"], ["-4", "4px"]]) {
+  for (const side of ["t", "r", "b", "l"]) {
+    STATIC_UTILITIES[`border-${side}${suffix}`] = [[`border-${SIDE_PROP[side]}-width`, width]];
+  }
+}
 
 const RADIUS_SCALE = {
   none: "0px",
@@ -116,7 +114,9 @@ const FRACTION_PERCENT = {
   "4/5": "80%",
 };
 
+const BREAKPOINTS = { sm: 640, md: 768, lg: 1024, xl: 1280, "2xl": 1536 };
 const SIMPLE_VARIANTS = new Set([
+  "dark",
   "hover",
   "active",
   "focus",
@@ -127,11 +127,7 @@ const SIMPLE_VARIANTS = new Set([
   "group-focus",
 ]);
 
-const KNOWN_COLOR_KEYWORDS = {
-  transparent: "transparent",
-  white: "#ffffff",
-  black: "#000000",
-};
+const KNOWN_COLOR_KEYWORDS = { transparent: "transparent", white: "#ffffff", black: "#000000" };
 
 const EASING_MAP = {
   "ease-linear": "linear",
@@ -140,40 +136,71 @@ const EASING_MAP = {
   "ease-in-out": "ease-in-out",
 };
 
-const SIDE_PROP = {
-  t: "top",
-  r: "right",
-  b: "bottom",
-  l: "left",
-};
-
 const SUGGESTION_POOL = [
   ...Object.keys(STATIC_UTILITIES),
-  "group",
-  "transition",
-  "transition-none",
-  "duration-150",
-  "ease-out",
-  "rounded",
-  "rounded-md",
-  "rounded-lg",
-  "rounded-xl",
-  "rounded-full",
-  "p-2",
-  "p-4",
-  "px-3",
-  "py-2",
-  "gap-2",
-  "w-full",
-  "h-full",
-  "bg-transparent",
-  "text-white",
-  "border-transparent",
+  ..."group transition transition-none duration-150 ease-out rounded rounded-md rounded-lg rounded-xl rounded-full p-2 p-4 px-3 py-2 gap-2 w-full h-full bg-transparent text-white border-transparent".split(" "),
 ];
+
+const PADDING_PROPS = {
+  p: ["padding"],
+  px: ["padding-left", "padding-right"],
+  py: ["padding-top", "padding-bottom"],
+  pt: ["padding-top"],
+  pr: ["padding-right"],
+  pb: ["padding-bottom"],
+  pl: ["padding-left"],
+};
+const MARGIN_PROPS = {
+  m: ["margin"],
+  mx: ["margin-left", "margin-right"],
+  my: ["margin-top", "margin-bottom"],
+  mt: ["margin-top"],
+  mr: ["margin-right"],
+  mb: ["margin-bottom"],
+  ml: ["margin-left"],
+};
+const DIMENSION_PROPS = [
+  ["min-w-", "min-width"],
+  ["min-h-", "min-height"],
+  ["max-w-", "max-width"],
+  ["max-h-", "max-height"],
+  ["w-", "width"],
+  ["h-", "height"],
+];
+const INSET_PROPS = [
+  ["inset-", ["top", "right", "bottom", "left"]],
+  ["top-", ["top"]],
+  ["right-", ["right"]],
+  ["bottom-", ["bottom"]],
+  ["left-", ["left"]],
+];
+const GRID_TRACK_PROPS = [
+  ["grid-cols-", "grid-template-columns"],
+  ["grid-rows-", "grid-template-rows"],
+];
+const GRID_SPAN_PROPS = [
+  ["col-span-", "grid-column"],
+  ["row-span-", "grid-row"],
+];
+export const utilityInventory = {
+  static: Object.keys(STATIC_UTILITIES),
+  variants: [...SIMPLE_VARIANTS, "data-[state=open]", "group-data-[active]"],
+  breakpoints: BREAKPOINTS,
+  colors: Object.keys(KNOWN_COLOR_KEYWORDS),
+  spacing: [...Object.keys(PADDING_PROPS), ...Object.keys(MARGIN_PROPS), "gap", "leading"],
+  dimensions: [...DIMENSION_PROPS.map(([key]) => key.slice(0, -1)), "size"],
+  radius: Object.keys(RADIUS_SCALE).map(key => key ? `rounded-${key}` : "rounded"),
+};
+
+const PX_RE = /^(?:\d+(?:\.\d+)?|\.\d+)px$/;
 
 function formatPx(num) {
   const rounded = Math.round(num * 1000) / 1000;
   return `${rounded}px`;
+}
+
+function unwrapArbitrary(raw) {
+  return raw.startsWith("[") && raw.endsWith("]") && raw.length >= 3 ? raw.slice(1, -1) : null;
 }
 
 function parseSpacingPx(raw, allowNegative = false) {
@@ -199,19 +226,9 @@ function parseDimension(raw) {
   if (FRACTION_PERCENT[raw]) return FRACTION_PERCENT[raw];
   const arb = unwrapArbitrary(raw);
   if (arb !== null) {
-    if (/^(?:\d+(?:\.\d+)?|\.\d+)(?:px|%)$/.test(arb) || arb === "auto" || arb === "0") {
-      return arb;
-    }
-    return null;
+    return /^(?:\d+(?:\.\d+)?|\.\d+)(?:px|%)$/.test(arb) || arb === "auto" || arb === "0" ? arb : null;
   }
   return parseSpacingPx(raw, false);
-}
-
-function unwrapArbitrary(raw) {
-  if (raw.startsWith("[") && raw.endsWith("]") && raw.length >= 3) {
-    return raw.slice(1, -1);
-  }
-  return null;
 }
 
 function isHexColor(s) {
@@ -223,32 +240,29 @@ function isTokenIdent(s) {
 }
 
 function parseColorValue(raw, allowGradient, knownTokens, errors, fullToken) {
-  if (KNOWN_COLOR_KEYWORDS[raw]) {
-    return KNOWN_COLOR_KEYWORDS[raw];
-  }
+  if (Object.hasOwn(KNOWN_COLOR_KEYWORDS, raw)) return KNOWN_COLOR_KEYWORDS[raw];
   const arb = unwrapArbitrary(raw);
   if (arb !== null) {
     const normalized = arb.replaceAll("_", " ");
-    if (isHexColor(normalized) || normalized === "transparent") {
-      return normalized;
-    }
-    if (allowGradient && normalized.startsWith("linear-gradient(") && normalized.endsWith(")")) {
+    if (
+      isHexColor(normalized) ||
+      normalized === "transparent" ||
+      (allowGradient && normalized.startsWith("linear-gradient(") && normalized.endsWith(")"))
+    ) {
       return normalized;
     }
     return null;
   }
-  if (isTokenIdent(raw)) {
-    if (knownTokens && knownTokens.size > 0 && !knownTokens.has(raw)) {
-      const hint = closestMatch(raw, knownTokens);
-      errors.push({
-        code: "APUS_TOKEN_UNKNOWN",
-        token: fullToken,
-        message: `unknown theme token \`${raw}\`${hint ? `; did you mean \`${hint}\`?` : ""}`,
-      });
-    }
-    return `var(--${raw})`;
+  if (!isTokenIdent(raw)) return null;
+  if (knownTokens && !knownTokens.has(raw)) {
+    const hint = closestMatch(raw, knownTokens);
+    errors.push({
+      code: "APUS_TOKEN_UNKNOWN",
+      token: fullToken,
+      message: `unknown theme token \`${raw}\`${hint ? `; did you mean \`${hint}\`?` : "; define it with defineTheme or use a literal color such as [#2563eb]"}`,
+    });
   }
-  return null;
+  return `var(--${raw})`;
 }
 
 function splitVariants(rawToken) {
@@ -265,22 +279,16 @@ function splitVariants(rawToken) {
     }
   }
   segments.push(rawToken.slice(start));
-  return {
-    prefixes: segments.slice(0, -1),
-    utility: segments[segments.length - 1],
-  };
+  return { prefixes: segments.slice(0, -1), utility: segments[segments.length - 1] };
 }
 
 function parseVariantPrefix(prefix) {
+  if (Object.hasOwn(BREAKPOINTS, prefix)) return `min-width:${BREAKPOINTS[prefix]}`;
   if (SIMPLE_VARIANTS.has(prefix)) return prefix;
-  const dataMatch = prefix.match(/^(group-)?data-\[([a-zA-Z0-9_-]+)(?:=([^\]]+))?\]$/);
-  if (dataMatch) {
-    const groupPrefix = dataMatch[1] ? "group-data:" : "data:";
-    const key = dataMatch[2];
-    const value = dataMatch[3];
-    return value !== undefined ? `${groupPrefix}${key}=${value}` : `${groupPrefix}${key}`;
-  }
-  return null;
+  const match = prefix.match(/^(group-)?data-\[([a-zA-Z0-9_-]+)(?:=([^\]]+))?\]$/);
+  if (!match) return null;
+  const base = match[1] ? "group-data:" : "data:";
+  return `${base}${match[2]}${match[3] !== undefined ? `=${match[3]}` : ""}`;
 }
 
 function editDistance(a, b) {
@@ -293,8 +301,7 @@ function editDistance(a, b) {
     dp[0] = j;
     for (let i = 1; i <= m; i++) {
       const temp = dp[i];
-      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      dp[i] = Math.min(dp[i] + 1, dp[i - 1] + 1, prev + cost);
+      dp[i] = Math.min(dp[i] + 1, dp[i - 1] + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1));
       prev = temp;
     }
   }
@@ -314,156 +321,107 @@ function closestMatch(target, candidates) {
   return best;
 }
 
+function applyNeg(neg, px) {
+  return neg && !px.startsWith("-") && px !== "0px" ? `-${px}` : px;
+}
+
+function pxOrColor(val, widthProp, colorProp, knownTokens, errors, fullToken) {
+  const arb = unwrapArbitrary(val);
+  if (arb && PX_RE.test(arb)) return [[widthProp, arb]];
+  const color = parseColorValue(val, false, knownTokens, errors, fullToken);
+  return color ? [[colorProp, color]] : null;
+}
+
 function translateUtility(utility, knownTokens, errors, fullToken) {
-  if (STATIC_UTILITIES[utility]) {
-    return STATIC_UTILITIES[utility];
-  }
+  if (Object.hasOwn(STATIC_UTILITIES, utility)) return STATIC_UTILITIES[utility];
 
   const neg = utility.startsWith("-");
   const core = neg ? utility.slice(1) : utility;
+  const dash = core.indexOf("-");
+  const prefix = dash < 0 ? core : core.slice(0, dash);
+  const rest = dash < 0 ? "" : core.slice(dash + 1);
 
-  if (core.startsWith("p-") || core.startsWith("px-") || core.startsWith("py-") || core.startsWith("pt-") || core.startsWith("pr-") || core.startsWith("pb-") || core.startsWith("pl-")) {
+  const padProps = Object.hasOwn(PADDING_PROPS, prefix) ? PADDING_PROPS[prefix] : null;
+  if (padProps) {
     if (neg) return null;
-    const dash = core.indexOf("-");
-    const prefix = core.slice(0, dash);
-    const px = parseSpacingPx(core.slice(dash + 1), false);
-    if (!px) return null;
-    if (prefix === "p") return [["padding", px]];
-    if (prefix === "px") {
-      return [
-        ["padding-left", px],
-        ["padding-right", px],
-      ];
-    }
-    if (prefix === "py") {
-      return [
-        ["padding-top", px],
-        ["padding-bottom", px],
-      ];
-    }
-    return [[`padding-${SIDE_PROP[prefix[1]]}`, px]];
+    const px = parseSpacingPx(rest, false);
+    return px ? padProps.map((prop) => [prop, px]) : null;
   }
 
-  if (core.startsWith("m-") || core.startsWith("mx-") || core.startsWith("my-") || core.startsWith("mt-") || core.startsWith("mr-") || core.startsWith("mb-") || core.startsWith("ml-")) {
-    const dash = core.indexOf("-");
-    const prefix = core.slice(0, dash);
-    const rawPx = parseSpacingPx(core.slice(dash + 1), true);
-    if (!rawPx) return null;
-    const px = neg && !rawPx.startsWith("-") && rawPx !== "0px" ? `-${rawPx}` : rawPx;
-    if (prefix === "m") return [["margin", px]];
-    if (prefix === "mx") {
-      return [
-        ["margin-left", px],
-        ["margin-right", px],
-      ];
-    }
-    if (prefix === "my") {
-      return [
-        ["margin-top", px],
-        ["margin-bottom", px],
-      ];
-    }
-    return [[`margin-${SIDE_PROP[prefix[1]]}`, px]];
+  const marginProps = Object.hasOwn(MARGIN_PROPS, prefix) ? MARGIN_PROPS[prefix] : null;
+  if (marginProps) {
+    const rawPx = parseSpacingPx(rest, true);
+    return rawPx ? marginProps.map((prop) => [prop, applyNeg(neg, rawPx)]) : null;
   }
 
-  if (core.startsWith("gap-") && !neg) {
+  if (prefix === "leading" && !neg) {
+    const px = parseSpacingPx(rest);
+    return px && parseFloat(px) > 0 ? [["line-height", px]] : null;
+  }
+  if (prefix === "tracking" && !neg) {
+    const px = unwrapArbitrary(rest);
+    return px && PX_RE.test(px.replace(/^-/, "")) ? [["letter-spacing", px]] : null;
+  }
+  if (core.startsWith("gap-")) {
+    if (neg) return null;
     const px = parseSpacingPx(core.slice(4), false);
     return px ? [["gap", px]] : null;
   }
 
-  for (const [prefix, prop] of [
-    ["min-w-", "min-width"],
-    ["min-h-", "min-height"],
-    ["max-w-", "max-width"],
-    ["max-h-", "max-height"],
-    ["w-", "width"],
-    ["h-", "height"],
-  ]) {
-    if (core.startsWith(prefix) && !neg) {
-      const dim = parseDimension(core.slice(prefix.length));
-      return dim ? [[prop, dim]] : null;
-    }
+  for (const [dimPrefix, prop] of DIMENSION_PROPS) {
+    if (!core.startsWith(dimPrefix)) continue;
+    if (neg) return null;
+    const dim = parseDimension(core.slice(dimPrefix.length));
+    return dim ? [[prop, dim]] : null;
   }
 
-  if (core.startsWith("size-") && !neg) {
+  if (core.startsWith("size-")) {
+    if (neg) return null;
     const dim = parseDimension(core.slice(5));
-    return dim
-      ? [
-          ["width", dim],
-          ["height", dim],
-        ]
-      : null;
+    return dim ? [["width", dim], ["height", dim]] : null;
   }
 
-  for (const [prefix, props] of [
-    ["inset-", ["top", "right", "bottom", "left"]],
-    ["top-", ["top"]],
-    ["right-", ["right"]],
-    ["bottom-", ["bottom"]],
-    ["left-", ["left"]],
-  ]) {
-    if (core.startsWith(prefix)) {
-      const rawPx = parseSpacingPx(core.slice(prefix.length), true);
-      if (!rawPx) return null;
-      const px = neg && !rawPx.startsWith("-") && rawPx !== "0px" ? `-${rawPx}` : rawPx;
-      return props.map((prop) => [prop, px]);
-    }
+  for (const [insetPrefix, props] of INSET_PROPS) {
+    if (!core.startsWith(insetPrefix)) continue;
+    const rawPx = parseSpacingPx(core.slice(insetPrefix.length), true);
+    if (!rawPx) return null;
+    const px = applyNeg(neg, rawPx);
+    return props.map((prop) => [prop, px]);
   }
 
   if (core.startsWith("z-")) {
     const val = core.slice(2);
-    const arb = unwrapArbitrary(val);
-    const numStr = arb ?? val;
+    const numStr = unwrapArbitrary(val) ?? val;
     if (!/^-?\d+$/.test(numStr)) return null;
-    const z = neg && !numStr.startsWith("-") ? `-${numStr}` : numStr;
-    return [["z-index", z]];
+    return [["z-index", neg && !numStr.startsWith("-") ? `-${numStr}` : numStr]];
   }
 
   if (neg) return null;
 
-  if (utility.startsWith("grid-cols-")) {
-    const val = utility.slice(10);
+  for (const [trackPrefix, prop] of GRID_TRACK_PROPS) {
+    if (!utility.startsWith(trackPrefix)) continue;
+    const val = utility.slice(trackPrefix.length);
     const arb = unwrapArbitrary(val);
-    if (arb !== null) return [["grid-template-columns", arb.replaceAll("_", " ")]];
+    if (arb !== null) return [[prop, arb.replaceAll("_", " ")]];
     if (/^[1-9]\d?$/.test(val)) {
       const n = Number(val);
-      if (n >= 1 && n <= 12) return [["grid-template-columns", Array(n).fill("1fr").join(" ")]];
+      if (n >= 1 && n <= 12) return [[prop, Array(n).fill("1fr").join(" ")]];
     }
     return null;
   }
 
-  if (utility.startsWith("grid-rows-")) {
-    const val = utility.slice(10);
-    const arb = unwrapArbitrary(val);
-    if (arb !== null) return [["grid-template-rows", arb.replaceAll("_", " ")]];
-    if (/^[1-9]\d?$/.test(val)) {
-      const n = Number(val);
-      if (n >= 1 && n <= 12) return [["grid-template-rows", Array(n).fill("1fr").join(" ")]];
-    }
-    return null;
+  for (const [spanPrefix, prop] of GRID_SPAN_PROPS) {
+    if (!utility.startsWith(spanPrefix)) continue;
+    const val = utility.slice(spanPrefix.length);
+    return /^[1-9]\d?$/.test(val) ? [[prop, `span ${val}`]] : null;
   }
 
-  if (utility.startsWith("col-span-")) {
-    const val = utility.slice(9);
-    if (/^[1-9]\d?$/.test(val)) return [["grid-column", `span ${val}`]];
-    return null;
-  }
-
-  if (utility.startsWith("row-span-")) {
-    const val = utility.slice(9);
-    if (/^[1-9]\d?$/.test(val)) return [["grid-row", `span ${val}`]];
-    return null;
-  }
-
-  if (utility === "rounded") {
-    return [["border-radius", RADIUS_SCALE[""]]];
-  }
+  if (utility === "rounded") return [["border-radius", RADIUS_SCALE[""]]];
   if (utility.startsWith("rounded-")) {
     const val = utility.slice(8);
     if (RADIUS_SCALE[val]) return [["border-radius", RADIUS_SCALE[val]]];
     const arb = unwrapArbitrary(val);
-    if (arb && /^(?:\d+(?:\.\d+)?|\.\d+)px$/.test(arb)) return [["border-radius", arb]];
-    return null;
+    return arb && PX_RE.test(arb) ? [["border-radius", arb]] : null;
   }
 
   if (utility.startsWith("opacity-")) {
@@ -471,8 +429,7 @@ function translateUtility(utility, knownTokens, errors, fullToken) {
     const arb = unwrapArbitrary(val);
     if (arb !== null) {
       const n = Number(arb);
-      if (Number.isFinite(n) && n >= 0 && n <= 1) return [["opacity", String(n)]];
-      return null;
+      return Number.isFinite(n) && n >= 0 && n <= 1 ? [["opacity", String(n)]] : null;
     }
     if (/^\d{1,3}$/.test(val)) {
       const n = Number(val);
@@ -483,60 +440,35 @@ function translateUtility(utility, knownTokens, errors, fullToken) {
 
   if (utility.startsWith("shadow-")) {
     const arb = unwrapArbitrary(utility.slice(7));
-    if (arb !== null) return [["box-shadow", arb.replaceAll("_", " ")]];
-    return null;
+    return arb !== null ? [["box-shadow", arb.replaceAll("_", " ")]] : null;
   }
 
   if (utility.startsWith("outline-")) {
-    const val = utility.slice(8);
-    const arb = unwrapArbitrary(val);
-    if (arb && /^(?:\d+(?:\.\d+)?|\.\d+)px$/.test(arb)) {
-      return [["outline-width", arb]];
-    }
-    const color = parseColorValue(val, false, knownTokens, errors, fullToken);
-    if (color) return [["outline-color", color]];
-    return null;
+    return pxOrColor(utility.slice(8), "outline-width", "outline-color", knownTokens, errors, fullToken);
   }
 
   if (utility.startsWith("border-")) {
-    const rest = utility.slice(7);
-    const sideMatch = rest.match(/^([trbl])-(.+)$/);
+    const body = utility.slice(7);
+    const sideMatch = body.match(/^([trbl])-(.+)$/);
     if (sideMatch) {
       const side = SIDE_PROP[sideMatch[1]];
-      const val = sideMatch[2];
-      const arb = unwrapArbitrary(val);
-      if (arb && /^(?:\d+(?:\.\d+)?|\.\d+)px$/.test(arb)) {
-        return [[`border-${side}-width`, arb]];
-      }
-      const color = parseColorValue(val, false, knownTokens, errors, fullToken);
-      if (color) return [[`border-${side}-color`, color]];
-      return null;
+      return pxOrColor(sideMatch[2], `border-${side}-width`, `border-${side}-color`, knownTokens, errors, fullToken);
     }
-    const arb = unwrapArbitrary(rest);
-    if (arb && /^(?:\d+(?:\.\d+)?|\.\d+)px$/.test(arb)) {
-      return [["border-width", arb]];
-    }
-    const color = parseColorValue(rest, false, knownTokens, errors, fullToken);
-    if (color) return [["border-color", color]];
-    return null;
+    return pxOrColor(body, "border-width", "border-color", knownTokens, errors, fullToken);
+  }
+
+  if (utility.startsWith("caret-")) {
+    const color = parseColorValue(utility.slice(6), true, knownTokens, errors, fullToken);
+    return color ? [["caret-color", color]] : null;
   }
 
   if (utility.startsWith("bg-")) {
-    const val = utility.slice(3);
-    const color = parseColorValue(val, true, knownTokens, errors, fullToken);
-    if (color) return [["background", color]];
-    return null;
+    const color = parseColorValue(utility.slice(3), true, knownTokens, errors, fullToken);
+    return color ? [["background", color]] : null;
   }
 
   if (utility.startsWith("text-")) {
-    const val = utility.slice(5);
-    const arb = unwrapArbitrary(val);
-    if (arb && /^(?:\d+(?:\.\d+)?|\.\d+)px$/.test(arb)) {
-      return [["font-size", arb]];
-    }
-    const color = parseColorValue(val, false, knownTokens, errors, fullToken);
-    if (color) return [["color", color]];
-    return null;
+    return pxOrColor(utility.slice(5), "font-size", "color", knownTokens, errors, fullToken);
   }
 
   return null;
@@ -555,8 +487,7 @@ export function compileClassString(raw, { knownTokens = null } = {}) {
     transitions.set(condKey, existing);
   };
 
-  const tokens = raw.split(/\s+/).filter(Boolean);
-  for (const fullToken of tokens) {
+  for (const fullToken of raw.split(/\s+/).filter(Boolean)) {
     const { prefixes, utility } = splitVariants(fullToken);
     if (utility === "group" && prefixes.length === 0) {
       isGroup = true;
@@ -565,13 +496,13 @@ export function compileClassString(raw, { knownTokens = null } = {}) {
 
     const conds = [];
     let badVariant = false;
-    for (const p of prefixes) {
-      const parsed = parseVariantPrefix(p);
+    for (const prefix of prefixes) {
+      const parsed = parseVariantPrefix(prefix);
       if (!parsed) {
         errors.push({
           code: "APUS_CLASS_UNKNOWN",
           token: fullToken,
-          message: `unknown variant \`${p}:\` in \`${fullToken}\``,
+          message: `unknown variant \`${prefix}:\` in \`${fullToken}\``,
         });
         badVariant = true;
         break;
@@ -615,21 +546,15 @@ export function compileClassString(raw, { knownTokens = null } = {}) {
     }
 
     for (const [k, v] of decls) {
-      if (conds.length === 0) {
-        base.push([k, v]);
-      } else {
-        variants.push([conds, k, v]);
-      }
+      if (conds.length === 0) base.push([k, v]);
+      else variants.push([conds, k, v]);
     }
   }
 
   for (const tr of transitions.values()) {
     const val = tr.none ? "none" : `${tr.duration ?? "150ms"} ${tr.easing ?? "ease-out"}`;
-    if (tr.conds.length === 0) {
-      base.push(["transition", val]);
-    } else {
-      variants.push([tr.conds, "transition", val]);
-    }
+    if (tr.conds.length === 0) base.push(["transition", val]);
+    else variants.push([tr.conds, "transition", val]);
   }
 
   return { base, variants, isGroup, errors };

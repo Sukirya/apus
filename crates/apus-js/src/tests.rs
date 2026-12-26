@@ -2,6 +2,104 @@ use super::*;
 use apus_runtime::NodeId;
 
 #[test]
+fn interrupt_stops_synchronous_loops_and_allows_a_fresh_mount() {
+    let mut engine = JsEngine::new().unwrap();
+    let mut tree = UiTree::new();
+    let error = engine.eval_module("loop", "while (true) {}", &mut tree).unwrap_err();
+    assert!(error.to_string().contains("budget"));
+    assert!(engine.is_exhausted());
+    assert_eq!(engine.next_timer_delay(), None);
+    engine
+        .reload_module("valid", "import {mount,Text} from '@apus/runtime'; mount(()=>Text({children:'ok'}))", &mut tree)
+        .unwrap();
+    assert!(!engine.is_exhausted());
+    assert_eq!(tree.node_text(tree.root().unwrap()), Some("ok"));
+}
+
+#[test]
+fn reload_replaces_only_exhausted_engines_after_successful_evaluation() {
+    let clock = ManualClock::default();
+    let mut engine = JsEngine::with_manual_clock(clock.clone()).unwrap();
+    let wake: WakeFn = Arc::new(|| {});
+    engine.set_waker(wake.clone());
+    let mut tree = UiTree::new();
+    let source =
+        "import {mount,Text,desktop} from '@apus/runtime'; desktop.locale(); mount(()=>Text({children:'old'}))";
+    engine.eval_module("initial", source, &mut tree).unwrap();
+    let overflow = "for(let i=0;i<10000;i++) await 0";
+    assert!(engine.reload_module("overflow", overflow, &mut tree).is_err());
+    assert!(engine.take_desktop_requests().is_empty());
+    assert!(engine.reload_module("broken", "throw Error('broken')", &mut tree).is_err());
+    assert_eq!(tree.node_text(tree.root().unwrap()), Some("old"));
+    let fresh = "import {mount,Text} from '@apus/runtime'; mount(()=>Text({children:'new'})); setTimeout(()=>__apus_copy_text('ok'), 12)";
+    engine.reload_module("fresh", fresh, &mut tree).unwrap();
+    assert_eq!(tree.node_text(tree.root().unwrap()), Some("new"));
+    assert!(Arc::ptr_eq(engine.net.borrow().wake.0.lock().unwrap().as_ref().unwrap(), &wake));
+    clock.advance(Duration::from_millis(12));
+    engine.poll_timers(&mut tree).unwrap();
+    assert_eq!(engine.take_copied_text().as_deref(), Some("ok"));
+}
+
+#[test]
+fn cleanup_jobs_finish_before_the_next_event() {
+    let mut engine = JsEngine::new().unwrap();
+    let mut tree = UiTree::new();
+    let source = r#"import {mount,Text,onCleanup} from '@apus/runtime';
+        mount(()=>{ onCleanup(()=>Promise.resolve().then(()=>__apus_copy_text('clean'))); return Text({children:'old'}) })"#;
+    engine.eval_module("initial", source, &mut tree).unwrap();
+    engine
+        .reload_module("next", "import {mount,Text} from '@apus/runtime'; mount(()=>Text({children:'new'}))", &mut tree)
+        .unwrap();
+    assert_eq!(engine.take_copied_text().as_deref(), Some("clean"));
+    assert!(!engine.runtime.is_job_pending());
+}
+
+#[test]
+fn bridge_budget_bounds_module_and_callback_jobs() {
+    for body in [
+        "for(let i=0;i<10000;i++) await 0;",
+        "let n=10000; function again(){ if(--n) Promise.resolve().then(again) } again();",
+    ] {
+        let mut engine = JsEngine::new().unwrap();
+        let mut tree = UiTree::new();
+        let source =
+            format!("import {{mount, Text}} from '@apus/runtime'; mount(()=>Text({{children:'bad'}})); {body}");
+        let error = engine.eval_module("overflow.js", &source, &mut tree).unwrap_err();
+        assert!(error.to_string().contains("budget"), "{error}");
+        assert_eq!(tree.node_count(), 0);
+        assert!(engine.eval_module("next.js", "__apus_copy_text('late')", &mut tree).is_err());
+        assert_eq!(engine.take_copied_text(), None);
+    }
+}
+
+#[test]
+fn bridge_budget_bounds_desktop_abort_retries() {
+    let mut engine = JsEngine::new().unwrap();
+    let mut tree = UiTree::new();
+    let source = r#"
+        import {desktop} from '@apus/runtime';
+        let retries = 100;
+        function retry(){ if(--retries) desktop.locale().catch(retry) }
+        retry();
+        throw Error('rejected');
+    "#;
+    let error = engine.eval_module("retry.js", source, &mut tree).unwrap_err();
+    assert!(error.to_string().contains("budget"), "{error}");
+    assert!(engine.take_desktop_requests().is_empty());
+    assert!(engine.eval_module("next.js", "", &mut tree).is_err());
+}
+
+#[test]
+fn bridge_keeps_unread_clipboard_across_idle_and_failed_transactions() {
+    let mut engine = JsEngine::new().unwrap();
+    let mut tree = UiTree::new();
+    engine.eval_module("copy.js", "await 0; __apus_copy_text('first')", &mut tree).unwrap();
+    engine.eval_module("idle.js", "", &mut tree).unwrap();
+    assert!(engine.eval_module("bad.js", "__apus_copy_text('bad'); throw Error()", &mut tree).is_err());
+    assert_eq!(engine.take_copied_text().as_deref(), Some("first"));
+}
+
+#[test]
 fn quickjs_reactive_counter_updates_rust_ui_tree_on_click() {
     let mut engine = JsEngine::new().expect("create JsEngine");
     let mut tree = UiTree::new();
@@ -156,6 +254,7 @@ fn quickjs_timers_microtasks_and_performance_now() {
 }
 
 #[test]
+#[cfg(windows)]
 fn quickjs_fetch_json_and_sse_streaming_over_loopback() {
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -232,12 +331,14 @@ fn quickjs_fetch_json_and_sse_streaming_over_loopback() {
     );
 
     engine.eval_module("net.js", &script, &mut tree).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while engine.has_pending_net() && Instant::now() < deadline {
-        let _ = engine.poll_timers(&mut tree).unwrap();
-        std::thread::sleep(Duration::from_millis(5));
+    let (wake, wakes) = std::sync::mpsc::channel();
+    engine.set_waker(Arc::new(move || {
+        let _ = wake.send(());
+    }));
+    while engine.has_pending_net() {
+        wakes.recv_timeout(Duration::from_secs(3)).expect("network event must wake an idle window");
+        engine.poll_timers(&mut tree).unwrap();
     }
-    let _ = engine.poll_timers(&mut tree).unwrap();
     let _ = server.join();
 
     assert_eq!(tree.node_text(NodeId(1)), Some("hello-apus"));
@@ -284,6 +385,7 @@ fn quickjs_pointer_down_and_key_down_events_bind_and_dispatch() {
     assert_eq!(tree.node_text(NodeId(2)), Some("12,7|undo"));
 }
 
+#[cfg(windows)]
 fn read_client_ws_frame(conn: &mut std::net::TcpStream) -> (u8, Vec<u8>) {
     use std::io::Read;
 
@@ -315,6 +417,7 @@ fn read_client_ws_frame(conn: &mut std::net::TcpStream) -> (u8, Vec<u8>) {
 }
 
 #[test]
+#[cfg(windows)]
 fn quickjs_websocket_loopback_sends_receives_ping_and_closes() {
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -574,4 +677,338 @@ fn quickjs_portal_focus_trap_semantics_events_and_measure_roundtrip() {
     let (_, outside) = tree.dispatch_pointer_down_path(350.0, 250.0);
     engine.dispatch_outside_targets(&outside, 350.0, 250.0, &mut tree).unwrap();
     assert_eq!(tree.snapshot_tree().into_iter().find_map(|n| n.text).as_deref(), Some("outside"));
+}
+
+#[test]
+fn quickjs_handler_error_discards_partial_ops_and_next_event_applies_cleanly() {
+    let mut engine = JsEngine::new().unwrap();
+    let mut tree = UiTree::new();
+    let script = r#"
+        import { mount, signal, Text, View } from "@apus/runtime";
+
+        const first = signal("a0");
+        const second = signal("b0");
+
+        mount(() =>
+            View({
+                style: "width: 300px; height: 200px",
+                children: [
+                    Text({ get children() { return first(); } }),
+                    View({
+                        style: "width: 100px; height: 30px",
+                        onClick: () => {
+                            first.set("a-bad");
+                            throw new Error("boom");
+                        },
+                        children: [Text({ children: "Fail" })],
+                    }),
+                    Text({ get children() { return second(); } }),
+                    View({
+                        style: "width: 100px; height: 30px",
+                        onClick: () => second.set("b-ok"),
+                        children: [Text({ children: "Ok" })],
+                    }),
+                ],
+            })
+        );
+    "#;
+    engine.eval_module("txn.js", script, &mut tree).unwrap();
+    tree.layout(300.0, 200.0).unwrap();
+    assert_eq!(tree.node_text(NodeId(1)), Some("a0"));
+    assert_eq!(tree.node_text(NodeId(4)), Some("b0"));
+
+    let fail_rect = tree.node_rect(NodeId(3)).expect("fail button rect");
+    let (_node, fail_handler) = tree.dispatch_click(fail_rect.x + 5.0, fail_rect.y + 5.0).expect("fail click target");
+    assert!(engine.dispatch_handler(fail_handler, &mut tree).is_err());
+    tree.dispatch_pointer_up();
+    assert_eq!(tree.node_text(NodeId(1)), Some("a0"));
+    assert_eq!(tree.node_text(NodeId(4)), Some("b0"));
+
+    let ok_rect = tree.node_rect(NodeId(6)).expect("ok button rect");
+    let (_node, ok_handler) = tree.dispatch_click(ok_rect.x + 5.0, ok_rect.y + 5.0).expect("ok click target");
+    tree.dispatch_pointer_up();
+    assert!(engine.dispatch_handler(ok_handler, &mut tree).unwrap());
+    assert_eq!(tree.node_text(NodeId(4)), Some("b-ok"));
+    assert_eq!(tree.node_text(NodeId(1)), Some("a0"));
+}
+
+#[test]
+fn rejected_desktop_requests_settle_without_reviving_cancelled_work() {
+    let mut engine = JsEngine::new().unwrap();
+    let mut tree = UiTree::new();
+    engine
+        .eval_module(
+            "desktop-rollback.js",
+            r#"
+        import {desktop, AbortController, signal, mount, View, Text} from '@apus/runtime';
+        const old = new AbortController(), next = new AbortController(), label = signal('ok');
+        desktop.minimize({signal: old.signal}).catch(() => {});
+        desktop.locale().then(value => label.set(value));
+        globalThis.status = '';
+        mount(() => View({onClick(){
+            old.abort();
+            desktop.maximize({signal: next.signal}).catch(e => {
+                globalThis.status = e.code;
+                label.set('late');
+            });
+            throw Error('failed');
+        },children:[Text({get children(){return label()}})]}));
+    "#,
+            &mut tree,
+        )
+        .unwrap();
+    tree.layout(200., 100.).unwrap();
+    let (_, handler) = tree.dispatch_click(5., 5.).unwrap();
+    assert!(engine.dispatch_handler(handler, &mut tree).is_err());
+    let requests = engine.take_desktop_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "locale");
+    engine.eval_module("status.js", "if (globalThis.status !== 'ABORTED') throw Error('pending')", &mut tree).unwrap();
+    assert_eq!(tree.node_text(NodeId(1)), Some("ok"));
+    engine.complete_desktop(requests[0].id, "", Some("en".into()), &mut tree).unwrap();
+    assert_eq!(tree.node_text(NodeId(1)), Some("en"));
+}
+
+#[test]
+fn desktop_requests_cancel_and_resolve() {
+    let mut engine = JsEngine::new().unwrap();
+    let mut tree = UiTree::new();
+    engine
+        .eval_module(
+            "desktop.js",
+            r#"
+ import {desktop,AbortController,signal,mount,Text} from "@apus/runtime";
+ const v=signal("pending"); mount(()=>Text({get children(){return v()}}));
+ const c=new AbortController(); desktop.minimize({signal:c.signal}).catch(e=>v.set(e.code)); c.abort();
+ desktop.clientSize().then(s=>v.set(String(s.width)));
+ desktop.openExternal("bad").catch(e=>v.set(e.code));
+ "#,
+            &mut tree,
+        )
+        .unwrap();
+    assert_eq!(tree.node_text(NodeId(1)), Some("ABORTED"));
+    let q = engine.take_desktop_requests();
+    assert_eq!(q.len(), 2);
+    engine.complete_desktop(q[0].id, "", Some("[320,200]".into()), &mut tree).unwrap();
+    assert_eq!(tree.node_text(NodeId(1)), Some("320"));
+    engine.complete_desktop(q[1].id, "INVALID_ARGUMENT", None, &mut tree).unwrap();
+    assert_eq!(tree.node_text(NodeId(1)), Some("INVALID_ARGUMENT"));
+}
+
+#[test]
+fn failed_observer_preserves_other_updates_and_follow_up_layout() {
+    let mut engine = JsEngine::new().unwrap();
+    let mut tree = UiTree::new();
+    engine
+        .eval_module(
+            "observers.js",
+            r#"
+        import {mount, View, Text, signal} from '@apus/runtime';
+        const width = signal(80), seen = signal('');
+        mount(() => View({ children: [
+            View({style:{height:20}, onResize(){seen.set('bad'); throw Error('failed')}}),
+            View({get style(){return {width:width(),height:20}}, onResize(e){
+                seen.update(s => s + e.width + ',');
+                if(e.width === 80) width.set(160);
+            }}), Text({get children(){return seen()}})
+        ]}));
+    "#,
+            &mut tree,
+        )
+        .unwrap();
+    assert!(engine.advance_layout(&mut tree, 300., 200.).is_err());
+    assert_eq!(tree.node_text(NodeId(3)), Some("80,160,"));
+    assert!(!tree.has_pending_observers());
+    assert!(!engine.advance_layout(&mut tree, 300., 200.).unwrap());
+}
+
+#[test]
+fn layout_delivers_follow_up_resize_and_bounds_feedback() {
+    let mut engine = JsEngine::new().unwrap();
+    let mut tree = UiTree::new();
+    engine
+        .eval_module(
+            "resize.js",
+            r#"
+        import {mount, View, Text, signal} from '@apus/runtime';
+        const width = signal(80), seen = signal(0);
+        mount(() => View({ children: [
+            View({get style(){return {width:width(),height:40}}, onResize(e){
+                seen.set(e.width);
+                if(e.width === 80) width.set(160);
+            }}), Text({get children(){return String(seen())}})
+        ]}));
+    "#,
+            &mut tree,
+        )
+        .unwrap();
+    assert!(!engine.advance_layout(&mut tree, 300., 200.).unwrap());
+    assert_eq!(tree.node_text(NodeId(2)), Some("160"));
+    engine
+        .reload_module(
+            "loop.js",
+            r#"
+        import {mount, View, signal} from '@apus/runtime';
+        const width = signal(80);
+        mount(() => View({ children: [View({get style(){return {width:width()}},
+            onResize(e){width.set(e.width === 80 ? 160 : 80)}
+        })]}));
+    "#,
+            &mut tree,
+        )
+        .unwrap();
+    assert!(engine.advance_layout(&mut tree, 300., 200.).unwrap());
+    assert!(engine.advance_layout(&mut tree, 300., 200.).unwrap());
+}
+
+#[test]
+fn rejected_updates_preserve_live_handlers_and_allow_same_signal_retry() {
+    let mut engine = JsEngine::new().unwrap();
+    let mut tree = UiTree::new();
+    engine
+        .eval_module(
+            "initial.js",
+            r#"
+        import {mount, View, Text, signal, memo, Show} from '@apus/runtime';
+        const count = signal(0), label = memo(() => String(count()));
+        let attempt = 0;
+        mount(() => View({
+            onClick(){
+                count.set(1);
+                if (++attempt === 1) throw Error('failed');
+            },
+            get style(){return {width: count() && attempt === 2 ? 'bad' : 100}},
+            children:[Text({get children(){return label()}}),
+                Show({get when(){return count()},children:()=>Text({children:'shown'})})]
+        }));
+    "#,
+            &mut tree,
+        )
+        .unwrap();
+    tree.layout(200., 100.).unwrap();
+    let (_, handler) = tree.dispatch_click(5., 5.).unwrap();
+    assert!(engine
+        .reload_module(
+            "invalid.js",
+            r#"
+        import {mount, View} from '@apus/runtime';
+        mount(() => View({style:{width:'bad'}}));
+    "#,
+            &mut tree
+        )
+        .is_err());
+    for _ in 0..2 {
+        assert!(engine.dispatch_handler(handler, &mut tree).is_err());
+        assert_eq!(tree.node_text(NodeId(1)), Some("0"));
+    }
+    assert!(engine.dispatch_handler(handler, &mut tree).unwrap());
+    assert_eq!(tree.node_text(NodeId(1)), Some("1"));
+    assert!(tree.snapshot_tree().iter().any(|n| n.text.as_deref() == Some("shown")));
+}
+
+#[test]
+fn removed_branch_does_not_emit_late_updates_for_its_own_trigger() {
+    let mut engine = JsEngine::new().unwrap();
+    let mut tree = UiTree::new();
+    engine
+        .eval_module(
+            "branch.js",
+            r#"
+        import {mount, View, Show, signal, Text} from '@apus/runtime';
+        const visible = signal(true);
+        mount(() => View({ onClick: () => visible.set(false), children: [
+            Show({get when(){return visible()}, children: () => Text({get children(){return String(visible())}})})
+        ]}));
+    "#,
+            &mut tree,
+        )
+        .unwrap();
+    tree.layout(200., 100.).unwrap();
+    let (_, handler) = tree.dispatch_click(5., 5.).unwrap();
+    assert!(engine.dispatch_handler(handler, &mut tree).unwrap());
+    assert!(!tree.snapshot_tree().iter().any(|n| n.text.is_some()));
+}
+
+#[test]
+fn failed_timer_does_not_consume_other_callbacks_or_leak_microtasks() {
+    let mut engine = JsEngine::new().unwrap();
+    let mut tree = UiTree::new();
+    engine
+        .eval_module(
+            "timers.js",
+            r#"
+        import {mount, Text, signal} from '@apus/runtime';
+        const value = signal('');
+        mount(() => Text({get children(){return value()}}));
+        setTimeout(() => value.update(s => s + 'a'));
+        setTimeout(() => {
+            value.set('bad');
+            clearTimeout(last);
+            setTimeout(() => value.set('orphan'));
+            queueMicrotask(() => value.set('late'));
+            throw Error('failed');
+        });
+        const last = setTimeout(() => value.update(s => s + 'b'));
+    "#,
+            &mut tree,
+        )
+        .unwrap();
+    assert!(engine.poll_timers(&mut tree).is_err());
+    assert_eq!(tree.node_text(NodeId(1)), Some("ab"));
+    assert!(engine.next_timer_delay().is_none());
+    engine.eval_module("noop.js", "export {};", &mut tree).unwrap();
+    assert_eq!(tree.node_text(NodeId(1)), Some("ab"));
+}
+
+#[test]
+fn failed_handler_microtasks_cannot_commit_in_the_next_dispatch() {
+    let mut engine = JsEngine::new().unwrap();
+    let mut tree = UiTree::new();
+    engine
+        .eval_module(
+            "micro.js",
+            r#"
+        import {mount, View, Text, signal} from '@apus/runtime';
+        const value = signal('ok');
+        mount(() => View({onClick(){
+            queueMicrotask(() => value.set('late'));
+            throw Error('failed');
+        }, children: [Text({get children(){return value()}})]}));
+    "#,
+            &mut tree,
+        )
+        .unwrap();
+    tree.layout(200., 100.).unwrap();
+    let (_, handler) = tree.dispatch_click(5., 5.).unwrap();
+    assert!(engine.dispatch_handler(handler, &mut tree).is_err());
+    engine.eval_module("noop.js", "export {};", &mut tree).unwrap();
+    assert_eq!(tree.node_text(NodeId(1)), Some("ok"));
+}
+
+#[test]
+#[cfg(windows)]
+fn rejected_network_update_does_not_discard_following_messages() {
+    let mut engine = JsEngine::new().unwrap();
+    let mut tree = UiTree::new();
+    engine
+        .eval_module(
+            "messages.js",
+            r#"
+        import {mount, Text, signal} from '@apus/runtime';
+        const value = signal('');
+        mount(() => Text({get children(){return value()}}));
+        globalThis.__apus_ws_event = ({data}) => {
+            value.update(s => s + data);
+            if (data === 'bad') globalThis.__apus_commit([{op:'invalid'}]);
+        };
+    "#,
+            &mut tree,
+        )
+        .unwrap();
+    for data in ["before", "bad", "after"] {
+        engine.net.borrow().tx.send(net::NetEvent::WsText { id: 1, data: data.into() }).unwrap();
+    }
+    assert!(matches!(engine.poll_timers(&mut tree), Err(JsError::HostBridge(_))));
+    assert_eq!(tree.node_text(NodeId(1)), Some("beforeafter"));
+    assert!(!engine.poll_timers(&mut tree).unwrap());
 }

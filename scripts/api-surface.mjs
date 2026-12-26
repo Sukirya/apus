@@ -24,11 +24,11 @@ const GLOBAL_NOTES = {
 };
 
 const LIMITATIONS = [
-  "Styling uses a compile-time Tailwind utility subset (`class`), semantic theme tokens (`tokens` + `var(--name)`), and state/data/group variants (`hover:`, `active:`, `focus:`, `focus-visible:`, `disabled:`, `data-[...]:`, `group-hover:`, `group-data-[...]:`), with inline `style` as an escape hatch. There are no external `.css` stylesheets, media queries, or browser CSS cascade.",
+  "Styling uses a compile-time Tailwind utility subset (`class`), semantic theme tokens (`tokens` + `var(--name)`), viewport variants (`sm:`, `md:`, `lg:`, `xl:`, `2xl:`), `dark:` under `data-theme=dark`, and state/data/group variants (`hover:`, `active:`, `focus:`, `focus-visible:`, `disabled:`, `data-[...]:`, `group-hover:`, `group-data-[...]:`), with inline `style` as an escape hatch. There are no external `.css` stylesheets, media queries, or browser CSS cascade.",
+  "Start with `examples/review-queue.tsx`. Run `node packages/apus-compiler/src/cli.mjs --utilities` to inspect utility names. Compose `class` from literal strings, string constants, arrays, conditions and `props.class`. Use `<For each={rows()}>` for changing lists. Colors like `bg-blue-500` require a matching `defineTheme` token. Literal colors use `bg-[#2563eb]`.",
   "Layout covers flexbox plus a basic grid (`grid-template-columns`/`grid-template-rows`, `span <n>` placement). There is no `transform`, `animation`/`@keyframes`, `display: block`, floats, or container queries.",
   "Colors are `transparent` or hex (`#rgb`, `#rrggbb`, `#rrggbbaa`), or `var(--token)`; `background` accepts one color or a two-stop `linear-gradient`, and only `px`/`%`/`auto`/`fr` units exist.",
-  "JSX components are PascalCase imports from `@apus/runtime` (`View`, `ScrollView`, `Portal`, `Text`, `Input`, `Image`, `Show`, `For`) plus the optional headless `@apus/base` library (`Button`, `Checkbox`, `Switch`, `Tabs`, `Dialog`, `Popover`, `DropdownMenu`, `Select`, `Tooltip`); relative TSX/TS/JS modules and `@apus/base` imports are bundled by the compiler. There is no browser DOM (`document`, `window`, `localStorage`) or routing layer.",
-  "Text selection is per node: a drag selection cannot span separate text nodes or containers.",
+  "JSX components are PascalCase imports from `@apus/runtime` (`View`, `ScrollView`, `Portal`, `Text`, `Input`, `Image`, `Show`, `For`) plus the optional headless `@apus/base` library (`Button`, `Checkbox`, `Switch`, `Tabs`, `Dialog`, `Popover`, `DropdownMenu`, `Select`, `Tooltip`). Apps own their visual styles. Relative TSX/TS/JS modules and `@apus/base` imports are bundled by the compiler. There is no browser DOM (`document`, `window`, `localStorage`) or routing layer.",
   "Semantic `role` and `aria-*` attributes are retained on `UiTree` and exported via `--dump-tree`, but OS-native accessibility bridges (Win32 UI Automation / Android AccessibilityNodeInfo) are not yet wired.",
 ];
 

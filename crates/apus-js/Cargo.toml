@@ -9,4 +9,4 @@ apus-runtime = { path = "../apus-runtime" }
 rquickjs = { version = "0.9", default-features = false, features = ["loader"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_System_LibraryLoader"] }
+windows-sys = { version = "0.59", features = ["Win32_Networking_WinHttp"] }

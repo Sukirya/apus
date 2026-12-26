@@ -1,26 +1,33 @@
 use super::*;
+use apus_style::Style;
 
-fn view(id: u32, style: Style, children: Vec<LayoutNode>) -> LayoutNode {
-    LayoutNode { id, kind: LayoutKind::View, style, text: None, scroll_y: 0.0, children }
+fn view(id: u32, style: LayoutStyle, children: Vec<LayoutNode>) -> LayoutNode {
+    LayoutNode { id, kind: LayoutKind::View, style, paint: PaintStyle::default(), text: None, scroll_y: 0.0, children }
 }
 
-fn text(id: u32, content: &str, style: Style) -> LayoutNode {
+fn leaf(id: u32, css: &str) -> LayoutNode {
+    view(id, styled(css), vec![])
+}
+
+fn text(id: u32, content: &str, style: LayoutStyle) -> LayoutNode {
     LayoutNode {
         id,
         kind: LayoutKind::Text,
         style,
+        paint: PaintStyle::default(),
         text: Some(Arc::from(content)),
         scroll_y: 0.0,
         children: Vec::new(),
     }
 }
 
-fn styled(pairs: &[(&str, &str)]) -> Style {
+fn styled(css: &str) -> LayoutStyle {
     let mut s = Style::default();
-    for (k, v) in pairs {
-        s.set(k, v).unwrap();
+    for declaration in css.split_terminator(';') {
+        let (key, value) = declaration.trim().split_once(':').unwrap();
+        s.set(key, value.trim()).unwrap();
     }
-    s
+    s.layout
 }
 
 fn find(res: &LayoutResult, id: u32) -> &FlatNode {
@@ -28,16 +35,40 @@ fn find(res: &LayoutResult, id: u32) -> &FlatNode {
 }
 
 #[test]
+fn fixed_subtree_matches_full_arrangement_in_a_shrunk_clipped_row() {
+    let mut tree = LayoutTree {
+        root: view(
+            1,
+            styled("flex-direction: row; overflow: hidden; border-radius: 8px; padding: 3px"),
+            vec![
+                leaf(2, "width: 90px; height: 40px"),
+                view(3, styled("width: 120px; height: 70px; flex-shrink: 1"), vec![text(4, "a", styled(""))]),
+            ],
+        ),
+    };
+    let mut cached = layout(&tree, 160.0, 100.0);
+    assert!(find(&cached, 3).rect.w < 120.0);
+    tree.root.children[1].children[0].text = Some(Arc::from("longer text spanning several lines"));
+    assert!(cached.relayout_fixed(&tree.root.children[1], &[1], 2..4));
+    assert_eq!(cached, layout(&tree, 160.0, 100.0));
+
+    let before = cached.clone();
+    tree.root.children[1].children.push(leaf(5, "height: 15px"));
+    assert!(!cached.relayout_fixed(&tree.root.children[1], &[1], 2..4));
+    assert_eq!(cached, before);
+}
+
+#[test]
 fn column_layout_with_centering_and_gap() {
     let root = view(
         1,
-        styled(&[("padding", "20px"), ("gap", "12px"), ("align-items", "center")]),
+        styled("padding: 20px; gap: 12px; align-items: center"),
         vec![view(
             2,
-            styled(&[("padding", "16px"), ("gap", "8px"), ("width", "300px")]),
+            styled("padding: 16px; gap: 8px; width: 300px"),
             vec![
-                text(3, "Apus", styled(&[("font-size", "24px")])),
-                text(4, "Hello from the headless renderer", styled(&[("font-size", "16px")])),
+                text(3, "Apus", styled("font-size: 24px")),
+                text(4, "Hello from the headless renderer", styled("font-size: 16px")),
             ],
         )],
     );
@@ -53,14 +84,34 @@ fn column_layout_with_centering_and_gap() {
 }
 
 #[test]
+fn shrunk_text_expands_row_before_placing_the_next_sibling() {
+    let root = view(
+        1,
+        styled("gap: 8px"),
+        vec![
+            view(
+                2,
+                styled("flex-direction: row; align-items: center"),
+                vec![
+                    leaf(3, "width: 120px; flex-shrink: 0"),
+                    text(4, "A short title for a card", styled("font-size: 16px")),
+                ],
+            ),
+            leaf(5, "height: 10px"),
+        ],
+    );
+    let result = layout(&LayoutTree { root }, 220.0, 400.0);
+    let title = find(&result, 4).rect;
+    assert!(title.h > apus_text::line_height(16.0));
+    assert_eq!(find(&result, 5).rect.y, title.bottom() + 8.0);
+}
+
+#[test]
 fn row_layout_and_flex_grow() {
     let root = view(
         1,
-        styled(&[("flex-direction", "row"), ("padding", "10px"), ("gap", "10px"), ("align-items", "center")]),
-        vec![
-            view(2, styled(&[("width", "100px"), ("height", "40px")]), vec![]),
-            view(3, styled(&[("height", "20px"), ("flex-grow", "1")]), vec![]),
-        ],
+        styled("flex-direction: row; padding: 10px; gap: 10px; align-items: center"),
+        vec![leaf(2, "width: 100px; height: 40px"), leaf(3, "height: 20px; flex-grow: 1")],
     );
     let res = layout(&LayoutTree { root }, 300.0, 100.0);
     assert_eq!(find(&res, 2).rect, Rect { x: 10.0, y: 30.0, w: 100.0, h: 40.0 });
@@ -71,6 +122,7 @@ fn row_layout_and_flex_grow() {
 fn padding_edges_shorthand() {
     let mut s = Style::default();
     s.set("padding", "3px 5px").unwrap();
+    let s = s.layout;
     assert_eq!((s.padding.horizontal(), s.padding.vertical()), (10.0, 6.0));
 }
 
@@ -78,21 +130,11 @@ fn padding_edges_shorthand() {
 fn overlay_positions_above_flow_without_affecting_siblings() {
     let root = view(
         1,
-        styled(&[("padding", "10px"), ("gap", "10px")]),
+        styled("padding: 10px; gap: 10px"),
         vec![
-            view(
-                2,
-                styled(&[
-                    ("position", "absolute"),
-                    ("top", "20px"),
-                    ("right", "15px"),
-                    ("width", "100px"),
-                    ("height", "50px"),
-                ]),
-                vec![],
-            ),
-            view(3, styled(&[("height", "30px")]), vec![]),
-            view(4, styled(&[("height", "30px")]), vec![]),
+            leaf(2, "position: absolute; top: 20px; right: 15px; width: 100px; height: 50px"),
+            leaf(3, "height: 30px"),
+            leaf(4, "height: 30px"),
         ],
     );
     let res = layout(&LayoutTree { root }, 300.0, 200.0);
@@ -105,45 +147,12 @@ fn overlay_positions_above_flow_without_affecting_siblings() {
 fn z_index_orders_overlays_stably() {
     let root = view(
         1,
-        styled(&[]),
+        styled(""),
         vec![
-            view(
-                2,
-                styled(&[
-                    ("position", "absolute"),
-                    ("left", "0px"),
-                    ("top", "0px"),
-                    ("width", "10px"),
-                    ("height", "10px"),
-                    ("z-index", "2"),
-                ]),
-                vec![],
-            ),
-            view(
-                3,
-                styled(&[
-                    ("position", "absolute"),
-                    ("left", "0px"),
-                    ("top", "0px"),
-                    ("width", "10px"),
-                    ("height", "10px"),
-                    ("z-index", "-1"),
-                ]),
-                vec![],
-            ),
-            view(
-                4,
-                styled(&[
-                    ("position", "absolute"),
-                    ("left", "0px"),
-                    ("top", "0px"),
-                    ("width", "10px"),
-                    ("height", "10px"),
-                    ("z-index", "2"),
-                ]),
-                vec![],
-            ),
-            view(5, styled(&[("height", "20px")]), vec![]),
+            leaf(2, "position: absolute; left: 0px; top: 0px; width: 10px; height: 10px; z-index: 2"),
+            leaf(3, "position: absolute; left: 0px; top: 0px; width: 10px; height: 10px; z-index: -1"),
+            leaf(4, "position: absolute; left: 0px; top: 0px; width: 10px; height: 10px; z-index: 2"),
+            leaf(5, "height: 20px"),
         ],
     );
     let res = layout(&LayoutTree { root }, 100.0, 100.0);
@@ -153,11 +162,7 @@ fn z_index_orders_overlays_stably() {
 
 #[test]
 fn overflow_clip_radius_follows_rounded_container() {
-    let root = view(
-        1,
-        styled(&[("overflow", "hidden"), ("border-radius", "12px"), ("height", "50px")]),
-        vec![view(2, styled(&[("height", "80px")]), vec![])],
-    );
+    let root = view(1, styled("overflow: hidden; border-radius: 12px; height: 50px"), vec![leaf(2, "height: 80px")]);
     let res = layout(&LayoutTree { root }, 200.0, 100.0);
     let child = find(&res, 2);
     assert_eq!(child.clip, Some(Rect { x: 0.0, y: 0.0, w: 200.0, h: 50.0 }));
@@ -169,12 +174,8 @@ fn overflow_clip_radius_follows_rounded_container() {
 fn scroll_container_shifts_children_and_sets_clip() {
     let mut scroller = view(
         1,
-        styled(&[("overflow", "scroll"), ("height", "100px"), ("gap", "10px")]),
-        vec![
-            view(2, styled(&[("height", "60px")]), vec![]),
-            view(3, styled(&[("height", "60px")]), vec![]),
-            view(4, styled(&[("height", "60px")]), vec![]),
-        ],
+        styled("overflow: scroll; height: 100px; gap: 10px"),
+        vec![leaf(2, "height: 60px"), leaf(3, "height: 60px"), leaf(4, "height: 60px")],
     );
     scroller.scroll_y = 40.0;
     let res = layout(&LayoutTree { root: scroller }, 200.0, 100.0);
@@ -187,11 +188,8 @@ fn scroll_container_shifts_children_and_sets_clip() {
 fn enforces_min_and_max_dimensions_in_px_and_percent() {
     let root = view(
         1,
-        styled(&[("padding", "10px"), ("gap", "8px")]),
-        vec![
-            view(2, styled(&[("max-width", "50%"), ("height", "20px")]), vec![]),
-            view(3, styled(&[("width", "40px"), ("min-width", "120px"), ("height", "20px")]), vec![]),
-        ],
+        styled("padding: 10px; gap: 8px"),
+        vec![leaf(2, "max-width: 50%; height: 20px"), leaf(3, "width: 40px; min-width: 120px; height: 20px")],
     );
     let res = layout(&LayoutTree { root }, 300.0, 200.0);
     assert_eq!(find(&res, 2).rect.w, 140.0);
@@ -202,11 +200,11 @@ fn enforces_min_and_max_dimensions_in_px_and_percent() {
 fn flex_wrap_wraps_row_items_onto_multiple_lines() {
     let root = view(
         1,
-        styled(&[("flex-direction", "row"), ("flex-wrap", "wrap"), ("gap", "10px")]),
+        styled("flex-direction: row; flex-wrap: wrap; gap: 10px"),
         vec![
-            view(2, styled(&[("width", "90px"), ("height", "24px")]), vec![]),
-            view(3, styled(&[("width", "90px"), ("height", "24px")]), vec![]),
-            view(4, styled(&[("width", "90px"), ("height", "24px")]), vec![]),
+            leaf(2, "width: 90px; height: 24px"),
+            leaf(3, "width: 90px; height: 24px"),
+            leaf(4, "width: 90px; height: 24px"),
         ],
     );
     let res = layout(&LayoutTree { root }, 200.0, 200.0);
@@ -228,7 +226,7 @@ fn grid(columns: &str, rows: &str, gap: &str, children: Vec<LayoutNode>) -> Layo
     if !gap.is_empty() {
         style.set("gap", gap).unwrap();
     }
-    view(1, style, children)
+    view(1, style.layout, children)
 }
 
 #[test]
@@ -237,12 +235,7 @@ fn grid_2x2_with_fixed_columns_and_gap() {
         "120px 80px",
         "",
         "10px",
-        vec![
-            view(2, styled(&[("height", "30px")]), vec![]),
-            view(3, styled(&[("height", "50px")]), vec![]),
-            view(4, styled(&[("height", "20px")]), vec![]),
-            view(5, styled(&[("height", "40px")]), vec![]),
-        ],
+        vec![leaf(2, "height: 30px"), leaf(3, "height: 50px"), leaf(4, "height: 20px"), leaf(5, "height: 40px")],
     );
     let res = layout(&LayoutTree { root }, 400.0, 300.0);
     assert_eq!(find(&res, 2).rect, Rect { x: 0.0, y: 0.0, w: 120.0, h: 30.0 });
@@ -253,7 +246,7 @@ fn grid_2x2_with_fixed_columns_and_gap() {
 
 #[test]
 fn grid_stretch_fills_cell_when_child_has_no_explicit_size() {
-    let root = grid("100px", "60px", "", vec![view(2, Style::default(), vec![])]);
+    let root = grid("100px", "60px", "", vec![view(2, LayoutStyle::default(), vec![])]);
     let res = layout(&LayoutTree { root }, 200.0, 150.0);
     assert_eq!(find(&res, 2).rect, Rect { x: 0.0, y: 0.0, w: 100.0, h: 60.0 });
 }
@@ -262,12 +255,8 @@ fn grid_stretch_fills_cell_when_child_has_no_explicit_size() {
 fn grid_fr_tracks_split_remaining_space_proportionally() {
     let root = view(
         1,
-        styled(&[("display", "grid"), ("grid-template-columns", "100px 1fr 2fr"), ("gap", "20px")]),
-        vec![
-            view(2, styled(&[("height", "10px")]), vec![]),
-            view(3, styled(&[("height", "10px")]), vec![]),
-            view(4, styled(&[("height", "10px")]), vec![]),
-        ],
+        styled("display: grid; grid-template-columns: 100px 1fr 2fr; gap: 20px"),
+        vec![leaf(2, "height: 10px"), leaf(3, "height: 10px"), leaf(4, "height: 10px")],
     );
     let res = layout(&LayoutTree { root }, 400.0, 300.0);
     assert_eq!(find(&res, 2).rect.w, 100.0);
@@ -281,12 +270,8 @@ fn grid_fr_tracks_split_remaining_space_proportionally() {
 fn grid_percent_tracks_and_auto_share_remaining_space() {
     let root = view(
         1,
-        styled(&[("display", "grid"), ("grid-template-columns", "25% 50% auto"), ("padding", "10px")]),
-        vec![
-            view(2, styled(&[("height", "10px")]), vec![]),
-            view(3, styled(&[("height", "10px")]), vec![]),
-            view(4, styled(&[("height", "10px")]), vec![]),
-        ],
+        styled("display: grid; grid-template-columns: 25% 50% auto; padding: 10px"),
+        vec![leaf(2, "height: 10px"), leaf(3, "height: 10px"), leaf(4, "height: 10px")],
     );
     let res = layout(&LayoutTree { root }, 400.0, 300.0);
     assert_eq!(find(&res, 2).rect.x, 10.0);
@@ -301,12 +286,8 @@ fn grid_percent_tracks_and_auto_share_remaining_space() {
 fn grid_row_height_comes_from_tallest_child_and_auto_columns_share() {
     let root = view(
         1,
-        styled(&[("display", "grid"), ("grid-template-columns", "auto auto"), ("gap", "10px")]),
-        vec![
-            view(2, styled(&[("height", "20px")]), vec![]),
-            view(3, styled(&[("height", "40px")]), vec![]),
-            view(4, styled(&[("height", "15px")]), vec![]),
-        ],
+        styled("display: grid; grid-template-columns: auto auto; gap: 10px"),
+        vec![leaf(2, "height: 20px"), leaf(3, "height: 40px"), leaf(4, "height: 15px")],
     );
     let res = layout(&LayoutTree { root }, 210.0, 300.0);
     assert_eq!(find(&res, 2).rect, Rect { x: 0.0, y: 0.0, w: 100.0, h: 20.0 });
@@ -318,12 +299,8 @@ fn grid_row_height_comes_from_tallest_child_and_auto_columns_share() {
 fn grid_wraps_children_row_major() {
     let root = view(
         1,
-        styled(&[("display", "grid"), ("grid-template-columns", "50px 50px")]),
-        vec![
-            view(2, styled(&[("height", "10px")]), vec![]),
-            view(3, styled(&[("height", "10px")]), vec![]),
-            view(4, styled(&[("height", "10px")]), vec![]),
-        ],
+        styled("display: grid; grid-template-columns: 50px 50px"),
+        vec![leaf(2, "height: 10px"), leaf(3, "height: 10px"), leaf(4, "height: 10px")],
     );
     let res = layout(&LayoutTree { root }, 200.0, 200.0);
     assert_eq!((find(&res, 2).rect.x, find(&res, 2).rect.y), (0.0, 0.0));
@@ -333,11 +310,7 @@ fn grid_wraps_children_row_major() {
 
 #[test]
 fn grid_empty_columns_defaults_to_single_column() {
-    let root = view(
-        1,
-        styled(&[("display", "grid"), ("gap", "5px")]),
-        vec![view(2, styled(&[("height", "20px")]), vec![]), view(3, styled(&[("height", "30px")]), vec![])],
-    );
+    let root = view(1, styled("display: grid; gap: 5px"), vec![leaf(2, "height: 20px"), leaf(3, "height: 30px")]);
     let res = layout(&LayoutTree { root }, 200.0, 200.0);
     assert_eq!(find(&res, 2).rect, Rect { x: 0.0, y: 0.0, w: 200.0, h: 20.0 });
     assert_eq!(find(&res, 3).rect, Rect { x: 0.0, y: 25.0, w: 200.0, h: 30.0 });
@@ -347,17 +320,8 @@ fn grid_empty_columns_defaults_to_single_column() {
 fn grid_explicit_rows_and_span_columns() {
     let root = view(
         1,
-        styled(&[
-            ("display", "grid"),
-            ("grid-template-columns", "100px 100px"),
-            ("grid-template-rows", "50px 70px"),
-            ("gap", "10px"),
-        ]),
-        vec![
-            view(2, styled(&[("grid-column", "span 2"), ("height", "20px")]), vec![]),
-            view(3, styled(&[("height", "20px")]), vec![]),
-            view(4, styled(&[("height", "20px")]), vec![]),
-        ],
+        styled("display: grid; grid-template-columns: 100px 100px; grid-template-rows: 50px 70px; gap: 10px"),
+        vec![leaf(2, "grid-column: span 2; height: 20px"), leaf(3, "height: 20px"), leaf(4, "height: 20px")],
     );
     let res = layout(&LayoutTree { root }, 300.0, 300.0);
     assert_eq!(find(&res, 2).rect, Rect { x: 0.0, y: 0.0, w: 210.0, h: 20.0 });
@@ -369,14 +333,8 @@ fn grid_explicit_rows_and_span_columns() {
 fn grid_alignment_centers_cell_content_when_align_is_not_stretch() {
     let root = view(
         1,
-        styled(&[
-            ("display", "grid"),
-            ("grid-template-columns", "100px"),
-            ("grid-template-rows", "60px"),
-            ("align-items", "center"),
-            ("justify-content", "center"),
-        ]),
-        vec![view(2, styled(&[("width", "40px"), ("height", "20px")]), vec![])],
+        styled("display: grid; grid-template-columns: 100px; grid-template-rows: 60px; align-items: center; justify-content: center"),
+        vec![leaf(2, "width: 40px; height: 20px")],
     );
     let res = layout(&LayoutTree { root }, 200.0, 200.0);
     assert_eq!(find(&res, 2).rect, Rect { x: 30.0, y: 20.0, w: 40.0, h: 20.0 });
@@ -386,30 +344,18 @@ fn grid_alignment_centers_cell_content_when_align_is_not_stretch() {
 fn grid_measure_reports_rows_plus_gaps_and_content_height_scrolls() {
     let root = view(
         1,
-        styled(&[("display", "grid"), ("grid-template-columns", "100px 100px"), ("gap", "10px")]),
-        vec![
-            view(2, styled(&[("height", "30px")]), vec![]),
-            view(3, styled(&[("height", "50px")]), vec![]),
-            view(4, styled(&[("height", "40px")]), vec![]),
-        ],
+        styled("display: grid; grid-template-columns: 100px 100px; gap: 10px"),
+        vec![leaf(2, "height: 30px"), leaf(3, "height: 50px"), leaf(4, "height: 40px")],
     );
     let res = layout(&LayoutTree { root: root.clone() }, 300.0, 100.0);
     assert_eq!(find(&res, 1).content_height, 100.0);
     let measured = measure(&root, 300.0, &mut MeasureCache::new());
     assert_eq!(measured, (210.0, 100.0));
 
-    let mut scroller = grid(
-        "100px",
-        "",
-        "10px",
-        vec![
-            view(2, styled(&[("height", "60px")]), vec![]),
-            view(3, styled(&[("height", "60px")]), vec![]),
-            view(4, styled(&[("height", "60px")]), vec![]),
-        ],
-    );
-    scroller.style.set("overflow", "scroll").unwrap();
-    scroller.style.set("height", "100px").unwrap();
+    let mut scroller =
+        grid("100px", "", "10px", vec![leaf(2, "height: 60px"), leaf(3, "height: 60px"), leaf(4, "height: 60px")]);
+    scroller.style.overflow = Overflow::Scroll;
+    scroller.style.height = Some(Dimension::Px(100.0));
     scroller.scroll_y = 40.0;
     let res = layout(&LayoutTree { root: scroller }, 200.0, 100.0);
     assert_eq!(find(&res, 1).content_height, 200.0);
@@ -423,20 +369,7 @@ fn grid_overlay_children_stay_overlay() {
         "50px 50px",
         "",
         "",
-        vec![
-            view(
-                2,
-                styled(&[
-                    ("position", "absolute"),
-                    ("top", "5px"),
-                    ("left", "7px"),
-                    ("width", "10px"),
-                    ("height", "10px"),
-                ]),
-                vec![],
-            ),
-            view(3, styled(&[("height", "20px")]), vec![]),
-        ],
+        vec![leaf(2, "position: absolute; top: 5px; left: 7px; width: 10px; height: 10px"), leaf(3, "height: 20px")],
     );
     let res = layout(&LayoutTree { root }, 200.0, 200.0);
     assert_eq!(find(&res, 3).rect, Rect { x: 0.0, y: 0.0, w: 50.0, h: 20.0 });

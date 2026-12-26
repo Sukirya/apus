@@ -1,16 +1,24 @@
 #![forbid(unsafe_code)]
 
+mod cache;
+mod grapheme;
+mod raster;
+mod shape;
+mod ttf;
+
+pub use grapheme::{clamp_caret, next_grapheme, prev_grapheme};
+
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use cosmic_text::{
-    Align, Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent, Weight, Wrap,
-};
+use cache::{BoundedCache, BucketCache};
+use raster::{rasterize_outline, Bitmap};
+use shape::FontSet;
 
 const MAX_MEASURE_CACHE: usize = 4096;
 const MAX_SHAPE_CACHE: usize = 2048;
+const MAX_BITMAP_CACHE: usize = 32_768;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TextAlign {
@@ -30,6 +38,7 @@ pub enum FontFamily {
 pub enum FontWeight {
     #[default]
     Normal,
+    Medium,
     Bold,
 }
 
@@ -37,6 +46,28 @@ pub enum FontWeight {
 pub struct FontStyle {
     pub family: FontFamily,
     pub weight: FontWeight,
+    pub typography: Typography,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Typography {
+    line_height_bits: Option<u32>,
+    letter_spacing_bits: u32,
+    truncate: bool,
+}
+
+impl Typography {
+    pub fn new(line_height: Option<f32>, letter_spacing: f32, truncate: bool) -> Self {
+        Self {
+            line_height_bits: line_height.map(f32::to_bits),
+            letter_spacing_bits: letter_spacing.to_bits(),
+            truncate,
+        }
+    }
+
+    fn height(self, fs: f32) -> f32 {
+        self.line_height_bits.map(f32::from_bits).unwrap_or_else(|| line_height(fs))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -148,14 +179,6 @@ impl TextLayout {
     }
 }
 
-struct CachedBitmap {
-    left: i32,
-    top: i32,
-    width: u32,
-    height: u32,
-    pixels: Arc<[u8]>,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct MeasureBucketKey {
     font_size_bits: u32,
@@ -180,116 +203,49 @@ struct LayoutBucketKey {
     style: FontStyle,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct BitmapKey {
+    font_id: u64,
+    glyph_id: u16,
+    px_bits: u32,
+}
+
 struct TextEngine {
-    font_system: FontSystem,
-    swash_cache: SwashCache,
-    bitmap_cache: HashMap<CacheKey, Option<CachedBitmap>>,
-    measure_cache: HashMap<MeasureBucketKey, HashMap<String, (f32, f32)>>,
-    measure_count: usize,
-    shape_cache: HashMap<ShapeBucketKey, HashMap<String, Arc<ShapedText>>>,
-    shape_count: usize,
-    layout_cache: HashMap<LayoutBucketKey, HashMap<String, Arc<TextLayout>>>,
-    layout_count: usize,
-    #[cfg(windows)]
-    loaded_bold: bool,
-    #[cfg(windows)]
-    loaded_cjk_bold: bool,
-    #[cfg(windows)]
-    loaded_mono: bool,
+    font_set: FontSet,
+    stream: shape::StreamLayout,
+    bitmap_cache: BoundedCache<BitmapKey, Option<Arc<Bitmap>>>,
+    measure_cache: BucketCache<MeasureBucketKey, (f32, f32)>,
+    shape_cache: BucketCache<ShapeBucketKey, Arc<ShapedText>>,
+    layout_cache: BucketCache<LayoutBucketKey, Arc<TextLayout>>,
 }
 
 impl TextEngine {
     fn new() -> Self {
-        let mut db = cosmic_text::fontdb::Database::new();
-        let mut loaded = 0usize;
-
-        #[cfg(windows)]
-        {
-            for path in [r"C:\Windows\Fonts\segoeui.ttf", r"C:\Windows\Fonts\msyh.ttc"] {
-                if db.load_font_file(path).is_ok() {
-                    loaded += 1;
-                }
-            }
-        }
-
-        if loaded == 0 {
-            db.load_system_fonts();
-        }
-
-        let font_system = FontSystem::new_with_locale_and_db("zh-CN".into(), db);
+        let font_set = FontSet::load();
         Self {
-            font_system,
-            swash_cache: SwashCache::new(),
-            bitmap_cache: HashMap::new(),
-            measure_cache: HashMap::new(),
-            measure_count: 0,
-            shape_cache: HashMap::new(),
-            shape_count: 0,
-            layout_cache: HashMap::new(),
-            layout_count: 0,
-            #[cfg(windows)]
-            loaded_bold: loaded == 0,
-            #[cfg(windows)]
-            loaded_cjk_bold: loaded == 0,
-            #[cfg(windows)]
-            loaded_mono: loaded == 0,
+            font_set,
+            stream: shape::StreamLayout::default(),
+            bitmap_cache: BoundedCache::new(MAX_BITMAP_CACHE),
+            measure_cache: BucketCache::new(MAX_MEASURE_CACHE),
+            shape_cache: BucketCache::new(MAX_SHAPE_CACHE),
+            layout_cache: BucketCache::new(MAX_SHAPE_CACHE),
         }
     }
 
-    fn ensure_fonts(&mut self, style: FontStyle, text: &str) {
-        #[cfg(windows)]
-        {
-            if style.weight == FontWeight::Bold {
-                if !self.loaded_bold {
-                    self.loaded_bold = true;
-                    let _ = self.font_system.db_mut().load_font_file(r"C:\Windows\Fonts\segoeuib.ttf");
-                }
-                if !self.loaded_cjk_bold && !text.is_ascii() {
-                    self.loaded_cjk_bold = true;
-                    let _ = self.font_system.db_mut().load_font_file(r"C:\Windows\Fonts\msyhbd.ttc");
-                }
-            }
-            if style.family == FontFamily::Monospace && !self.loaded_mono {
-                self.loaded_mono = true;
-                for path in [r"C:\Windows\Fonts\consola.ttf", r"C:\Windows\Fonts\consolab.ttf"] {
-                    let _ = self.font_system.db_mut().load_font_file(path);
-                }
-            }
+    fn glyph_bitmap(
+        &mut self,
+        face_font: &Arc<ttf::Font>,
+        font_id: u64,
+        glyph_id: u16,
+        px_size: f32,
+    ) -> Option<&Arc<Bitmap>> {
+        let key = BitmapKey { font_id, glyph_id, px_bits: px_size.to_bits() };
+        if self.bitmap_cache.get(&key).is_none() {
+            let scale = px_size / face_font.units_per_em();
+            let bmp = face_font.outline(glyph_id).and_then(|o| rasterize_outline(&o, scale));
+            self.bitmap_cache.insert(key, bmp.map(Arc::new));
         }
-        #[cfg(not(windows))]
-        let _ = (style, text);
-    }
-
-    fn rasterize(&mut self, cache_key: CacheKey) -> Option<&CachedBitmap> {
-        if !self.bitmap_cache.contains_key(&cache_key) {
-            let entry = self.swash_cache.get_image_uncached(&mut self.font_system, cache_key).and_then(|img| {
-                let w = img.placement.width;
-                let h = img.placement.height;
-                if w == 0 || h == 0 {
-                    return None;
-                }
-                let pixels: Arc<[u8]> = match img.content {
-                    SwashContent::Mask => Arc::from(img.data),
-                    SwashContent::Color => {
-                        let alpha: Vec<u8> = img.data.as_chunks::<4>().0.iter().map(|c| c[3]).collect();
-                        Arc::from(alpha)
-                    }
-                    SwashContent::SubpixelMask => {
-                        let alpha: Vec<u8> = img
-                            .data
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .map(|c| ((c[0] as u16 + c[1] as u16 + c[2] as u16) / 3) as u8)
-                            .collect();
-                        Arc::from(alpha)
-                    }
-                };
-                Some(CachedBitmap { left: img.placement.left, top: img.placement.top, width: w, height: h, pixels })
-            });
-            self.bitmap_cache.insert(cache_key, entry);
-        }
-        self.bitmap_cache.get(&cache_key).and_then(|o| o.as_ref())
+        self.bitmap_cache.get(&key).and_then(|o| o.as_ref())
     }
 }
 
@@ -297,7 +253,7 @@ static ENGINE: OnceLock<Mutex<TextEngine>> = OnceLock::new();
 
 fn with_engine<R>(f: impl FnOnce(&mut TextEngine) -> R) -> R {
     let lock = ENGINE.get_or_init(|| Mutex::new(TextEngine::new()));
-    let mut guard = lock.lock().expect("text engine lock");
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     f(&mut guard)
 }
 
@@ -305,39 +261,9 @@ pub fn line_height(font_size: f32) -> f32 {
     (font_size.max(6.0) * 1.35).ceil()
 }
 
-fn layout_buffer(
-    font_system: &mut FontSystem,
-    text: &str,
-    font_size: f32,
-    max_width: Option<f32>,
-    align: TextAlign,
-    style: FontStyle,
-) -> Buffer {
-    let fs = font_size.max(6.0);
-    let lh = line_height(fs);
-    let mut buffer = Buffer::new(font_system, Metrics::new(fs, lh));
-    buffer.set_wrap(font_system, Wrap::WordOrGlyph);
-    buffer.set_size(font_system, max_width.map(|w| w.max(1.0)), None);
-    let family = match style.family {
-        FontFamily::SansSerif => Family::SansSerif,
-        FontFamily::Monospace => Family::Monospace,
-    };
-    let weight = match style.weight {
-        FontWeight::Normal => Weight::NORMAL,
-        FontWeight::Bold => Weight::BOLD,
-    };
-    let attrs = Attrs::new().family(family).weight(weight);
-    let ct_align = match align {
-        TextAlign::Start => Some(Align::Left),
-        TextAlign::Center => Some(Align::Center),
-        TextAlign::End => Some(Align::Right),
-    };
-    buffer.set_text(font_system, text, attrs, Shaping::Advanced);
-    for line in buffer.lines.iter_mut() {
-        line.set_align(ct_align);
-    }
-    buffer.shape_until_scroll(font_system, false);
-    buffer
+fn baseline_in_line(fs: f32, lh: f32, ascent_em: f32, descent_em: f32) -> f32 {
+    let glyph_h = (ascent_em - descent_em).max(0.5) * fs;
+    (lh - glyph_h) * 0.5 + ascent_em * fs
 }
 
 pub fn measure_text(text: &str, font_size: f32, max_width: Option<f32>) -> (f32, f32) {
@@ -346,36 +272,91 @@ pub fn measure_text(text: &str, font_size: f32, max_width: Option<f32>) -> (f32,
 
 pub fn measure_text_styled(text: &str, font_size: f32, max_width: Option<f32>, style: FontStyle) -> (f32, f32) {
     let fs = font_size.max(6.0);
-    let lh = line_height(fs);
+    let lh = style.typography.height(fs);
     if text.is_empty() {
         return (0.0, lh);
     }
     let bucket_key = MeasureBucketKey {
         font_size_bits: fs.to_bits(),
-        max_width_bits: max_width.map(|w| w.max(1.0).round().to_bits()),
+        max_width_bits: max_width.map(|w| w.max(1.0).to_bits()),
         style,
     };
     with_engine(|eng| {
-        if let Some(hit) = eng.measure_cache.get(&bucket_key).and_then(|bucket| bucket.get(text)) {
+        if let Some(hit) = eng.measure_cache.get(&bucket_key, text) {
             return *hit;
         }
-        eng.ensure_fonts(style, text);
-        let buffer = layout_buffer(&mut eng.font_system, text, fs, max_width, TextAlign::Start, style);
-        let mut width = 0.0f32;
-        let mut lines = 0usize;
-        for run in buffer.layout_runs() {
-            width = width.max(run.line_w);
-            lines += 1;
-        }
-        let out = (width.ceil(), (lines.max(1) as f32) * lh);
-        if eng.measure_count >= MAX_MEASURE_CACHE {
-            eng.measure_cache.clear();
-            eng.measure_count = 0;
-        }
-        eng.measure_cache.entry(bucket_key).or_default().insert(text.to_string(), out);
-        eng.measure_count += 1;
+        let lines = eng.stream.layout(&mut eng.font_set, text, fs, max_width, TextAlign::Start, style);
+        let width = lines.iter().fold(0.0f32, |acc, l| acc.max(l.width)).ceil();
+        let height = (lines.len().max(1) as f32) * lh;
+        let out = (width, height);
+        eng.measure_cache.insert(bucket_key, Arc::from(text), out);
         out
     })
+}
+
+fn shape_text_in_engine(
+    eng: &mut TextEngine,
+    text: &str,
+    font_size: f32,
+    max_width: Option<f32>,
+    align: TextAlign,
+    scale: f32,
+    style: FontStyle,
+) -> Arc<ShapedText> {
+    let fs = font_size.max(6.0);
+    let lh = style.typography.height(fs);
+    let scale = scale.clamp(0.5, 4.0);
+    if text.is_empty() {
+        return Arc::new(ShapedText { width: 0.0, height: lh, line_count: 1, glyphs: Vec::new() });
+    }
+
+    let bucket_key = ShapeBucketKey {
+        font_size_bits: fs.to_bits(),
+        max_width_bits: max_width.map(|w| w.max(1.0).to_bits()),
+        align,
+        scale_bits: scale.to_bits(),
+        style,
+    };
+    if let Some(hit) = eng.shape_cache.get(&bucket_key, text) {
+        return Arc::clone(hit);
+    }
+
+    let lines = eng.stream.layout(&mut eng.font_set, text, fs, max_width, align, style);
+    let mut width = 0.0f32;
+    let line_count = lines.len().max(1);
+    let mut pending = Vec::new();
+
+    for (line_idx, line) in lines.iter().enumerate() {
+        width = width.max(line.width);
+        let (ascent_em, descent_em) = eng.font_set.primary_metrics(style);
+        let line_baseline = (line_idx as f32) * lh + baseline_in_line(fs, lh, ascent_em, descent_em);
+        for g in &line.glyphs {
+            let Some(face) = eng.font_set.find_face(g.font_id, style) else { continue };
+            let mut hasher = DefaultHasher::new();
+            face.id.hash(&mut hasher);
+            let font_key = hasher.finish();
+            pending.push((font_key, Arc::clone(&face.font), face.id, g.glyph_id, g.x * scale, line_baseline * scale));
+        }
+    }
+
+    let mut glyphs = Vec::with_capacity(pending.len());
+    for (font_key, face_font, face_id, glyph_id, px, baseline_y) in pending {
+        let py = baseline_y.trunc();
+        if let Some(bmp) = eng.glyph_bitmap(&face_font, face_id, glyph_id, fs * scale) {
+            glyphs.push(PositionedGlyph {
+                key: GlyphKey { font_id: font_key, glyph_id, font_size_bits: (fs * scale).to_bits() },
+                x: px + bmp.left as f32,
+                y: py - bmp.top as f32,
+                width: bmp.width,
+                height: bmp.height,
+                pixels: Arc::clone(&bmp.pixels),
+            });
+        }
+    }
+
+    let shaped = Arc::new(ShapedText { width: width.ceil(), height: line_count as f32 * lh, line_count, glyphs });
+    eng.shape_cache.insert(bucket_key, Arc::from(text), Arc::clone(&shaped));
+    shaped
 }
 
 pub fn shape_text(text: &str, font_size: f32, max_width: Option<f32>, align: TextAlign) -> Arc<ShapedText> {
@@ -390,85 +371,6 @@ pub fn shape_text_scaled(
     scale: f32,
 ) -> Arc<ShapedText> {
     shape_text_styled(text, font_size, max_width, align, scale, FontStyle::default())
-}
-
-fn shape_text_in_engine(
-    eng: &mut TextEngine,
-    text: &str,
-    font_size: f32,
-    max_width: Option<f32>,
-    align: TextAlign,
-    scale: f32,
-    style: FontStyle,
-) -> Arc<ShapedText> {
-    let fs = font_size.max(6.0);
-    let lh = line_height(fs);
-    let scale = scale.clamp(0.5, 4.0);
-    if text.is_empty() {
-        return Arc::new(ShapedText { width: 0.0, height: lh, line_count: 1, glyphs: Vec::new() });
-    }
-
-    let bucket_key = ShapeBucketKey {
-        font_size_bits: fs.to_bits(),
-        max_width_bits: max_width.map(|w| w.max(1.0).round().to_bits()),
-        align,
-        scale_bits: scale.to_bits(),
-        style,
-    };
-
-    if let Some(hit) = eng.shape_cache.get(&bucket_key).and_then(|bucket| bucket.get(text)) {
-        return Arc::clone(hit);
-    }
-
-    eng.ensure_fonts(style, text);
-    let buffer = layout_buffer(&mut eng.font_system, text, fs, max_width, align, style);
-    let mut width = 0.0f32;
-    let mut line_count = 0usize;
-    let mut raw_glyphs: Vec<(CacheKey, GlyphKey, f32, f32)> = Vec::new();
-
-    for run in buffer.layout_runs() {
-        width = width.max(run.line_w);
-        line_count += 1;
-        for glyph in run.glyphs.iter() {
-            let physical = glyph.physical((0.0, run.line_y), scale);
-            let mut hasher = DefaultHasher::new();
-            physical.cache_key.font_id.hash(&mut hasher);
-            let key = GlyphKey {
-                font_id: hasher.finish(),
-                glyph_id: physical.cache_key.glyph_id,
-                font_size_bits: physical.cache_key.font_size_bits,
-            };
-            raw_glyphs.push((physical.cache_key, key, physical.x as f32, physical.y as f32));
-        }
-    }
-
-    let mut glyphs = Vec::with_capacity(raw_glyphs.len());
-    for (cache_key, key, px, py) in raw_glyphs {
-        if let Some(bmp) = eng.rasterize(cache_key) {
-            glyphs.push(PositionedGlyph {
-                key,
-                x: px + bmp.left as f32,
-                y: py - bmp.top as f32,
-                width: bmp.width,
-                height: bmp.height,
-                pixels: Arc::clone(&bmp.pixels),
-            });
-        }
-    }
-
-    let shaped = Arc::new(ShapedText {
-        width: width.ceil(),
-        height: (line_count.max(1) as f32) * lh,
-        line_count: line_count.max(1),
-        glyphs,
-    });
-    if eng.shape_count >= MAX_SHAPE_CACHE {
-        eng.shape_cache.clear();
-        eng.shape_count = 0;
-    }
-    eng.shape_cache.entry(bucket_key).or_default().insert(text.to_string(), Arc::clone(&shaped));
-    eng.shape_count += 1;
-    shaped
 }
 
 pub fn shape_text_styled(
@@ -517,80 +419,50 @@ pub fn text_layout_styled(
     style: FontStyle,
 ) -> Arc<TextLayout> {
     let fs = font_size.max(6.0);
-    let lh = line_height(fs);
+    let lh = style.typography.height(fs);
     let bucket_key = LayoutBucketKey {
         font_size_bits: fs.to_bits(),
-        max_width_bits: max_width.map(|w| w.max(1.0).round().to_bits()),
+        max_width_bits: max_width.map(|w| w.max(1.0).to_bits()),
         align,
         style,
     };
 
     with_engine(|eng| {
-        if let Some(hit) = eng.layout_cache.get(&bucket_key).and_then(|bucket| bucket.get(text)) {
+        if let Some(hit) = eng.layout_cache.get(&bucket_key, text) {
             return Arc::clone(hit);
         }
 
-        eng.ensure_fonts(style, text);
-        let layout = if text.is_empty() {
-            TextLayout {
-                width: 0.0,
-                height: lh,
-                line_height: lh,
-                lines: vec![TextLine { start: 0, end: 0, top: 0.0, width: 0.0, stops: vec![(0, 0.0)] }],
+        let raw_lines = eng.stream.layout(&mut eng.font_set, text, fs, max_width, align, style);
+        let limit = max_width.map(|w| w.max(1.0));
+        let mut lines: Vec<TextLine> = Vec::with_capacity(raw_lines.len().max(1));
+        let mut width = 0.0f32;
+
+        for (i, rl) in raw_lines.iter().enumerate() {
+            let start = rl.start;
+            let end = rl.end;
+            let mut stops: Vec<(usize, f32)> = Vec::with_capacity(rl.glyphs.len() + 1);
+            let left_x = rl.glyphs.first().map_or_else(
+                || match (align, limit) {
+                    (TextAlign::Start, _) | (_, None) => 0.0,
+                    (TextAlign::Center, Some(lim)) => ((lim) * 0.5).max(0.0),
+                    (TextAlign::End, Some(lim)) => lim.max(0.0),
+                },
+                |g| g.x,
+            );
+            stops.push((start, left_x));
+            for group in rl.glyphs.chunk_by(|a, b| a.start == b.start) {
+                let last = &group[group.len() - 1];
+                stops.push((last.end, last.x + last.advance));
             }
-        } else {
-            let buffer = layout_buffer(&mut eng.font_system, text, fs, max_width, align, style);
-            let logical: Vec<&str> = text.split('\n').collect();
-            let mut line_starts = Vec::with_capacity(logical.len());
-            let mut acc = 0usize;
-            for l in &logical {
-                line_starts.push(acc);
-                acc += l.len() + 1;
-            }
-            let mut lines: Vec<TextLine> = Vec::new();
-            let mut width = 0.0f32;
-            for run in buffer.layout_runs() {
-                let ls = line_starts.get(run.line_i).copied().unwrap_or(0);
-                let line_text = logical.get(run.line_i).copied().unwrap_or("");
-                let first_rel = run.glyphs.first().map_or(0, |g| g.start);
-                let last_rel = run.glyphs.last().map_or(line_text.len(), |g| g.end);
-                let start = if run.line_i < logical.len() && run.glyphs.is_empty() { ls } else { ls + first_rel };
-                let end = ls + last_rel;
-                let mut stops: Vec<(usize, f32)> = Vec::with_capacity(run.glyphs.len() * 2 + 2);
-                stops.push((start, 0.0));
-                for g in run.glyphs {
-                    stops.push((ls + g.start, g.x));
-                    stops.push((ls + g.end, g.x + g.w));
-                }
-                stops.push((end, run.line_w));
-                stops.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
-                stops.dedup_by(|a, b| a.0 == b.0);
-                width = width.max(run.line_w);
-                lines.push(TextLine { start, end, top: lines.len() as f32 * lh, width: run.line_w, stops });
-            }
-            if lines.is_empty() {
-                lines.push(TextLine { start: 0, end: 0, top: 0.0, width: 0.0, stops: vec![(0, 0.0)] });
-            }
-            if text.ends_with('\n') {
-                let ls = text.len();
-                lines.push(TextLine {
-                    start: ls,
-                    end: ls,
-                    top: lines.len() as f32 * lh,
-                    width: 0.0,
-                    stops: vec![(ls, 0.0)],
-                });
-            }
-            let height = lines.len() as f32 * lh;
-            TextLayout { width, height, line_height: lh, lines }
-        };
-        let layout = Arc::new(layout);
-        if eng.layout_count >= MAX_SHAPE_CACHE {
-            eng.layout_cache.clear();
-            eng.layout_count = 0;
+            width = width.max(rl.width);
+            lines.push(TextLine { start, end, top: i as f32 * lh, width: rl.width, stops });
         }
-        eng.layout_cache.entry(bucket_key).or_default().insert(text.to_string(), Arc::clone(&layout));
-        eng.layout_count += 1;
+        if lines.is_empty() {
+            lines.push(TextLine { start: 0, end: 0, top: 0.0, width: 0.0, stops: vec![(0, 0.0)] });
+        }
+
+        let layout = Arc::new(TextLayout { width, height: lines.len() as f32 * lh, line_height: lh, lines });
+        eng.layout_cache.insert(bucket_key, Arc::from(text), Arc::clone(&layout));
         layout
     })
 }
@@ -598,6 +470,67 @@ pub fn text_layout_styled(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typography_keeps_measurement_shaping_and_hits_consistent() {
+        let mut style = FontStyle { typography: Typography::new(Some(30.0), 1.0, false), ..Default::default() };
+        let plain = measure_text("ABCDE", 16., None);
+        let spaced = measure_text_styled("ABCDE", 16., None, style);
+        assert_eq!(spaced, (plain.0 + 5.0, 30.0));
+        let text = "ABCDE ABCDE";
+        let limit = Some(54.0);
+        assert!(measure_text_styled(text, 16., limit, style).1 >= 60.0);
+        style.typography = Typography::new(Some(30.0), 1.0, true);
+        let layout = text_layout_styled(text, 16., limit, TextAlign::Start, style);
+        let shaped = shape_text_styled(text, 16., limit, TextAlign::Start, 1.0, style);
+        assert_eq!(layout.height, 30.0);
+        assert_eq!(layout.lines[0].end, text.len());
+        assert!(shaped.width <= 54.0);
+        assert_eq!((shaped.width, shaped.height), measure_text_styled(text, 16., limit, style));
+        assert_eq!(shaped.line_count, 1);
+    }
+
+    #[test]
+    fn wrapping_and_hits_do_not_split_a_grapheme() {
+        let text = "e\u{301}";
+        let layout = text_layout(text, 16., Some(1.));
+        assert_eq!(layout.lines.len(), 1);
+        for x in 0..30 {
+            let hit = layout.hit(x as f32, 0.);
+            assert!(hit == 0 || hit == text.len());
+        }
+        assert_eq!(clamp_caret(text, 1), 0);
+    }
+
+    #[test]
+    fn fractional_widths_keep_measurement_shaping_and_carets_in_sync() {
+        let width = text_layout("MM", 16., None).lines[0].width;
+        for (limit, lines) in [(width - 0.08, 2.), (width + 0.08, 1.)] {
+            let expected = line_height(16.) * lines;
+            assert_eq!(measure_text("MM", 16., Some(limit)).1, expected);
+            assert_eq!(shape_text("MM", 16., Some(limit), TextAlign::Start).height, expected);
+            assert_eq!(text_layout("MM", 16., Some(limit)).height, expected);
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn emoji_ligature_has_one_visible_glyph_and_two_caret_stops() {
+        let Some(root) = std::env::var_os("WINDIR") else { return };
+        if !std::path::PathBuf::from(root).join("Fonts/seguiemj.ttf").is_file() {
+            return;
+        }
+        let text = "👩‍💻";
+        let shaped = shape_text(text, 32., None, TextAlign::Start);
+        assert_eq!(shaped.glyphs.len(), 1);
+        let glyph = &shaped.glyphs[0];
+        assert_ne!(glyph.key.glyph_id, 0);
+        assert!(glyph.pixels.iter().any(|&alpha| alpha > 0));
+        let layout = text_layout(text, 32., None);
+        assert_eq!(layout.lines[0].stops.len(), 2);
+        assert_eq!(layout.lines[0].stops[1].0, text.len());
+        assert_eq!(measure_text(text, 32., None).0, shaped.width);
+    }
 
     #[test]
     fn measures_and_shapes_latin_text() {
@@ -682,5 +615,63 @@ mod tests {
         let wrapped = text_layout("Apus 原生中文渲染测试，支持中英文混排与自动换行", 16.0, Some(120.0));
         assert!(wrapped.lines.len() >= 2);
         assert_eq!(wrapped.lines.last().unwrap().end, "Apus 原生中文渲染测试，支持中英文混排与自动换行".len());
+    }
+
+    #[test]
+    fn hard_wraps_long_unbroken_latin_token() {
+        let text = "supercalifragilisticexpialidocious_without_spaces_1234567890";
+        let (w_unwrap, h_unwrap) = measure_text(text, 14.0, None);
+        let (w_wrap, h_wrap) = measure_text(text, 14.0, Some(90.0));
+        assert!(w_unwrap > 90.0);
+        assert!(w_wrap <= 92.0, "hard-wrap width {w_wrap} exceeded 90px");
+        assert!(h_wrap > h_unwrap);
+    }
+
+    #[test]
+    fn avoids_kinsoku_punctuation_at_line_start() {
+        let text = "一二三四五六，七八九十";
+        let layout = text_layout(text, 16.0, Some(16.0 * 6.0));
+        for line in &layout.lines {
+            let line_text = &text[line.start..line.end];
+            if !line_text.is_empty() {
+                let first = line_text.chars().next().unwrap();
+                assert!(!is_forbidden_line_start(first), "line starts with forbidden punctuation: {line_text:?}");
+            }
+        }
+    }
+
+    fn is_forbidden_line_start(c: char) -> bool {
+        matches!(c, '，' | '。' | '、' | '；' | '：' | '？' | '！')
+    }
+
+    #[test]
+    fn centers_text_within_max_width() {
+        let layout = text_layout_styled("Hi", 16.0, Some(200.0), TextAlign::Center, FontStyle::default());
+        let (_, cx) = layout.caret_position(0);
+        assert!((cx - 100.0).abs() < layout.width * 0.5 + 4.0, "centered caret x {cx}");
+    }
+}
+
+#[cfg(test)]
+mod font_lazy_tests {
+    use super::*;
+
+    #[test]
+    fn loads_regular_sans_eagerly_and_other_faces_on_demand() {
+        let mut set = shape::FontSet::load();
+        assert!(!set.stack(FontStyle::default()).is_empty(), "regular sans must be available on load");
+        #[cfg(windows)]
+        {
+            use crate::{FontFamily, FontWeight};
+            let bold = FontStyle { family: FontFamily::SansSerif, weight: FontWeight::Bold, ..Default::default() };
+            let mono = FontStyle { family: FontFamily::Monospace, weight: FontWeight::Normal, ..Default::default() };
+            assert!(set.stack(bold).is_empty(), "bold sans must load lazily");
+            assert!(set.stack(mono).is_empty(), "mono must load lazily");
+            set.ensure(bold, "Apus");
+            assert!(!set.stack(bold).is_empty(), "bold sans loads on first bold text");
+            assert!(set.stack(mono).is_empty(), "mono stays lazy after latin bold");
+            set.ensure(mono, "Apus");
+            assert!(!set.stack(mono).is_empty(), "mono loads on first mono text");
+        }
     }
 }

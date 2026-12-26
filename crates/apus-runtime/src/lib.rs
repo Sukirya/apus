@@ -1,59 +1,68 @@
 #![forbid(unsafe_code)]
 
+mod incremental;
 mod input;
 mod paint;
+pub mod scope;
 mod style_resolve;
 mod types;
 
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use apus_anim::{AnimProp, Animator, Easing as AnimEasing};
-use apus_layout::{LayoutBox, LayoutKind, LayoutNode, LayoutResult, LayoutTree, Rect};
+use apus_layout::{FlatNode, LayoutKind, LayoutNode, LayoutResult, LayoutTree, Rect};
 use apus_style::{Color as StyleColor, Overflow, Style};
 pub use apus_style::{StyleCondition, VariantRule};
 
 use crate::paint::{input_layout, input_padding};
 use crate::style_resolve::{
-    apply_leaf_update, collect_subtree_ids, leaf_op_id, resolve_node_style, style_affects_layout, to_anim_easing,
-    validate_style_decl, InteractionState, LeafEffect,
+    apply_leaf_update, collect_subtree_ids, compile_decls, compile_variants, leaf_op_id, resolve_node_style,
+    style_affects_layout, to_anim_easing, InteractionState, LeafEffect, StyleDecl,
 };
+use crate::types::{ancestor_chain, Drag, NodeBody, Scrollbar, UiNode};
 pub use crate::types::{
     AnchorPlacement, CursorStyle, EventKind, EventPath, EventTarget, FocusEvent, HandlerId, InputDispatch, KeyAction,
     KeyDownDispatch, NodeId, NodeKind, NodeMeasure, NodeSnapshot, PortalAnchor, ResizeEvent, RuntimeError, ScrollEvent,
     TreeOp,
 };
-use crate::types::{Drag, HitBox, Scrollbar, UiNode};
 
 const MAX_NODES: usize = 65_536;
 const MAX_BATCH_OPS: usize = 16_384;
 
 #[derive(Default)]
 pub struct UiTree {
+    next_scope: u32,
     pub(crate) nodes: BTreeMap<NodeId, UiNode>,
     pub(crate) root: Option<NodeId>,
     pub(crate) focused: Option<NodeId>,
     pub(crate) focus_visible: bool,
+    focus_traps: Vec<NodeId>,
     pub(crate) focus_restore_stack: Vec<(NodeId, Option<NodeId>)>,
     pub(crate) pending_focus_events: Vec<FocusEvent>,
     pub(crate) pending_scroll_events: Vec<ScrollEvent>,
     pub(crate) pending_resize_events: Vec<ResizeEvent>,
     pub(crate) last_sizes: BTreeMap<NodeId, (f32, f32)>,
     pub(crate) portal_offsets: BTreeMap<NodeId, (f32, f32)>,
+    portal_nodes: HashSet<NodeId>,
+    visible_portals: Option<Vec<NodeId>>,
     pub(crate) hovered: Option<NodeId>,
     pub(crate) active: Option<NodeId>,
-    pub(crate) selected_text_node: Option<NodeId>,
+    selected_text_nodes: Vec<NodeId>,
+    pointer_path: Vec<NodeId>,
     pub(crate) drag: Option<Drag>,
     pub(crate) scrollbars: Vec<Scrollbar>,
     pub(crate) dirty: bool,
     pub(crate) layout_dirty: bool,
+    layout_generation: u64,
+    viewport_width: u16,
     pub(crate) last_viewport: Option<(u32, u32)>,
     pub(crate) last_layout: Option<LayoutResult>,
-    pub(crate) hit_boxes: Vec<HitBox>,
-    pub(crate) max_scroll: BTreeMap<NodeId, f32>,
+    flat_index: HashMap<NodeId, incremental::BoxIndex>,
+    pending_text: BTreeSet<NodeId>,
+    partial_viewport: Option<(f32, f32)>,
     pub(crate) animator: Animator,
 }
 
@@ -125,11 +134,11 @@ impl UiTree {
     }
 
     pub fn node_text(&self, id: NodeId) -> Option<&str> {
-        self.nodes.get(&id).and_then(|n| n.text.as_deref())
+        self.nodes.get(&id).and_then(UiNode::text)
     }
 
     pub fn scroll_y(&self, id: NodeId) -> f32 {
-        self.nodes.get(&id).map_or(0.0, |n| n.scroll_y)
+        self.nodes.get(&id).map_or(0.0, UiNode::scroll_y)
     }
 
     pub fn node_snapshot(&self, id: NodeId) -> Option<NodeSnapshot> {
@@ -145,15 +154,23 @@ impl UiTree {
     }
 
     fn document_order(&self) -> Vec<NodeId> {
-        let Some(root) = self.root else {
-            return Vec::new();
-        };
+        self.root.map_or_else(Vec::new, |root| self.dfs_order(root, false))
+    }
+
+    fn subtree_order(&self, root: NodeId) -> Vec<NodeId> {
+        self.dfs_order(root, true)
+    }
+
+    fn dfs_order(&self, root: NodeId, skip_hidden: bool) -> Vec<NodeId> {
         let mut out = Vec::new();
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {
             let Some(node) = self.nodes.get(&id) else {
                 continue;
             };
+            if skip_hidden && node.style.layout.display == apus_style::Display::None {
+                continue;
+            }
             out.push(id);
             for &child in node.children.iter().rev() {
                 stack.push(child);
@@ -164,6 +181,7 @@ impl UiTree {
 
     fn interaction_state(&self) -> InteractionState {
         InteractionState {
+            viewport_width: self.viewport_width,
             hovered: self.hovered,
             active: self.active,
             focused: self.focused,
@@ -183,6 +201,10 @@ impl UiTree {
         for (id, next_style) in resolved {
             let old_style = self.nodes.get(&id).expect("node exists").style.clone();
             if old_style != next_style {
+                if old_style.layout.display != next_style.layout.display {
+                    self.visible_portals = None;
+                }
+                self.partial_viewport = None;
                 if style_affects_layout(&old_style, &next_style) {
                     self.layout_dirty = true;
                 }
@@ -220,11 +242,25 @@ impl UiTree {
     }
 
     fn is_focusable(&self, id: NodeId) -> bool {
-        self.nodes.get(&id).is_some_and(|n| (n.kind == NodeKind::Input || n.focusable) && !n.disabled)
+        self.nodes.get(&id).is_some_and(|n| n.is_kind(NodeKind::Input) || n.focusable) && self.node_enabled(id)
     }
 
     fn node_enabled(&self, id: NodeId) -> bool {
-        self.nodes.get(&id).is_some_and(|n| !n.disabled)
+        for (ancestor, node) in ancestor_chain(&self.nodes, Some(id)) {
+            if node.disabled || node.style.layout.display == apus_style::Display::None {
+                return false;
+            }
+            if Some(ancestor) == self.root {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn has_pending_observers(&self) -> bool {
+        !self.pending_focus_events.is_empty()
+            || !self.pending_scroll_events.is_empty()
+            || !self.pending_resize_events.is_empty()
     }
 
     pub fn take_focus_events(&mut self) -> Vec<FocusEvent> {
@@ -239,43 +275,40 @@ impl UiTree {
         std::mem::take(&mut self.pending_resize_events)
     }
 
+    pub fn layout_generation(&self) -> u64 {
+        self.layout_generation
+    }
+
+    pub(crate) fn flat_node(&self, id: NodeId) -> Option<&FlatNode> {
+        if !self.nodes.contains_key(&id) {
+            return None;
+        }
+        let index = self.flat_index.get(&id)?;
+        self.last_layout.as_ref()?.flat.get(index.start)
+    }
+
     pub fn measure_node(&self, id: NodeId) -> Option<NodeMeasure> {
-        let layout = self.last_layout.as_ref()?;
-        let flat = layout.flat.iter().find(|n| n.id == id.0)?;
-        let scroll_y = self.nodes.get(&id).map_or(0.0, |n| n.scroll_y);
-        Some(NodeMeasure {
-            x: flat.rect.x,
-            y: flat.rect.y,
-            width: flat.rect.w,
-            height: flat.rect.h,
-            scroll_y,
-            scroll_height: flat.content_height,
-        })
+        let flat = self.flat_node(id)?;
+        Some(self.measure_of(flat))
     }
 
     pub fn all_measures(&self) -> Vec<(NodeId, NodeMeasure)> {
         let Some(layout) = self.last_layout.as_ref() else {
             return Vec::new();
         };
-        layout
-            .flat
-            .iter()
-            .map(|flat| {
-                let id = NodeId(flat.id);
-                let scroll_y = self.nodes.get(&id).map_or(0.0, |n| n.scroll_y);
-                (
-                    id,
-                    NodeMeasure {
-                        x: flat.rect.x,
-                        y: flat.rect.y,
-                        width: flat.rect.w,
-                        height: flat.rect.h,
-                        scroll_y,
-                        scroll_height: flat.content_height,
-                    },
-                )
-            })
-            .collect()
+        layout.flat.iter().map(|flat| (NodeId(flat.id), self.measure_of(flat))).collect()
+    }
+
+    fn measure_of(&self, flat: &FlatNode) -> NodeMeasure {
+        let scroll_y = self.nodes.get(&NodeId(flat.id)).map_or(0.0, UiNode::scroll_y);
+        NodeMeasure {
+            x: flat.rect.x,
+            y: flat.rect.y,
+            width: flat.rect.w,
+            height: flat.rect.h,
+            scroll_y,
+            scroll_height: flat.content_height,
+        }
     }
 
     pub fn set_focus(&mut self, id: Option<NodeId>) -> bool {
@@ -290,118 +323,78 @@ impl UiTree {
         }
         let prev = self.focused;
         if let Some(prev_id) = prev {
-            if let Some(node) = self.nodes.get_mut(&prev_id) {
-                node.composing = None;
-                node.selection_anchor = None;
+            if let Some(state) = self.nodes.get_mut(&prev_id).and_then(UiNode::input_mut) {
+                state.composing = None;
+                state.edit.selection_anchor = None;
             }
         }
         if let Some(nid) = next {
-            if let Some(node) = self.nodes.get_mut(&nid) {
-                if node.kind == NodeKind::Input {
-                    node.caret = node.text.as_deref().map_or(0, str::len);
-                    node.selection_anchor = None;
-                }
+            if let Some(state) = self.nodes.get_mut(&nid).and_then(UiNode::input_mut) {
+                state.edit.caret = state.edit.text.as_deref().map_or(0, str::len);
+                state.edit.selection_anchor = None;
             }
         }
         self.focused = next;
         self.focus_visible = next_visible;
         if prev != next {
-            if let Some(prev_id) = prev {
-                if let Some(&handler) = self.nodes.get(&prev_id).and_then(|n| n.events.get(&EventKind::Blur)) {
-                    self.pending_focus_events.push(FocusEvent::Blur { node: prev_id, handler });
-                }
-            }
-            if let Some(next_id) = next {
-                if let Some(&handler) = self.nodes.get(&next_id).and_then(|n| n.events.get(&EventKind::Focus)) {
-                    self.pending_focus_events.push(FocusEvent::Focus { node: next_id, handler });
-                }
-            }
+            self.push_focus_event(prev, EventKind::Blur);
+            self.push_focus_event(next, EventKind::Focus);
         }
         self.refresh_interaction_targets(&[prev, next]);
         self.dirty = true;
         true
     }
 
+    fn push_focus_event(&mut self, id: Option<NodeId>, event: EventKind) {
+        let Some(id) = id else {
+            return;
+        };
+        let Some(&handler) = self.nodes.get(&id).and_then(|n| n.events.get(&event)) else {
+            return;
+        };
+        let event = match event {
+            EventKind::Blur => FocusEvent::Blur { node: id, handler },
+            EventKind::Focus => FocusEvent::Focus { node: id, handler },
+            _ => unreachable!("focus event"),
+        };
+        self.pending_focus_events.push(event);
+    }
+
     fn subtree_contains(&self, ancestor: NodeId, candidate: NodeId) -> bool {
-        let mut cur = Some(candidate);
-        while let Some(id) = cur {
-            if id == ancestor {
-                return true;
-            }
-            cur = self.nodes.get(&id).and_then(|n| n.parent);
-        }
-        false
-    }
-
-    fn subtree_order(&self, root: NodeId) -> Vec<NodeId> {
-        let mut out = Vec::new();
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
-            let Some(node) = self.nodes.get(&id) else {
-                continue;
-            };
-            if node.style.display == apus_style::Display::None {
-                continue;
-            }
-            out.push(id);
-            for &child in node.children.iter().rev() {
-                stack.push(child);
-            }
-        }
-        out
-    }
-
-    fn activate_focus_trap(&mut self, trap_id: NodeId, restore_focus: bool) {
-        if restore_focus && !self.focus_restore_stack.iter().any(|(id, _)| *id == trap_id) {
-            self.focus_restore_stack.push((trap_id, self.focused));
-        }
-        let already_inside = self.focused.is_some_and(|fid| self.subtree_contains(trap_id, fid));
-        if !already_inside {
-            let first = self.subtree_order(trap_id).into_iter().find(|&id| self.is_focusable(id));
-            if let Some(target) = first {
-                self.set_focus_inner(Some(target), false);
-            }
-        }
-    }
-
-    fn release_focus_trap(&mut self, trap_id: NodeId) {
-        if let Some(pos) = self.focus_restore_stack.iter().rposition(|(id, _)| *id == trap_id) {
-            let (_, prev) = self.focus_restore_stack.remove(pos);
-            if let Some(prev_id) = prev.filter(|&id| self.is_focusable(id)) {
-                self.set_focus_inner(Some(prev_id), false);
-            }
-        }
+        ancestor_chain(&self.nodes, Some(candidate)).any(|(id, _)| id == ancestor)
     }
 
     fn reconcile_focus_traps(&mut self) {
-        let mut restore_target: Option<NodeId> = None;
-        let mut kept = Vec::with_capacity(self.focus_restore_stack.len());
-        for (trap_id, prev) in std::mem::take(&mut self.focus_restore_stack) {
-            if self.nodes.get(&trap_id).is_some_and(|n| n.focus_trap && !n.disabled) {
-                kept.push((trap_id, prev));
-            } else if let Some(prev_id) = prev {
-                restore_target = Some(prev_id);
+        self.focus_traps.retain(|id| self.nodes.get(id).is_some_and(|n| n.focus_trap));
+        for index in (0..self.focus_restore_stack.len()).rev() {
+            let (trap, previous) = self.focus_restore_stack[index];
+            if self.focus_traps.contains(&trap) && self.node_enabled(trap) {
+                continue;
+            }
+            self.focus_restore_stack.remove(index);
+            if let Some(target) = previous.filter(|&id| self.is_focusable(id)) {
+                self.set_focus_inner(Some(target), false);
             }
         }
-        self.focus_restore_stack = kept;
-        if let Some(prev_id) = restore_target.filter(|&id| self.is_focusable(id)) {
-            self.set_focus_inner(Some(prev_id), false);
+        for index in 0..self.focus_traps.len() {
+            let trap = self.focus_traps[index];
+            if !self.node_enabled(trap) || self.focus_restore_stack.iter().any(|&(id, _)| id == trap) {
+                continue;
+            }
+            let previous = self.focused.filter(|_| self.nodes[&trap].restore_focus);
+            self.focus_restore_stack.push((trap, previous));
+            if !self.focused.is_some_and(|id| self.subtree_contains(trap, id)) {
+                let first = self.subtree_order(trap).into_iter().find(|&id| self.is_focusable(id));
+                self.set_focus_inner(first, false);
+            }
         }
     }
 
-    fn active_focus_trap(&self) -> Option<NodeId> {
-        let mut found = None;
-        for id in self.document_order() {
-            if let Some(node) = self.nodes.get(&id) {
-                if node.focus_trap && !node.disabled && node.style.display != apus_style::Display::None {
-                    found = Some(id);
-                }
-            }
-        }
-        found
+    pub fn active_focus_trap(&self) -> Option<NodeId> {
+        self.focus_restore_stack.last().map(|&(id, _)| id)
     }
 
-    fn reconcile_disabled_state(&mut self) {
+    fn reconcile_interaction(&mut self) {
         if self.focused.is_some_and(|id| !self.is_focusable(id)) {
             self.set_focus(None);
         }
@@ -427,180 +420,157 @@ impl UiTree {
         }
     }
 
-    fn apply_leaf_batch(&mut self, ops: &[TreeOp]) -> Result<bool, RuntimeError> {
-        for op in ops {
-            let id = leaf_op_id(op).expect("leaf op");
-            if !self.nodes.contains_key(&id) {
-                return Err(RuntimeError::UnknownNode(id));
-            }
-            match op {
-                TreeOp::SetStyle { key, value, .. } => validate_style_decl(id, key, value)?,
-                TreeOp::SetInlineStyle { decls, .. } => {
-                    for (k, v) in decls {
-                        validate_style_decl(id, k, v)?;
-                    }
-                }
-                TreeOp::SetClassStyle { base, variants, .. } => {
-                    for (k, v) in base {
-                        validate_style_decl(id, k, v)?;
-                    }
-                    for rule in variants {
-                        validate_style_decl(id, &rule.key, &rule.value)?;
-                    }
-                }
-                _ => {}
-            }
+    fn prune_removed_interaction(&mut self, removed: &HashSet<NodeId>) {
+        for id in removed {
+            self.animator.remove_node(id.0);
         }
-
-        let mut changed = false;
-        let mut layout_changed = false;
-        let mut restyle_single = BTreeSet::new();
-        let mut restyle_subtrees = BTreeSet::new();
-
-        for op in ops {
-            let id = leaf_op_id(op).expect("leaf op");
-            match op {
-                TreeOp::SetStyle { key, value, .. } => {
-                    let node = self.nodes.get_mut(&id).expect("validated node");
-                    node.set_inline_decl(key.clone(), value.clone());
-                    restyle_single.insert(id);
-                }
-                TreeOp::SetInlineStyle { decls, .. } => {
-                    let node = self.nodes.get_mut(&id).expect("validated node");
-                    if node.inline_decls != *decls {
-                        node.inline_decls = decls.clone();
-                        restyle_single.insert(id);
-                    }
-                }
-                TreeOp::SetClassStyle { base, variants, is_group, .. } => {
-                    let node = self.nodes.get_mut(&id).expect("validated node");
-                    let group_changed = node.is_group != *is_group;
-                    if node.class_base != *base || node.variant_rules != *variants || group_changed {
-                        node.class_base = base.clone();
-                        node.variant_rules = variants.clone();
-                        node.is_group = *is_group;
-                        if group_changed {
-                            restyle_subtrees.insert(id);
-                        } else {
-                            restyle_single.insert(id);
-                        }
-                    }
-                }
-                TreeOp::SetTokens { tokens, .. } => {
-                    let next: BTreeMap<String, String> = tokens
-                        .iter()
-                        .map(|(k, v)| (k.strip_prefix("--").unwrap_or(k).to_string(), v.clone()))
-                        .collect();
-                    let node = self.nodes.get_mut(&id).expect("validated node");
-                    if node.tokens != next {
-                        node.tokens = next;
-                        restyle_subtrees.insert(id);
-                    }
-                }
-                TreeOp::SetData { key, value, .. } => {
-                    let node = self.nodes.get_mut(&id).expect("validated node");
-                    let mutated = match value {
-                        Some(v) => node.data.insert(key.clone(), v.clone()).as_deref() != Some(v.as_str()),
-                        None => node.data.remove(key).is_some(),
-                    };
-                    if mutated {
-                        if node.is_group {
-                            restyle_subtrees.insert(id);
-                        } else {
-                            restyle_single.insert(id);
-                        }
-                    }
-                }
-                TreeOp::SetDisabled { disabled, .. } => {
-                    let node = self.nodes.get_mut(&id).expect("validated node");
-                    if node.disabled != *disabled {
-                        node.disabled = *disabled;
-                        changed = true;
-                        layout_changed = true;
-                        if node.is_group {
-                            restyle_subtrees.insert(id);
-                        } else {
-                            restyle_single.insert(id);
-                        }
-                    }
-                }
-                TreeOp::SetFocusable { focusable, .. } => {
-                    let node = self.nodes.get_mut(&id).expect("validated node");
-                    if node.focusable != *focusable {
-                        node.focusable = *focusable;
-                        changed = true;
-                    }
-                }
-                TreeOp::SetFocusTrap { enabled, restore_focus, .. } => {
-                    let node = self.nodes.get_mut(&id).expect("validated node");
-                    let was_enabled = node.focus_trap;
-                    node.focus_trap = *enabled;
-                    node.restore_focus = *restore_focus;
-                    if *enabled && !was_enabled {
-                        self.activate_focus_trap(id, *restore_focus);
-                        changed = true;
-                    } else if !*enabled && was_enabled {
-                        self.release_focus_trap(id);
-                        changed = true;
-                    }
-                }
-                TreeOp::SetPortal { enabled, anchor, .. } => {
-                    let node = self.nodes.get_mut(&id).expect("validated node");
-                    if node.portal != *enabled || node.portal_anchor != *anchor {
-                        node.portal = *enabled;
-                        node.portal_anchor = *anchor;
-                        if !*enabled {
-                            self.portal_offsets.remove(&id);
-                        }
-                        changed = true;
-                        layout_changed = true;
-                    }
-                }
-                TreeOp::SetRole { role, .. } => {
-                    let node = self.nodes.get_mut(&id).expect("validated node");
-                    if node.role != *role {
-                        node.role = role.clone();
-                        changed = true;
-                    }
-                }
-                TreeOp::SetAria { key, value, .. } => {
-                    let node = self.nodes.get_mut(&id).expect("validated node");
-                    let mutated = match value {
-                        Some(v) => node.aria.insert(key.clone(), v.clone()).as_deref() != Some(v.as_str()),
-                        None => node.aria.remove(key).is_some(),
-                    };
-                    if mutated {
-                        changed = true;
-                    }
-                }
-                _ => {
-                    let node = self.nodes.get_mut(&id).expect("validated node");
-                    match apply_leaf_update(node, op) {
-                        LeafEffect::None => {}
-                        LeafEffect::Paint => changed = true,
-                        LeafEffect::Layout => {
-                            changed = true;
-                            layout_changed = true;
-                        }
-                    }
-                }
-            }
+        self.selected_text_nodes.retain(|id| !removed.contains(id));
+        self.pointer_path.retain(|id| !removed.contains(id));
+        if self.hovered.is_some_and(|id| removed.contains(&id)) {
+            self.hovered = None;
         }
-
-        for root in restyle_subtrees {
-            collect_subtree_ids(&self.nodes, root, &mut restyle_single);
+        if self.active.is_some_and(|id| removed.contains(&id)) {
+            self.active = None;
         }
-        if !restyle_single.is_empty() && self.refresh_node_styles(&restyle_single, true) {
-            changed = true;
-        }
-        if changed {
+        if self.focused.is_some_and(|id| removed.contains(&id)) {
+            let prev = self.focused.take();
+            self.focus_visible = false;
+            self.push_focus_event(prev, EventKind::Blur);
             self.dirty = true;
         }
-        if layout_changed {
+        if let Some(Drag::TextSelect { node } | Drag::InputSelect { node }) = self.drag {
+            if removed.contains(&node) {
+                self.drag = None;
+            }
+        }
+    }
+
+    fn finish_batch(&mut self, mut acc: BatchAccum) -> bool {
+        let structural = acc.structural;
+        acc.restyle.expand(&self.nodes);
+        if !acc.restyle.single.is_empty() && self.refresh_node_styles(&acc.restyle.single, !structural) {
+            acc.changed = true;
+        }
+        if structural {
+            self.visible_portals = None;
+            self.portal_nodes.retain(|id| self.nodes.get(id).is_some_and(|n| n.portal));
+            self.portal_offsets.retain(|id, _| self.nodes.get(id).is_some_and(|n| n.portal));
+            self.last_sizes.retain(|id, _| self.nodes.contains_key(id));
+        }
+        self.reconcile_focus_traps();
+        for target in acc.pending_focus {
+            self.set_focus_inner(target, false);
+        }
+        self.reconcile_interaction();
+        if acc.changed {
+            self.dirty = true;
+        }
+        if acc.layout_changed || (structural && acc.changed) {
             self.layout_dirty = true;
         }
-        self.reconcile_disabled_state();
-        Ok(changed)
+        acc.changed
+    }
+
+    fn apply_leaf_op(&mut self, id: NodeId, op: &TreeOp, compiled: CompiledOp, acc: &mut BatchAccum) {
+        let structural = acc.structural;
+        let node = self.nodes.get_mut(&id).expect("validated node");
+        match op {
+            TreeOp::SetFocusTrap { enabled, restore_focus, .. } => {
+                node.restore_focus = *restore_focus;
+                if std::mem::replace(&mut node.focus_trap, *enabled) != *enabled {
+                    acc.changed = true;
+                    if *enabled && !self.focus_traps.contains(&id) {
+                        self.focus_traps.push(id);
+                    }
+                }
+            }
+            TreeOp::SetPortal { enabled, anchor, .. } => {
+                if node.portal != *enabled || node.portal_anchor != *anchor {
+                    node.portal = *enabled;
+                    node.portal_anchor = *anchor;
+                    self.visible_portals = None;
+                    if *enabled {
+                        self.portal_nodes.insert(id);
+                    } else {
+                        self.portal_nodes.remove(&id);
+                        self.portal_offsets.remove(&id);
+                    }
+                    acc.changed = true;
+                    acc.layout_changed = true;
+                }
+            }
+            TreeOp::SetStyle { .. } => {
+                let CompiledOp::Style(decl) = compiled else { unreachable!() };
+                node.set_inline_decl(decl);
+                acc.restyle.single.insert(id);
+            }
+            TreeOp::SetInlineStyle { .. } => {
+                let CompiledOp::Inline(next) = compiled else { unreachable!() };
+                if node.inline_decls != next || structural {
+                    node.inline_decls = next;
+                    acc.restyle.single.insert(id);
+                }
+            }
+            TreeOp::SetClassStyle { is_group, .. } => {
+                let CompiledOp::Class(base, variants) = compiled else { unreachable!() };
+                let group_changed = node.is_group != *is_group;
+                let differs = group_changed || node.class_base != base || node.variant_rules != variants;
+                if differs || structural {
+                    node.class_base = base;
+                    node.variant_rules = variants;
+                    node.is_group = *is_group;
+                    acc.restyle.node_or_subtree(id, *is_group);
+                }
+            }
+            TreeOp::SetTokens { tokens, .. } => {
+                let next = normalize_tokens(tokens);
+                if node.tokens != next {
+                    node.tokens = next;
+                    acc.restyle.subtrees.insert(id);
+                }
+            }
+            TreeOp::SetData { key, value, .. } => {
+                if set_map_value(&mut node.data, key, value.as_deref()) {
+                    acc.restyle.node_or_subtree(id, node.is_group || key == "theme");
+                }
+            }
+            TreeOp::SetDisabled { disabled, .. } => {
+                if node.disabled != *disabled {
+                    node.disabled = *disabled;
+                    acc.changed = true;
+                    acc.restyle.node_or_subtree(id, node.is_group);
+                }
+            }
+            TreeOp::SetFocusable { focusable, .. } => {
+                acc.changed |= node.focusable != *focusable;
+                node.focusable = *focusable;
+            }
+            TreeOp::SetRole { role, .. } => {
+                acc.changed |= node.role != *role;
+                node.role.clone_from(role);
+            }
+            TreeOp::SetAria { key, value, .. } => acc.changed |= set_map_value(&mut node.aria, key, value.as_deref()),
+            _ => {
+                let effect = apply_leaf_update(node, op);
+                acc.changed |= effect != LeafEffect::None;
+                if effect == LeafEffect::Paint || matches!(op, TreeOp::SetEvent { event: EventKind::Resize, .. }) {
+                    self.partial_viewport = None;
+                }
+                if effect == LeafEffect::Layout && !structural && !acc.layout_changed && !self.layout_dirty {
+                    if self.last_layout.is_none() {
+                        acc.layout_changed = true;
+                    } else if self.flat_index.contains_key(&id) {
+                        if matches!(op, TreeOp::SetText { .. }) && node.is_kind(NodeKind::Text) {
+                            self.pending_text.insert(id);
+                        } else {
+                            acc.layout_changed = true;
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        acc.changed |= structural;
     }
 
     pub fn apply_batch(&mut self, ops: &[TreeOp]) -> Result<bool, RuntimeError> {
@@ -610,227 +580,108 @@ impl UiTree {
         if ops.is_empty() {
             return Ok(false);
         }
-        let all_leaf_updates = ops.iter().all(|op| leaf_op_id(op).is_some());
-        if all_leaf_updates {
-            return self.apply_leaf_batch(ops);
-        }
-
-        let mut next_nodes = self.nodes.clone();
-        let mut next_root = self.root;
-        let mut changed = false;
-        let mut pending_focus_ops: Vec<Option<NodeId>> = Vec::new();
-        let mut activated_traps: Vec<(NodeId, bool)> = Vec::new();
-        let mut released_traps: Vec<NodeId> = Vec::new();
-
+        let mut overlay = BatchOverlay::new(&self.nodes);
+        let mut acc = BatchAccum::default();
+        let mut root = self.root;
+        let mut updates = Vec::with_capacity(ops.len());
         for op in ops {
-            match op {
+            if let Some(id) = leaf_op_id(op) {
+                overlay.require(id)?;
+                updates.push((id, op, compile_leaf_op(id, op)?));
+                continue;
+            }
+            acc.structural = true;
+            match *op {
                 TreeOp::Create { id, kind } => {
-                    if next_nodes.len() >= MAX_NODES {
-                        return Err(RuntimeError::QuotaExceeded { limit: MAX_NODES });
-                    }
-                    if next_nodes.contains_key(id) {
-                        return Err(RuntimeError::DuplicateNode(*id));
-                    }
-                    next_nodes.insert(*id, UiNode::new(*kind));
-                    changed = true;
+                    overlay.create(id, kind)?;
+                    acc.restyle.single.insert(id);
+                    updates.push((id, op, CompiledOp::None));
                 }
                 TreeOp::SetRoot { id } => {
-                    if !next_nodes.contains_key(id) {
-                        return Err(RuntimeError::UnknownNode(*id));
-                    }
-                    if next_root != Some(*id) {
-                        next_root = Some(*id);
-                        changed = true;
-                    }
+                    overlay.require(id)?;
+                    acc.changed |= root != Some(id);
+                    root = Some(id);
+                    continue;
                 }
-                TreeOp::AppendChild { parent, child } => {
-                    let index = next_nodes.get(parent).ok_or(RuntimeError::UnknownNode(*parent))?.children.len();
-                    attach_child(&mut next_nodes, *parent, *child, index)?;
-                    changed = true;
-                }
-                TreeOp::InsertChild { parent, child, index } => {
-                    attach_child(&mut next_nodes, *parent, *child, *index)?;
-                    changed = true;
+                TreeOp::AppendChild { parent, child } | TreeOp::InsertChild { parent, child, .. } => {
+                    let index = match *op {
+                        TreeOp::InsertChild { index, .. } => index,
+                        _ => usize::MAX,
+                    };
+                    overlay.attach(parent, child, index)?;
+                    acc.restyle.subtrees.insert(child);
                 }
                 TreeOp::Remove { id } => {
-                    if !next_nodes.contains_key(id) {
-                        return Err(RuntimeError::UnknownNode(*id));
+                    overlay.remove(id)?;
+                    if root == Some(id) {
+                        root = None;
                     }
-                    remove_subtree(&mut next_nodes, &mut next_root, *id);
-                    changed = true;
-                }
-                TreeOp::SetStyle { id, key, value } => {
-                    validate_style_decl(*id, key, value)?;
-                    let node = next_nodes.get_mut(id).ok_or(RuntimeError::UnknownNode(*id))?;
-                    node.set_inline_decl(key.clone(), value.clone());
-                    changed = true;
-                }
-                TreeOp::SetInlineStyle { id, decls } => {
-                    for (k, v) in decls {
-                        validate_style_decl(*id, k, v)?;
-                    }
-                    let node = next_nodes.get_mut(id).ok_or(RuntimeError::UnknownNode(*id))?;
-                    node.inline_decls = decls.clone();
-                    changed = true;
-                }
-                TreeOp::SetClassStyle { id, base, variants, is_group } => {
-                    for (k, v) in base {
-                        validate_style_decl(*id, k, v)?;
-                    }
-                    for rule in variants {
-                        validate_style_decl(*id, &rule.key, &rule.value)?;
-                    }
-                    let node = next_nodes.get_mut(id).ok_or(RuntimeError::UnknownNode(*id))?;
-                    node.class_base = base.clone();
-                    node.variant_rules = variants.clone();
-                    node.is_group = *is_group;
-                    changed = true;
-                }
-                TreeOp::SetTokens { id, tokens } => {
-                    let node = next_nodes.get_mut(id).ok_or(RuntimeError::UnknownNode(*id))?;
-                    node.tokens = tokens
-                        .iter()
-                        .map(|(k, v)| (k.strip_prefix("--").unwrap_or(k).to_string(), v.clone()))
-                        .collect();
-                    changed = true;
-                }
-                TreeOp::SetData { id, key, value } => {
-                    let node = next_nodes.get_mut(id).ok_or(RuntimeError::UnknownNode(*id))?;
-                    match value {
-                        Some(v) => {
-                            node.data.insert(key.clone(), v.clone());
-                        }
-                        None => {
-                            node.data.remove(key);
-                        }
-                    }
-                    changed = true;
-                }
-                TreeOp::SetDisabled { id, disabled } => {
-                    let node = next_nodes.get_mut(id).ok_or(RuntimeError::UnknownNode(*id))?;
-                    node.disabled = *disabled;
-                    changed = true;
-                }
-                TreeOp::SetFocusable { id, focusable } => {
-                    let node = next_nodes.get_mut(id).ok_or(RuntimeError::UnknownNode(*id))?;
-                    node.focusable = *focusable;
-                    changed = true;
-                }
-                TreeOp::SetFocusTrap { id, enabled, restore_focus } => {
-                    let node = next_nodes.get_mut(id).ok_or(RuntimeError::UnknownNode(*id))?;
-                    let was_enabled = node.focus_trap;
-                    node.focus_trap = *enabled;
-                    node.restore_focus = *restore_focus;
-                    if *enabled && !was_enabled {
-                        activated_traps.push((*id, *restore_focus));
-                    } else if !*enabled && was_enabled {
-                        released_traps.push(*id);
-                    }
-                    changed = true;
                 }
                 TreeOp::Focus { id } => {
                     if let Some(target) = id {
-                        if !next_nodes.contains_key(target) {
-                            return Err(RuntimeError::UnknownNode(*target));
-                        }
+                        overlay.require(target)?;
                     }
-                    pending_focus_ops.push(*id);
-                    changed = true;
+                    acc.pending_focus.push(id);
                 }
-                TreeOp::SetPortal { id, enabled, anchor } => {
-                    let node = next_nodes.get_mut(id).ok_or(RuntimeError::UnknownNode(*id))?;
-                    node.portal = *enabled;
-                    node.portal_anchor = *anchor;
-                    changed = true;
-                }
-                TreeOp::SetRole { id, role } => {
-                    let node = next_nodes.get_mut(id).ok_or(RuntimeError::UnknownNode(*id))?;
-                    node.role = role.clone();
-                    changed = true;
-                }
-                TreeOp::SetAria { id, key, value } => {
-                    let node = next_nodes.get_mut(id).ok_or(RuntimeError::UnknownNode(*id))?;
-                    match value {
-                        Some(v) => {
-                            node.aria.insert(key.clone(), v.clone());
-                        }
-                        None => {
-                            node.aria.remove(key);
-                        }
-                    }
-                    changed = true;
-                }
-                TreeOp::SetText { id, .. }
-                | TreeOp::SetPlaceholder { id, .. }
-                | TreeOp::SetSrc { id, .. }
-                | TreeOp::SetMultiline { id, .. }
-                | TreeOp::SetAutoScroll { id, .. }
-                | TreeOp::SetEvent { id, .. } => {
-                    let node = next_nodes.get_mut(id).ok_or(RuntimeError::UnknownNode(*id))?;
-                    changed |= apply_leaf_update(node, op) != LeafEffect::None;
-                }
+                _ => unreachable!("leaf op"),
             }
+            acc.changed = true;
         }
 
-        let state = self.interaction_state();
-        let all_ids: Vec<NodeId> = next_nodes.keys().copied().collect();
-        let resolved: Vec<(NodeId, Style)> =
-            all_ids.into_iter().map(|id| (id, resolve_node_style(&next_nodes, id, state))).collect();
-        for (id, style) in resolved {
-            if let Some(node) = next_nodes.get_mut(&id) {
-                node.style = style;
-                node.sync_scroll_stick();
+        let BatchOverlay { shadow, removed, .. } = overlay;
+        self.root = root;
+        for (id, op, compiled) in updates {
+            if let TreeOp::Create { kind, .. } = op {
+                self.nodes.insert(id, UiNode::new(*kind));
+            } else {
+                self.apply_leaf_op(id, op, compiled, &mut acc);
             }
         }
-
-        self.nodes = next_nodes;
-        self.root = next_root;
-        self.portal_offsets.retain(|id, _| self.nodes.get(id).is_some_and(|n| n.portal));
-        self.last_sizes.retain(|id, _| self.nodes.contains_key(id));
-        for trap_id in released_traps {
-            self.release_focus_trap(trap_id);
-        }
-        self.reconcile_focus_traps();
-        for (trap_id, restore_focus) in activated_traps {
-            if self.nodes.contains_key(&trap_id) {
-                self.activate_focus_trap(trap_id, restore_focus);
+        for id in &removed {
+            if !shadow.contains_key(id) {
+                self.nodes.remove(id);
             }
         }
-        for target in pending_focus_ops {
-            self.set_focus_inner(target, false);
+        for (id, links) in shadow {
+            let node = self.nodes.get_mut(&id).expect("validated node");
+            node.parent = links.parent;
+            node.children = links.children;
         }
-        self.reconcile_disabled_state();
-        if changed {
-            self.dirty = true;
-            self.layout_dirty = true;
+        if !removed.is_empty() {
+            self.prune_removed_interaction(&removed);
         }
-        Ok(changed)
+        Ok(self.finish_batch(acc))
     }
 
     fn collect_portals(&self, root_id: NodeId) -> Vec<NodeId> {
-        let mut portals = Vec::new();
+        let mut out = Vec::new();
+        if self.portal_nodes.is_empty() {
+            return out;
+        }
         let mut stack = vec![root_id];
         while let Some(id) = stack.pop() {
             let Some(node) = self.nodes.get(&id) else {
                 continue;
             };
-            if node.style.display == apus_style::Display::None {
+            if node.style.layout.display == apus_style::Display::None {
                 continue;
             }
             if id != root_id && node.portal {
-                portals.push(id);
+                out.push(id);
+                if out.len() == self.portal_nodes.len() {
+                    break;
+                }
             }
             for &child in node.children.iter().rev() {
                 stack.push(child);
             }
         }
-        portals
+        out
     }
 
-    fn layout_and_collect(&mut self, root_id: NodeId, width: f32, height: f32) -> Option<LayoutResult> {
+    fn layout_and_collect(&self, root_id: NodeId, width: f32, height: f32) -> Option<LayoutResult> {
         let mut root_layout = self.to_layout_node(root_id, false)?;
-        let portals = self.collect_portals(root_id);
-        for portal_id in portals {
+        for &portal_id in self.visible_portals.as_deref()? {
             if let Some(mut portal_node) = self.to_layout_node(portal_id, true) {
                 portal_node.style.position = apus_style::Position::Absolute;
                 if portal_node.style.z_index < 1000 {
@@ -846,17 +697,12 @@ impl UiTree {
             }
         }
         let tree = LayoutTree { root: root_layout };
-        let result = apus_layout::layout(&tree, width, height);
-        self.hit_boxes.clear();
-        self.max_scroll.clear();
-        collect_hit_boxes(&result.root, &mut self.hit_boxes, &mut self.max_scroll);
-        Some(result)
+        Some(apus_layout::layout(&tree, width, height))
     }
 
-    fn update_anchored_portals(&mut self, root_id: NodeId, vp_w: f32, vp_h: f32) -> bool {
-        let portals = self.collect_portals(root_id);
+    fn update_anchored_portals(&mut self, vp_w: f32, vp_h: f32) -> bool {
         let mut moved = false;
-        for portal_id in portals {
+        for &portal_id in self.visible_portals.as_deref().unwrap_or_default() {
             let Some(anchor) = self.nodes.get(&portal_id).and_then(|n| n.portal_anchor) else {
                 continue;
             };
@@ -874,8 +720,8 @@ impl UiTree {
         moved
     }
 
-    fn record_resize_events(&mut self, result: &LayoutResult) {
-        for flat in &result.flat {
+    fn record_resize_events(&mut self, nodes: &[FlatNode]) {
+        for flat in nodes {
             let id = NodeId(flat.id);
             let Some(&handler) = self.nodes.get(&id).and_then(|n| n.events.get(&EventKind::Resize)) else {
                 continue;
@@ -895,51 +741,99 @@ impl UiTree {
 
     fn emit_scroll_event(&mut self, id: NodeId) {
         let Some((handler, scroll_y)) =
-            self.nodes.get(&id).and_then(|n| n.events.get(&EventKind::Scroll).copied().map(|h| (h, n.scroll_y)))
+            self.nodes.get(&id).and_then(|n| n.events.get(&EventKind::Scroll).copied().map(|h| (h, n.scroll_y())))
         else {
             return;
         };
-        let (scroll_height, viewport_height) = self
-            .last_layout
-            .as_ref()
-            .and_then(|l| l.flat.iter().find(|n| n.id == id.0))
-            .map_or((0.0, 0.0), |n| (n.content_height, n.rect.h));
+        let (scroll_height, viewport_height) = self.flat_node(id).map_or((0.0, 0.0), |n| (n.content_height, n.rect.h));
         self.pending_scroll_events.push(ScrollEvent { node: id, handler, scroll_y, scroll_height, viewport_height });
     }
 
     pub fn layout(&mut self, width: f32, height: f32) -> Option<&LayoutResult> {
         let root_id = self.root?;
-        let vp_key = ((width * 4.0).round() as u32, (height * 4.0).round() as u32);
-        if !self.layout_dirty && self.last_viewport == Some(vp_key) && self.last_layout.is_some() {
-            self.dirty = false;
-            return self.last_layout.as_ref();
-        }
-        let mut result = self.layout_and_collect(root_id, width, height)?;
-        let mut needs_relayout = false;
-        let mut scrolled_ids = Vec::new();
-        for (&id, &max_y) in &self.max_scroll {
-            if let Some(node) = self.nodes.get_mut(&id) {
-                let target =
-                    if node.auto_scroll && node.stick_to_bottom { max_y } else { node.scroll_y.clamp(0.0, max_y) };
-                if (target - node.scroll_y).abs() > 0.01 {
-                    node.scroll_y = target;
-                    needs_relayout = true;
-                    scrolled_ids.push(id);
-                }
+        let next_width = width as u16;
+        if next_width != self.viewport_width {
+            let previous = self.viewport_width;
+            self.viewport_width = next_width;
+            let crossed = |cond: &StyleCondition| matches!(cond, StyleCondition::MinWidth(min) if (previous >= *min) != (next_width >= *min));
+            let targets = self
+                .nodes
+                .iter()
+                .filter_map(|(&id, node)| {
+                    let mut conditions = node.variant_rules.iter().flat_map(|rule| &rule.conditions);
+                    conditions.any(crossed).then_some(id)
+                })
+                .collect();
+            if self.refresh_node_styles(&targets, false) {
+                self.reconcile_interaction();
+                self.layout_dirty = true;
             }
         }
-        if self.update_anchored_portals(root_id, width, height) {
+        let vp_key = ((width * 4.0).round() as u32, (height * 4.0).round() as u32);
+        if !self.layout_dirty && self.last_viewport == Some(vp_key) && self.last_layout.is_some() {
+            if self.pending_text.is_empty() {
+                self.dirty = false;
+                return self.last_layout.as_ref();
+            }
+            if self.try_relayout_text(width, height) {
+                self.pending_text.clear();
+                self.layout_generation = self.layout_generation.wrapping_add(1);
+                self.dirty = false;
+                return self.last_layout.as_ref();
+            }
+        }
+        if self.visible_portals.is_none() {
+            self.visible_portals = Some(self.collect_portals(root_id));
+        }
+        let result = self.layout_and_collect(root_id, width, height)?;
+        self.last_layout = Some(result);
+        self.update_flat_index();
+        let mut needs_relayout = false;
+        let mut scrolled_ids = Vec::new();
+        let scrollable: Vec<NodeId> = self
+            .last_layout
+            .as_ref()
+            .expect("layout")
+            .flat
+            .iter()
+            .filter(|n| n.style.overflow == Overflow::Scroll)
+            .map(|n| NodeId(n.id))
+            .collect();
+        self.partial_viewport = (scrollable.is_empty() && self.visible_portals.as_ref().is_some_and(Vec::is_empty))
+            .then_some((width, height));
+        for id in scrollable {
+            let Some(flat) = self.flat_node(id) else {
+                continue;
+            };
+            let max_y = (flat.content_height - flat.rect.h).max(0.0);
+            let Some(node) = self.nodes.get_mut(&id) else {
+                continue;
+            };
+            let current = node.scroll_y();
+            let target = if node.auto_scroll() && node.stick_to_bottom() { max_y } else { current.clamp(0.0, max_y) };
+            if (target - current).abs() > 0.01 {
+                node.set_scroll_y(target);
+                needs_relayout = true;
+                scrolled_ids.push(id);
+            }
+        }
+        if self.update_anchored_portals(width, height) {
             needs_relayout = true;
         }
         if needs_relayout {
-            result = self.layout_and_collect(root_id, width, height)?;
+            let result = self.layout_and_collect(root_id, width, height)?;
+            self.last_layout = Some(result);
+            self.update_flat_index();
         }
-        self.rebuild_scrollbars(&result);
         if let Some(focused) = self.focused {
             self.sync_input_scroll(focused);
         }
-        self.record_resize_events(&result);
+        let result = self.last_layout.take().expect("layout");
+        self.rebuild_scrollbars(&result);
+        self.record_resize_events(&result.flat);
+        self.pending_text.clear();
         self.last_layout = Some(result);
+        self.layout_generation = self.layout_generation.wrapping_add(1);
         for id in scrolled_ids {
             self.emit_scroll_event(id);
         }
@@ -964,7 +858,7 @@ impl UiTree {
             if max_scroll <= 0.0 {
                 continue;
             }
-            let scroll_y = self.nodes.get(&NodeId(n.id)).map_or(0.0, |u| u.scroll_y).clamp(0.0, max_scroll);
+            let scroll_y = self.nodes.get(&NodeId(n.id)).map_or(0.0, UiNode::scroll_y).clamp(0.0, max_scroll);
             let pad_y = 6.0f32;
             let track_h = (n.rect.h - pad_y * 2.0).max(8.0);
             let thumb_h = (track_h * (n.rect.h / n.content_height)).clamp(20.0, track_h);
@@ -991,10 +885,13 @@ impl UiTree {
         let Some(node) = self.nodes.get(&id) else {
             return;
         };
-        if node.kind != NodeKind::Input {
+        if !node.is_kind(NodeKind::Input) {
             return;
         }
-        let value = node.text.as_deref().unwrap_or("");
+        let Some(state) = node.input() else {
+            return;
+        };
+        let value = state.edit.text.as_deref().unwrap_or("");
         let scroll = if value.is_empty() {
             0.0
         } else {
@@ -1002,11 +899,11 @@ impl UiTree {
             let inner_w = (rect.w - pad.horizontal()).max(0.0);
             let visible_h = (rect.h - pad.vertical()).max(0.0);
             let layout = input_layout(node, inner_w);
-            let caret = node.caret.min(value.len());
+            let caret = state.edit.caret.min(value.len());
             let (top, _) = layout.caret_position(caret);
             let bottom = top + layout.line_height;
             let max_scroll = (layout.height - visible_h).max(0.0);
-            let mut scroll = node.scroll_y;
+            let mut scroll = state.scroll.scroll_y;
             if top - scroll < 0.0 {
                 scroll = top;
             }
@@ -1015,9 +912,9 @@ impl UiTree {
             }
             scroll.clamp(0.0, max_scroll)
         };
-        if (scroll - node.scroll_y).abs() > 0.01 {
+        if (scroll - state.scroll.scroll_y).abs() > 0.01 {
             if let Some(n) = self.nodes.get_mut(&id) {
-                n.scroll_y = scroll;
+                n.set_scroll_y(scroll);
             }
             self.dirty = true;
         }
@@ -1028,107 +925,218 @@ impl UiTree {
     }
 
     pub fn node_rect(&self, id: NodeId) -> Option<Rect> {
-        self.hit_boxes.iter().find(|hb| hb.id == id).map(|hb| hb.rect)
+        self.flat_node(id).map(|n| n.rect)
     }
 
     fn to_layout_node(&self, id: NodeId, as_portal_root: bool) -> Option<LayoutNode> {
         let node = self.nodes.get(&id)?;
-        if node.portal && !as_portal_root {
+        if (node.portal && !as_portal_root)
+            || (Some(id) != self.root && node.style.layout.display == apus_style::Display::None)
+        {
             return None;
         }
-        let (kind, children, style) = match node.kind {
-            NodeKind::Text => (LayoutKind::Text, Vec::new(), node.style.clone()),
-            NodeKind::Image => {
-                let mut s = node.style.clone();
-                if s.width.is_none() {
-                    s.width = Some(apus_style::Dimension::Px(48.0));
+        let mut style = node.style.layout.clone();
+        let (kind, children) = match &node.body {
+            NodeBody::Text(_) => (LayoutKind::Text, Vec::new()),
+            NodeBody::Image(_) => {
+                if style.width.is_none() {
+                    style.width = Some(apus_style::Dimension::Px(48.0));
                 }
-                if s.height.is_none() {
-                    s.height = Some(apus_style::Dimension::Px(48.0));
+                if style.height.is_none() {
+                    style.height = Some(apus_style::Dimension::Px(48.0));
                 }
-                (LayoutKind::View, Vec::new(), s)
+                (LayoutKind::View, Vec::new())
             }
-            NodeKind::Input => {
-                let mut s = node.style.clone();
-                s.padding = input_padding(&s);
-                if s.height.is_none() {
-                    let fs = s.font_size.unwrap_or(14.0);
-                    let lh = apus_text::line_height(fs);
-                    let lines = if node.multiline {
-                        node.text.as_deref().map(|t| t.split('\n').count().clamp(2, 6)).unwrap_or(2)
+            NodeBody::Input(state) => {
+                style.padding = input_padding(&node.style);
+                if style.height.is_none() {
+                    let fs = style.font_size.unwrap_or(14.0);
+                    let lh = style.line_height.unwrap_or_else(|| apus_text::line_height(fs));
+                    let lines = if state.multiline {
+                        state.edit.text.as_deref().map(|t| t.split('\n').count().clamp(2, 6)).unwrap_or(2)
                     } else {
                         1
                     };
-                    let h = lh * (lines as f32) + s.padding.vertical();
-                    s.height = Some(apus_style::Dimension::Px(h));
+                    let h = lh * (lines as f32) + style.padding.vertical();
+                    style.height = Some(apus_style::Dimension::Px(h));
                 }
-                (LayoutKind::View, Vec::new(), s)
+                (LayoutKind::View, Vec::new())
             }
-            NodeKind::View => (
-                LayoutKind::View,
-                node.children.iter().filter_map(|&cid| self.to_layout_node(cid, false)).collect(),
-                node.style.clone(),
-            ),
+            NodeBody::View(_) => {
+                (LayoutKind::View, node.children.iter().filter_map(|&cid| self.to_layout_node(cid, false)).collect())
+            }
         };
         Some(LayoutNode {
             id: id.0,
             kind,
             style,
-            text: node.text.as_deref().map(Arc::from),
-            scroll_y: node.scroll_y,
+            paint: node.style.paint.clone(),
+            text: node.text_arc(),
+            scroll_y: node.scroll_y(),
             children,
         })
     }
 }
 
-fn attach_child(
-    nodes: &mut BTreeMap<NodeId, UiNode>,
-    parent: NodeId,
-    child: NodeId,
-    index: usize,
-) -> Result<(), RuntimeError> {
-    let parent_kind = nodes.get(&parent).ok_or(RuntimeError::UnknownNode(parent))?.kind;
-    if parent_kind != NodeKind::View {
-        return Err(RuntimeError::NotAContainer(parent));
-    }
-    if !nodes.contains_key(&child) {
-        return Err(RuntimeError::UnknownNode(child));
-    }
-    let mut anc = Some(parent);
-    while let Some(a) = anc {
-        if a == child {
-            return Err(RuntimeError::CycleDetected { parent, child });
-        }
-        anc = nodes.get(&a).and_then(|n| n.parent);
-    }
-
-    if let Some(old_parent) = nodes.get(&child).and_then(|n| n.parent) {
-        if let Some(p) = nodes.get_mut(&old_parent) {
-            p.children.retain(|&c| c != child);
-        }
-    }
-
-    let p = nodes.get_mut(&parent).expect("parent exists");
-    let pos = index.min(p.children.len());
-    p.children.insert(pos, child);
-    nodes.get_mut(&child).expect("child exists").parent = Some(parent);
-    Ok(())
+#[derive(Default)]
+struct RestyleSet {
+    single: BTreeSet<NodeId>,
+    subtrees: BTreeSet<NodeId>,
 }
 
-fn remove_subtree(nodes: &mut BTreeMap<NodeId, UiNode>, root: &mut Option<NodeId>, id: NodeId) {
-    if *root == Some(id) {
-        *root = None;
-    }
-    if let Some(parent) = nodes.get(&id).and_then(|n| n.parent) {
-        if let Some(p) = nodes.get_mut(&parent) {
-            p.children.retain(|&c| c != id);
+impl RestyleSet {
+    fn node_or_subtree(&mut self, id: NodeId, as_root: bool) {
+        if as_root {
+            self.subtrees.insert(id);
+        } else {
+            self.single.insert(id);
         }
     }
-    let mut stack = vec![id];
-    while let Some(cur) = stack.pop() {
-        if let Some(node) = nodes.remove(&cur) {
-            stack.extend(node.children);
+
+    fn expand(&mut self, nodes: &BTreeMap<NodeId, UiNode>) {
+        for root in std::mem::take(&mut self.subtrees) {
+            collect_subtree_ids(nodes, root, &mut self.single);
         }
+    }
+}
+
+#[derive(Default)]
+struct BatchAccum {
+    structural: bool,
+    pending_focus: Vec<Option<NodeId>>,
+    changed: bool,
+    layout_changed: bool,
+    restyle: RestyleSet,
+}
+
+fn normalize_tokens(tokens: &[(String, String)]) -> BTreeMap<String, String> {
+    tokens.iter().map(|(k, v)| (k.strip_prefix("--").unwrap_or(k).to_string(), v.clone())).collect()
+}
+
+fn set_map_value(map: &mut BTreeMap<String, String>, key: &str, value: Option<&str>) -> bool {
+    match value {
+        Some(v) => map.insert(key.to_string(), v.to_string()).as_deref() != Some(v),
+        None => map.remove(key).is_some(),
+    }
+}
+
+fn compile_leaf_op(id: NodeId, op: &TreeOp) -> Result<CompiledOp, RuntimeError> {
+    Ok(match op {
+        TreeOp::SetStyle { key, value, .. } => CompiledOp::Style(StyleDecl::compile_checked(id, key, value)?),
+        TreeOp::SetInlineStyle { decls, .. } => CompiledOp::Inline(compile_decls(id, decls)?),
+        TreeOp::SetClassStyle { base, variants, .. } => {
+            CompiledOp::Class(compile_decls(id, base)?, compile_variants(id, variants)?)
+        }
+        _ => CompiledOp::None,
+    })
+}
+
+enum CompiledOp {
+    None,
+    Style(StyleDecl),
+    Inline(Vec<StyleDecl>),
+    Class(Vec<StyleDecl>, Vec<crate::style_resolve::CompiledVariantRule>),
+}
+
+struct ShadowNode {
+    kind: NodeKind,
+    parent: Option<NodeId>,
+    children: Vec<NodeId>,
+}
+
+struct BatchOverlay<'a> {
+    nodes: &'a BTreeMap<NodeId, UiNode>,
+    shadow: HashMap<NodeId, ShadowNode>,
+    removed: HashSet<NodeId>,
+    live_count: usize,
+}
+
+impl<'a> BatchOverlay<'a> {
+    fn new(nodes: &'a BTreeMap<NodeId, UiNode>) -> Self {
+        Self { nodes, shadow: HashMap::new(), removed: HashSet::new(), live_count: nodes.len() }
+    }
+
+    fn alive(&self, id: NodeId) -> bool {
+        if self.shadow.contains_key(&id) {
+            return true;
+        }
+        self.nodes.contains_key(&id) && !self.removed.contains(&id)
+    }
+
+    fn require(&self, id: NodeId) -> Result<(), RuntimeError> {
+        if self.alive(id) {
+            Ok(())
+        } else {
+            Err(RuntimeError::UnknownNode(id))
+        }
+    }
+
+    fn parent(&self, id: NodeId) -> Option<NodeId> {
+        if let Some(node) = self.shadow.get(&id) {
+            return node.parent;
+        }
+        self.nodes.get(&id).and_then(|n| n.parent)
+    }
+
+    fn links(&mut self, id: NodeId) -> &mut ShadowNode {
+        self.shadow.entry(id).or_insert_with(|| {
+            let node = &self.nodes[&id];
+            ShadowNode { kind: node.kind(), parent: node.parent, children: node.children.clone() }
+        })
+    }
+
+    fn detach(&mut self, child: NodeId) {
+        if let Some(parent) = self.parent(child) {
+            self.links(parent).children.retain(|&id| id != child);
+        }
+    }
+
+    fn create(&mut self, id: NodeId, kind: NodeKind) -> Result<(), RuntimeError> {
+        if self.live_count >= MAX_NODES {
+            return Err(RuntimeError::QuotaExceeded { limit: MAX_NODES });
+        }
+        if self.alive(id) {
+            return Err(RuntimeError::DuplicateNode(id));
+        }
+        self.shadow.insert(id, ShadowNode { kind, parent: None, children: Vec::new() });
+        self.live_count += 1;
+        Ok(())
+    }
+
+    fn attach(&mut self, parent: NodeId, child: NodeId, index: usize) -> Result<(), RuntimeError> {
+        self.require(parent)?;
+        if self.links(parent).kind != NodeKind::View {
+            return Err(RuntimeError::NotAContainer(parent));
+        }
+        self.require(child)?;
+        let mut cur = Some(parent);
+        while let Some(anc) = cur {
+            if anc == child {
+                return Err(RuntimeError::CycleDetected { parent, child });
+            }
+            cur = self.parent(anc);
+        }
+        self.detach(child);
+        let children = &mut self.links(parent).children;
+        children.insert(index.min(children.len()), child);
+        self.links(child).parent = Some(parent);
+        Ok(())
+    }
+
+    fn remove(&mut self, id: NodeId) -> Result<(), RuntimeError> {
+        self.require(id)?;
+        self.detach(id);
+        let mut stack = vec![id];
+        while let Some(cur) = stack.pop() {
+            if let Some(node) = self.shadow.remove(&cur) {
+                stack.extend(node.children);
+            } else {
+                stack.extend(&self.nodes[&cur].children);
+            }
+            self.removed.insert(cur);
+            self.live_count -= 1;
+        }
+        Ok(())
     }
 }
 
@@ -1137,17 +1145,13 @@ fn bubble<T>(
     start: Option<NodeId>,
     mut visit: impl FnMut(NodeId, &UiNode) -> Option<T>,
 ) -> Option<T> {
-    let mut cur = start;
-    while let Some(id) = cur {
-        let node = nodes.get(&id)?;
+    for (id, node) in ancestor_chain(nodes, start) {
         if node.disabled {
-            cur = node.parent;
             continue;
         }
         if let Some(found) = visit(id, node) {
             return Some(found);
         }
-        cur = node.parent;
     }
     None
 }
@@ -1158,43 +1162,53 @@ pub(crate) fn collect_event_path(
     event: EventKind,
 ) -> Option<EventPath> {
     let target = start?;
-    let mut listeners = Vec::new();
-    let mut cur = Some(target);
-    while let Some(id) = cur {
-        let Some(node) = nodes.get(&id) else {
-            break;
-        };
-        if !node.disabled {
-            if let Some(&handler) = node.events.get(&event) {
-                listeners.push(EventTarget { node: id, handler });
-            }
-        }
-        cur = node.parent;
-    }
+    let listeners: Vec<EventTarget> = ancestor_chain(nodes, start)
+        .filter(|(_, node)| !node.disabled)
+        .filter_map(|(node, node_ref)| node_ref.events.get(&event).map(|&handler| EventTarget { node, handler }))
+        .collect();
     (!listeners.is_empty()).then_some(EventPath { target, listeners })
 }
 
 fn resolve_anchor_position(anchor: Rect, w: f32, h: f32, vp_w: f32, vp_h: f32, cfg: PortalAnchor) -> (f32, f32) {
+    let center_x = anchor.x + (anchor.w - w) * 0.5;
+    let center_y = anchor.y + (anchor.h - h) * 0.5;
     let compute = |placement: AnchorPlacement| -> (f32, f32) {
-        let align_x_center = anchor.x + (anchor.w - w) * 0.5;
-        let align_y_center = anchor.y + (anchor.h - h) * 0.5;
+        let top = anchor.y - cfg.offset - h;
+        let bottom = anchor.bottom() + cfg.offset;
+        let left = anchor.x - cfg.offset - w;
+        let right = anchor.right() + cfg.offset;
         match placement {
-            AnchorPlacement::Top => (align_x_center, anchor.y - cfg.offset - h),
-            AnchorPlacement::TopStart => (anchor.x, anchor.y - cfg.offset - h),
-            AnchorPlacement::TopEnd => (anchor.right() - w, anchor.y - cfg.offset - h),
-            AnchorPlacement::Bottom => (align_x_center, anchor.bottom() + cfg.offset),
-            AnchorPlacement::BottomStart => (anchor.x, anchor.bottom() + cfg.offset),
-            AnchorPlacement::BottomEnd => (anchor.right() - w, anchor.bottom() + cfg.offset),
-            AnchorPlacement::Left => (anchor.x - cfg.offset - w, align_y_center),
-            AnchorPlacement::LeftStart => (anchor.x - cfg.offset - w, anchor.y),
-            AnchorPlacement::LeftEnd => (anchor.x - cfg.offset - w, anchor.bottom() - h),
-            AnchorPlacement::Right => (anchor.right() + cfg.offset, align_y_center),
-            AnchorPlacement::RightStart => (anchor.right() + cfg.offset, anchor.y),
-            AnchorPlacement::RightEnd => (anchor.right() + cfg.offset, anchor.bottom() - h),
+            AnchorPlacement::Top => (center_x, top),
+            AnchorPlacement::TopStart => (anchor.x, top),
+            AnchorPlacement::TopEnd => (anchor.right() - w, top),
+            AnchorPlacement::Bottom => (center_x, bottom),
+            AnchorPlacement::BottomStart => (anchor.x, bottom),
+            AnchorPlacement::BottomEnd => (anchor.right() - w, bottom),
+            AnchorPlacement::Left => (left, center_y),
+            AnchorPlacement::LeftStart => (left, anchor.y),
+            AnchorPlacement::LeftEnd => (left, anchor.bottom() - h),
+            AnchorPlacement::Right => (right, center_y),
+            AnchorPlacement::RightStart => (right, anchor.y),
+            AnchorPlacement::RightEnd => (right, anchor.bottom() - h),
         }
     };
-    let flipped = |placement: AnchorPlacement| -> AnchorPlacement {
-        match placement {
+    let vertical = |p: AnchorPlacement| {
+        matches!(
+            p,
+            AnchorPlacement::Top
+                | AnchorPlacement::TopStart
+                | AnchorPlacement::TopEnd
+                | AnchorPlacement::Bottom
+                | AnchorPlacement::BottomStart
+                | AnchorPlacement::BottomEnd
+        )
+    };
+    let is_top =
+        |p: AnchorPlacement| matches!(p, AnchorPlacement::Top | AnchorPlacement::TopStart | AnchorPlacement::TopEnd);
+    let is_left =
+        |p: AnchorPlacement| matches!(p, AnchorPlacement::Left | AnchorPlacement::LeftStart | AnchorPlacement::LeftEnd);
+    let flipped = |p: AnchorPlacement| -> AnchorPlacement {
+        match p {
             AnchorPlacement::Top => AnchorPlacement::Bottom,
             AnchorPlacement::TopStart => AnchorPlacement::BottomStart,
             AnchorPlacement::TopEnd => AnchorPlacement::BottomEnd,
@@ -1211,19 +1225,29 @@ fn resolve_anchor_position(anchor: Rect, w: f32, h: f32, vp_w: f32, vp_h: f32, c
     };
     let (mut x, mut y) = compute(cfg.placement);
     if cfg.flip {
-        let overflows = match cfg.placement {
-            AnchorPlacement::Top | AnchorPlacement::TopStart | AnchorPlacement::TopEnd => y < 0.0,
-            AnchorPlacement::Bottom | AnchorPlacement::BottomStart | AnchorPlacement::BottomEnd => y + h > vp_h,
-            AnchorPlacement::Left | AnchorPlacement::LeftStart | AnchorPlacement::LeftEnd => x < 0.0,
-            AnchorPlacement::Right | AnchorPlacement::RightStart | AnchorPlacement::RightEnd => x + w > vp_w,
+        let overflows = if vertical(cfg.placement) {
+            if is_top(cfg.placement) {
+                y < 0.0
+            } else {
+                y + h > vp_h
+            }
+        } else if is_left(cfg.placement) {
+            x < 0.0
+        } else {
+            x + w > vp_w
         };
         if overflows {
             let (fx, fy) = compute(flipped(cfg.placement));
-            let flip_fits = match cfg.placement {
-                AnchorPlacement::Top | AnchorPlacement::TopStart | AnchorPlacement::TopEnd => fy + h <= vp_h,
-                AnchorPlacement::Bottom | AnchorPlacement::BottomStart | AnchorPlacement::BottomEnd => fy >= 0.0,
-                AnchorPlacement::Left | AnchorPlacement::LeftStart | AnchorPlacement::LeftEnd => fx + w <= vp_w,
-                AnchorPlacement::Right | AnchorPlacement::RightStart | AnchorPlacement::RightEnd => fx >= 0.0,
+            let flip_fits = if vertical(cfg.placement) {
+                if is_top(cfg.placement) {
+                    fy + h <= vp_h
+                } else {
+                    fy >= 0.0
+                }
+            } else if is_left(cfg.placement) {
+                fx + w <= vp_w
+            } else {
+                fx >= 0.0
             };
             if flip_fits {
                 x = fx;
@@ -1231,18 +1255,5 @@ fn resolve_anchor_position(anchor: Rect, w: f32, h: f32, vp_w: f32, vp_h: f32, c
             }
         }
     }
-    let max_x = (vp_w - w).max(0.0);
-    let max_y = (vp_h - h).max(0.0);
-    (x.clamp(0.0, max_x), y.clamp(0.0, max_y))
-}
-
-fn collect_hit_boxes(b: &LayoutBox, out: &mut Vec<HitBox>, max_scroll: &mut BTreeMap<NodeId, f32>) {
-    let id = NodeId(b.id);
-    out.push(HitBox { id, rect: b.rect, clip: b.clip });
-    if b.style.overflow == Overflow::Scroll {
-        max_scroll.insert(id, (b.content_height - b.rect.h).max(0.0));
-    }
-    for child in &b.children {
-        collect_hit_boxes(child, out, max_scroll);
-    }
+    ((x).clamp(0.0, (vp_w - w).max(0.0)), (y).clamp(0.0, (vp_h - h).max(0.0)))
 }

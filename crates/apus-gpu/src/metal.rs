@@ -1,5 +1,4 @@
-use std::ffi::c_void;
-use std::ptr;
+use std::ffi::{c_void, CStr};
 
 use crate::{ComputeBackend, ComputeDeviceInfo, ComputeError, ShadowParams, WorkgroupSize};
 
@@ -13,9 +12,32 @@ extern "C" {
 
 type FnCreateSystemDefaultDevice = unsafe extern "C" fn() -> *mut c_void;
 
+struct MetalLib(*mut c_void);
+
+impl MetalLib {
+    fn open() -> Option<Self> {
+        // SAFETY: Static NUL-terminated framework path; handle is closed in `Drop`.
+        let h = unsafe { dlopen(c"/System/Library/Frameworks/Metal.framework/Metal".as_ptr().cast(), RTLD_LAZY) };
+        (!h.is_null()).then_some(Self(h))
+    }
+
+    fn sym(&self, name: &CStr) -> Option<*mut c_void> {
+        // SAFETY: `self.0` is an open dylib handle and `name` is a NUL-terminated C string.
+        let p = unsafe { dlsym(self.0, name.as_ptr().cast()) };
+        (!p.is_null()).then_some(p)
+    }
+}
+
+impl Drop for MetalLib {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was opened with `dlopen`.
+        unsafe { dlclose(self.0) };
+    }
+}
+
 pub struct MetalComputeBackend {
-    metal_lib: *mut c_void,
-    device: *mut c_void,
+    _lib: MetalLib,
+    _device: *mut c_void,
 }
 
 // SAFETY: Metal device handles are thread-safe immutable objects; backend methods take `&mut self`.
@@ -23,36 +45,13 @@ unsafe impl Send for MetalComputeBackend {}
 
 impl MetalComputeBackend {
     pub fn try_new() -> Option<Self> {
-        // SAFETY: Static NUL-terminated framework path; handle is released in `Drop`.
-        let metal_lib = unsafe { dlopen(b"/System/Library/Frameworks/Metal.framework/Metal\0".as_ptr(), RTLD_LAZY) };
-        if metal_lib.is_null() {
-            return None;
-        }
-        // SAFETY: `MTLCreateSystemDefaultDevice` is the standard Metal framework C entry point.
-        let sym = unsafe { dlsym(metal_lib, b"MTLCreateSystemDefaultDevice\0".as_ptr()) };
-        if sym.is_null() {
-            unsafe { dlclose(metal_lib) };
-            return None;
-        }
-        let create_fn: FnCreateSystemDefaultDevice = unsafe { std::mem::transmute(sym) };
+        let lib = MetalLib::open()?;
+        // SAFETY: `MTLCreateSystemDefaultDevice` is Metal framework's C entry point with this exact ABI.
+        let create_fn: FnCreateSystemDefaultDevice =
+            unsafe { std::mem::transmute(lib.sym(c"MTLCreateSystemDefaultDevice")?) };
+        // SAFETY: Calling the framework function with no arguments; returns a retained device or null.
         let device = unsafe { create_fn() };
-        if device.is_null() {
-            unsafe { dlclose(metal_lib) };
-            return None;
-        }
-        Some(Self { metal_lib, device })
-    }
-}
-
-impl Drop for MetalComputeBackend {
-    fn drop(&mut self) {
-        let _ = self.device;
-        if !self.metal_lib.is_null() {
-            // SAFETY: `self.metal_lib` was opened with `dlopen`.
-            unsafe { dlclose(self.metal_lib) };
-        }
-        self.device = ptr::null_mut();
-        self.metal_lib = ptr::null_mut();
+        (!device.is_null()).then_some(Self { _lib: lib, _device: device })
     }
 }
 
@@ -61,30 +60,19 @@ impl ComputeBackend for MetalComputeBackend {
         ComputeDeviceInfo { backend: "metal (Metal.framework)", workgroup_size: WorkgroupSize { x: 16, y: 16 } }
     }
 
-    fn render_box_shadow(&mut self, _params: ShadowParams, _out_rgba: &mut [u8]) -> Result<(), ComputeError> {
-        Err(ComputeError("Metal MSL dispatch not yet verified on macOS host; falling back to CPU".into()))
+    fn render_box_shadow(&mut self, _: ShadowParams, _: &mut [u8]) -> Result<(), ComputeError> {
+        Err(metal_unsupported())
     }
 
-    fn gaussian_blur(
-        &mut self,
-        _width: u32,
-        _height: u32,
-        _radius: u32,
-        _src_rgba: &[u8],
-        _out_rgba: &mut [u8],
-    ) -> Result<(), ComputeError> {
-        Err(ComputeError("Metal MSL dispatch not yet verified on macOS host; falling back to CPU".into()))
+    fn gaussian_blur(&mut self, _: u32, _: u32, _: u32, _: &[u8], _: &mut [u8]) -> Result<(), ComputeError> {
+        Err(metal_unsupported())
     }
 
-    fn scale_bilinear(
-        &mut self,
-        _src_w: u32,
-        _src_h: u32,
-        _dst_w: u32,
-        _dst_h: u32,
-        _src_rgba: &[u8],
-        _out_rgba: &mut [u8],
-    ) -> Result<(), ComputeError> {
-        Err(ComputeError("Metal MSL dispatch not yet verified on macOS host; falling back to CPU".into()))
+    fn scale_bilinear(&mut self, _: u32, _: u32, _: u32, _: u32, _: &[u8], _: &mut [u8]) -> Result<(), ComputeError> {
+        Err(metal_unsupported())
     }
+}
+
+fn metal_unsupported() -> ComputeError {
+    ComputeError("Metal MSL dispatch not yet verified on macOS host; falling back to CPU".into())
 }

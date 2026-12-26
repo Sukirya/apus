@@ -34,6 +34,22 @@ jobs:
       - name: Run arch, deps, Rust tests, clippy, JS tests, and smoke pipeline
         run: node scripts/check.mjs --smoke
 
+      - name: Upload visual regression diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: visual-diffs-${{ matrix.os }}
+          path: scripts/visual/artifacts/failure-*/*.png
+          if-no-files-found: ignore
+
+      - name: Measure virtual scrolling and streaming Markdown
+        run: node scripts/perf/run.mjs --out target/verify/perf.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: perf-${{ matrix.os }}
+          path: target/verify/perf.json
+
       - name: Verify TSX -> QuickJS-NG -> software render vertical slice
         run: |
           node packages/apus-compiler/src/cli.mjs examples/counter.tsx target/verify/ci/counter.js

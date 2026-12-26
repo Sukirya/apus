@@ -48,28 +48,28 @@ export default function BaseParity() {
 
   return (
     <ScrollView class="p-5 gap-4 bg-[#0b1020]">
-      <View class="flex-row items-center justify-between px-4 py-3.5 rounded-2xl bg-[linear-gradient(135deg,#0e7490,#4338ca)] shadow-lg">
+      <View class="gap-3 md:flex-row md:items-center md:justify-between px-4 py-3.5 rounded-2xl bg-[linear-gradient(135deg,#0e7490,#4338ca)] shadow-lg">
         <View class="gap-0.5">
           <Text class="text-xl font-bold text-white">Nimbus Headless Kit</Text>
           <Text class="text-[12px] text-[#cffafe]">
             @apus/base primitives with zero engine coupling
           </Text>
         </View>
-        <View class="flex-row items-center gap-2">
+        <View class="flex-row flex-wrap items-center gap-2">
           <View class="px-2.5 py-1 rounded-full bg-[#ffffff22] border border-[#ffffff55]">
-            <Text class="text-[11px] font-mono text-white">tab:{tab()}</Text>
+            <Text class="text-[11px] font-mono text-white">tab: {tab()}</Text>
           </View>
           <View class="px-2.5 py-1 rounded-full bg-[#ffffff22] border border-[#ffffff55]">
-            <Text class="text-[11px] font-mono text-white">env:{env()}</Text>
+            <Text class="text-[11px] font-mono text-white">env: {env()}</Text>
           </View>
           <View class="px-2.5 py-1 rounded-full bg-[#0f766e]">
-            <Text class="text-[11px] font-mono text-[#ecfeff]">press:{presses()}</Text>
+            <Text class="text-[11px] font-mono text-[#ecfeff]">press: {presses()}</Text>
           </View>
         </View>
       </View>
 
-      <View class="flex-row gap-4 items-start">
-        <View class="w-[382px] shrink-0 p-4 gap-3 bg-[#111827] border border-[#1f2937] rounded-2xl">
+      <View class="gap-4 lg:flex-row lg:items-start">
+        <View class="lg:w-[382px] shrink-0 p-4 gap-3 bg-[#111827] border border-[#1f2937] rounded-2xl">
           <Text class="text-[13px] font-bold text-[#94a3b8]">Controls</Text>
           <Button
             aria-label="Primary action"
@@ -134,7 +134,7 @@ export default function BaseParity() {
           </Switch>
         </View>
 
-        <View class="flex-1 p-4 gap-3 bg-[#111827] border border-[#1f2937] rounded-2xl">
+        <View class="lg:flex-1 p-4 gap-3 bg-[#111827] border border-[#1f2937] rounded-2xl">
           <Text class="text-[13px] font-bold text-[#94a3b8]">Tabs</Text>
           <Tabs
             value={tab()}
@@ -212,7 +212,7 @@ export default function BaseParity() {
                 aria-label="Upgrade plan"
                 class="inset-0 items-center justify-center bg-[#020617cc]"
               >
-                <View class="w-[420px] p-5 gap-3 bg-[#111827] border border-[#334155] rounded-2xl">
+                <View class="w-full max-w-[420px] p-5 gap-3 bg-[#111827] border border-[#334155] rounded-2xl">
                   <Text class="text-[15px] font-bold text-[#e0f2fe]">Upgrade workspace</Text>
                   <Text class="text-[12px] text-[#94a3b8]">
                     Focus is trapped inside the dialog, Escape and outside clicks close it, and focus returns to the trigger.
@@ -308,8 +308,8 @@ export default function BaseParity() {
         </View>
       </View>
 
-      <View class="flex-row gap-4 items-start">
-        <View class="w-[382px] shrink-0 p-4 gap-3 bg-[#111827] border border-[#1f2937] rounded-2xl">
+      <View class="gap-4 lg:flex-row lg:items-start">
+        <View class="lg:w-[382px] shrink-0 p-4 gap-3 bg-[#111827] border border-[#1f2937] rounded-2xl">
           <Text class="text-[13px] font-bold text-[#94a3b8]">Select</Text>
           <Text class="text-[11px] text-[#94a3b8]">Environment</Text>
           <Select
@@ -371,29 +371,29 @@ export default function BaseParity() {
           </Select>
         </View>
 
-        <View class="flex-1 p-4 gap-3 bg-[#111827] border border-[#1f2937] rounded-2xl">
+        <View class="lg:flex-1 p-4 gap-3 bg-[#111827] border border-[#1f2937] rounded-2xl">
           <Text class="text-[13px] font-bold text-[#94a3b8]">Live state</Text>
           <View class="flex-row flex-wrap gap-2">
             <View class="px-2.5 py-1 rounded-lg bg-[#0b1020] border border-[#1f2937]">
-              <Text class="text-[11px] font-mono text-[#67e8f9]">alerts:{alerts() ? "on" : "off"}</Text>
+              <Text class="text-[11px] font-mono text-[#67e8f9]">alerts: {alerts() ? "on" : "off"}</Text>
             </View>
             <View class="px-2.5 py-1 rounded-lg bg-[#0b1020] border border-[#1f2937]">
-              <Text class="text-[11px] font-mono text-[#67e8f9]">beta:{beta() ? "on" : "off"}</Text>
+              <Text class="text-[11px] font-mono text-[#67e8f9]">beta: {beta() ? "on" : "off"}</Text>
             </View>
             <View class="px-2.5 py-1 rounded-lg bg-[#0b1020] border border-[#1f2937]">
-              <Text class="text-[11px] font-mono text-[#67e8f9]">env:{env()}</Text>
+              <Text class="text-[11px] font-mono text-[#67e8f9]">env: {env()}</Text>
             </View>
             <View class="px-2.5 py-1 rounded-lg bg-[#0b1020] border border-[#1f2937]">
-              <Text class="text-[11px] font-mono text-[#67e8f9]">region:{region()}</Text>
+              <Text class="text-[11px] font-mono text-[#67e8f9]">region: {region()}</Text>
             </View>
             <View class="px-2.5 py-1 rounded-lg bg-[#0b1020] border border-[#1f2937]">
-              <Text class="text-[11px] font-mono text-[#67e8f9]">plan:{plan()}</Text>
+              <Text class="text-[11px] font-mono text-[#67e8f9]">plan: {plan()}</Text>
             </View>
             <View class="px-2.5 py-1 rounded-lg bg-[#0b1020] border border-[#1f2937]">
-              <Text class="text-[11px] font-mono text-[#67e8f9]">dialog:{dialogOpen() ? "open" : "closed"}</Text>
+              <Text class="text-[11px] font-mono text-[#67e8f9]">dialog: {dialogOpen() ? "open" : "closed"}</Text>
             </View>
             <View class="px-2.5 py-1 rounded-lg bg-[#0b1020] border border-[#1f2937]">
-              <Text class="text-[11px] font-mono text-[#67e8f9]">popover:{popoverOpen() ? "open" : "closed"}</Text>
+              <Text class="text-[11px] font-mono text-[#67e8f9]">popover: {popoverOpen() ? "open" : "closed"}</Text>
             </View>
           </View>
           <Text class="text-[13px] font-bold text-[#94a3b8] mt-1">Action log</Text>

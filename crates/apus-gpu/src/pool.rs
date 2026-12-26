@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, Once, OnceLock};
 
 struct Job {
     func: *const dyn Fn(usize),
@@ -25,28 +25,31 @@ struct WorkerPool {
     done_lock: Mutex<()>,
     done: Condvar,
     worker_count: usize,
+    spawned: Once,
 }
 
 impl WorkerPool {
     fn new() -> Self {
         let total = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8);
-        let worker_count = total.saturating_sub(1);
         Self {
             lock: Mutex::new(PoolState { generation: 0, job: std::ptr::null() }),
             wake: Condvar::new(),
             done_lock: Mutex::new(()),
             done: Condvar::new(),
-            worker_count,
+            worker_count: total.saturating_sub(1),
+            spawned: Once::new(),
         }
     }
 
-    fn spawn_workers(&'static self) {
-        for idx in 0..self.worker_count {
-            let _ = std::thread::Builder::new()
-                .name(format!("apus-tile-{idx}"))
-                .stack_size(256 * 1024)
-                .spawn(move || self.worker_loop());
-        }
+    fn ensure_spawned(&'static self) {
+        self.spawned.call_once(|| {
+            for idx in 0..self.worker_count {
+                let _ = std::thread::Builder::new()
+                    .name(format!("apus-tile-{idx}"))
+                    .stack_size(256 * 1024)
+                    .spawn(move || self.worker_loop());
+            }
+        });
     }
 
     fn worker_loop(&'static self) {
@@ -90,12 +93,6 @@ fn run_stealing(job: &Job) {
 static POOL: OnceLock<WorkerPool> = OnceLock::new();
 static SUBMIT_LOCK: Mutex<()> = Mutex::new(());
 
-fn pool() -> &'static WorkerPool {
-    POOL.get_or_init(WorkerPool::new)
-}
-
-static WORKERS_SPAWNED: OnceLock<()> = OnceLock::new();
-
 /// Runs `f(chunk_index, chunk)` in parallel across disjoint mutable chunks using a persistent worker pool
 /// with dynamic work stealing and zero per-frame thread creation.
 pub fn parallel_chunks_mut<T: Send, F: Fn(usize, &mut [T]) + Sync>(data: &mut [T], chunk_len: usize, f: F) {
@@ -103,15 +100,14 @@ pub fn parallel_chunks_mut<T: Send, F: Fn(usize, &mut [T]) + Sync>(data: &mut [T
         return;
     }
     let count = data.len().div_ceil(chunk_len);
-    let p = pool();
+    let p = POOL.get_or_init(WorkerPool::new);
     if p.worker_count == 0 || count <= 1 {
         for (idx, chunk) in data.chunks_mut(chunk_len).enumerate() {
             f(idx, chunk);
         }
         return;
     }
-    WORKERS_SPAWNED.get_or_init(|| p.spawn_workers());
-
+    p.ensure_spawned();
     let _serial = SUBMIT_LOCK.lock().expect("pool submit lock");
     let base_ptr = data.as_mut_ptr() as usize;
     let total_len = data.len();
@@ -128,28 +124,23 @@ pub fn parallel_chunks_mut<T: Send, F: Fn(usize, &mut [T]) + Sync>(data: &mut [T
     let dyn_ref: &(dyn Fn(usize) + Sync) = &runner;
     // SAFETY: Erasing lifetime to `*const dyn Fn(usize)` is sound because this function blocks until
     // `job.remaining == 0` (every worker finished accessing `job` and `runner`) before returning.
-    let func_ptr: *const dyn Fn(usize) =
-        unsafe { std::mem::transmute::<&(dyn Fn(usize) + Sync), *const dyn Fn(usize)>(dyn_ref) };
+    let func_ptr = unsafe { std::mem::transmute::<&(dyn Fn(usize) + Sync), *const dyn Fn(usize)>(dyn_ref) };
 
     let job =
         Job { func: func_ptr, len: count, next: AtomicUsize::new(0), remaining: AtomicUsize::new(p.worker_count) };
-
     {
         let mut state = p.lock.lock().expect("pool lock");
         state.job = &job;
         state.generation = state.generation.wrapping_add(1);
         p.wake.notify_all();
     }
-
     run_stealing(&job);
-
     if job.remaining.load(Ordering::Acquire) != 0 {
         let mut guard = p.done_lock.lock().expect("pool done lock");
         while job.remaining.load(Ordering::Acquire) != 0 {
             guard = p.done.wait(guard).expect("pool done wait");
         }
     }
-
     let mut state = p.lock.lock().expect("pool lock");
     state.job = std::ptr::null();
 }

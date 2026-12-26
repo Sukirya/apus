@@ -2,11 +2,65 @@ let currentObserver = null;
 let currentOwner = null;
 let batchDepth = 0;
 const pendingEffects = new Set();
+const journal = globalThis.__apus_transactional ? { undo: [], retired: new Set() } : null;
+let finishing = false;
+
+function retire(dispose) {
+  if (journal && !finishing) journal.retired.add(dispose);
+  else dispose();
+}
+
+if (journal) globalThis.__apus_finish_bridge = (accepted) => {
+  finishing = true;
+  const actions = accepted ? journal.retired : journal.undo.reverse();
+  try {
+    for (const action of actions) {
+      try { action(); } catch (error) { console.warn(String(error)); }
+    }
+    if (!accepted) {
+      pendingEffects.clear();
+      globalThis.__apus_hmr_rollback();
+    } else {
+      clearHmrCapture();
+    }
+  } finally {
+    pendingOps.length = 0;
+    journal.undo.length = 0;
+    journal.retired.clear();
+    finishing = false;
+  }
+};
+
+function resetDependencies(comp) {
+  if (!journal || finishing || !comp.deps.size) return unsubscribe(comp);
+  const deps = comp.deps;
+  journal.undo.push(() => {
+    unsubscribe(comp);
+    if (comp.disposed) return;
+    comp.deps = deps;
+    for (const source of deps.keys()) source.subs.add(comp);
+  });
+  for (const source of deps.keys()) source.subs.delete(comp);
+  comp.deps = new Map();
+}
 
 function track(source) {
   if (!currentObserver) return;
   currentObserver.deps.set(source, source.version);
   source.subs.add(currentObserver);
+}
+
+function withContext(observer, owner, fn) {
+  const prevObserver = currentObserver;
+  const prevOwner = currentOwner;
+  currentObserver = observer;
+  currentOwner = owner;
+  try {
+    return fn();
+  } finally {
+    currentObserver = prevObserver;
+    currentOwner = prevOwner;
+  }
 }
 
 function unsubscribe(comp) {
@@ -19,6 +73,7 @@ function unsubscribe(comp) {
 function markDirty(comp) {
   if (comp.kind === "memo") {
     if (comp.dirty) return;
+    if (journal && !finishing) journal.undo.push(() => { comp.dirty = false; });
     comp.dirty = true;
     for (const sub of comp.subs) {
       markDirty(sub);
@@ -47,6 +102,10 @@ function flushEffects() {
 function evaluateMemo(m) {
   if (!m.dirty && m.initialized) return m.value;
 
+  if (journal && !finishing) {
+    const { value, version, initialized } = m;
+    journal.undo.push(() => Object.assign(m, { value, version, initialized, dirty: true }));
+  }
   if (m.initialized) {
     let anyChanged = false;
     for (const [dep, seenVersion] of m.deps.entries()) {
@@ -64,16 +123,8 @@ function evaluateMemo(m) {
     }
   }
 
-  unsubscribe(m);
-  const prevObserver = currentObserver;
-  currentObserver = m;
-  let next;
-  try {
-    next = m.fn();
-  } finally {
-    currentObserver = prevObserver;
-  }
-
+  resetDependencies(m);
+  const next = withContext(m, currentOwner, () => m.fn());
   m.dirty = false;
   if (!m.initialized || !Object.is(m.value, next)) {
     m.value = next;
@@ -99,21 +150,15 @@ function runOwned(owned) {
 
 function runEffect(eff) {
   if (eff.disposed) return;
-  runCleanup(eff);
-  unsubscribe(eff);
-  const prevObserver = currentObserver;
-  const prevOwner = currentOwner;
-  currentObserver = eff;
-  currentOwner = eff;
-  try {
-    const res = eff.fn();
-    if (typeof res === "function") {
-      eff.cleanup = res;
+  if (journal?.retired.size) {
+    for (let owner = eff.parent; owner; owner = owner.parent) {
+      if (journal.retired.has(owner.dispose)) return;
     }
-  } finally {
-    currentObserver = prevObserver;
-    currentOwner = prevOwner;
   }
+  runCleanup(eff);
+  resetDependencies(eff);
+  const res = withContext(eff, eff, () => eff.fn());
+  if (typeof res === "function") eff.cleanup = res;
 }
 
 function disposeEffect(eff) {
@@ -146,6 +191,10 @@ export function signal(initial) {
 
   read.set = (next) => {
     if (Object.is(state.value, next)) return;
+    if (journal && !finishing) {
+      const previous = state.value;
+      journal.undo.push(() => { state.value = previous; state.version--; });
+    }
     state.value = next;
     state.version += 1;
     for (const sub of Array.from(state.subs)) {
@@ -188,6 +237,10 @@ export function memo(fn) {
 }
 
 export function effect(fn) {
+  return createEffect(fn, false);
+}
+
+function createEffect(fn, defer) {
   const eff = {
     kind: "effect",
     parent: currentOwner,
@@ -201,7 +254,9 @@ export function effect(fn) {
   if (currentOwner) {
     currentOwner.owned.push(dispose);
   }
-  runEffect(eff);
+  if (journal && !finishing) journal.undo.push(dispose);
+  if (defer && batchDepth > 0) pendingEffects.add(eff);
+  else runEffect(eff);
   return dispose;
 }
 
@@ -219,14 +274,8 @@ export function batch(fn) {
 
 export function createRoot(fn) {
   const owner = { parent: currentOwner, owned: [] };
-  const dispose = () => runOwned(owner.owned);
-  const prev = currentOwner;
-  currentOwner = owner;
-  try {
-    return fn(dispose);
-  } finally {
-    currentOwner = prev;
-  }
+  owner.dispose = () => runOwned(owner.owned);
+  return withContext(currentObserver, owner, () => fn(owner.dispose));
 }
 
 export function onCleanup(fn) {
@@ -239,18 +288,12 @@ export function createContext(defaultValue) {
   const id = Symbol("apus.context");
   function Provider(props = {}) {
     const parentOwner = currentOwner;
-    let result;
-    createRoot((dispose) => {
-      if (parentOwner) {
-        parentOwner.owned.push(dispose);
-      }
-      if (currentOwner) {
-        currentOwner.context = new Map([[id, () => props.value]]);
-      }
+    return createRoot((dispose) => {
+      parentOwner?.owned.push(dispose);
+      if (currentOwner) currentOwner.context = new Map([[id, () => props.value]]);
       const children = props.children;
-      result = typeof children === "function" ? children() : children;
+      return typeof children === "function" ? children() : children;
     });
-    return result;
   }
   return { id, defaultValue, Provider };
 }
@@ -270,32 +313,27 @@ export function defineTheme(tokens) {
   return tokens;
 }
 
+function copyDescriptors(target, source, accept = () => true) {
+  if (!source) return target;
+  for (const key of Object.keys(source)) {
+    const desc = Object.getOwnPropertyDescriptor(source, key);
+    if (desc && accept(key)) Object.defineProperty(target, key, desc);
+  }
+  return target;
+}
+
 export function splitProps(props, keys) {
+  const keySet = new Set(keys);
   const picked = {};
   const rest = {};
-  const keySet = new Set(keys);
-  if (props) {
-    for (const key of Object.keys(props)) {
-      const desc = Object.getOwnPropertyDescriptor(props, key);
-      if (desc) {
-        Object.defineProperty(keySet.has(key) ? picked : rest, key, desc);
-      }
-    }
-  }
+  copyDescriptors(picked, props, (key) => keySet.has(key));
+  copyDescriptors(rest, props, (key) => !keySet.has(key));
   return [picked, rest];
 }
 
 export function mergeProps(...sources) {
   const target = {};
-  for (const src of sources) {
-    if (!src) continue;
-    for (const key of Object.keys(src)) {
-      const desc = Object.getOwnPropertyDescriptor(src, key);
-      if (desc) {
-        Object.defineProperty(target, key, desc);
-      }
-    }
-  }
+  for (const src of sources) copyDescriptors(target, src);
   return target;
 }
 
@@ -305,7 +343,7 @@ const handlers = new Map();
 const pendingOps = [];
 
 function enqueueOp(op) {
-  pendingOps.push(op);
+  if (!finishing) pendingOps.push(op);
 }
 
 export function flushOps() {
@@ -319,6 +357,8 @@ export function flushOps() {
 const UNITLESS_STYLES = new Set(["opacity", "flex-grow", "flex-shrink", "z-index", "font-weight"]);
 const POINTER_EVENTS = [
   ["click", "onClick"],
+  ["pointerenter", "onPointerEnter"],
+  ["pointerleave", "onPointerLeave"],
   ["pointerdown", "onPointerDown"],
   ["pointerdownoutside", "onPointerDownOutside"],
   ["keydown", "onKeyDown"],
@@ -330,6 +370,8 @@ const POINTER_EVENTS = [
 const INPUT_EVENTS = [
   ["input", "onInput"],
   ["submit", "onSubmit"],
+  ["pointerenter", "onPointerEnter"],
+  ["pointerleave", "onPointerLeave"],
   ["pointerdown", "onPointerDown"],
   ["keydown", "onKeyDown"],
   ["focus", "onFocus"],
@@ -414,21 +456,27 @@ function parseStyleDecls(style) {
 
 function collectClassSpec(value, base, variants, state) {
   if (!value) return;
+  if (typeof value === "string") {
+    throw new Error(
+      "dynamic class strings are not supported at runtime; pass compiled class specs or ensure the class attribute is a compile-time string literal"
+    );
+  }
   if (Array.isArray(value)) {
     for (const item of value) {
       collectClassSpec(item, base, variants, state);
     }
     return;
   }
-  if (typeof value === "object") {
-    if (Array.isArray(value.b)) {
-      for (const pair of value.b) base.push(pair);
-    }
-    if (Array.isArray(value.v)) {
-      for (const rule of value.v) variants.push(rule);
-    }
-    if (value.g) state.isGroup = true;
+  if (typeof value !== "object") {
+    throw new Error(`unsupported dynamic class value: ${typeof value}`);
   }
+  if (Array.isArray(value.b)) {
+    for (const pair of value.b) base.push(pair);
+  }
+  if (Array.isArray(value.v)) {
+    for (const rule of value.v) variants.push(rule);
+  }
+  if (value.g) state.isGroup = true;
 }
 
 function applyClassProp(id, value, defaultBase) {
@@ -439,37 +487,29 @@ function applyClassProp(id, value, defaultBase) {
   enqueueOp({ op: "setClassStyle", id, base, variants, isGroup: state.isGroup });
 }
 
-function bindProp(props, key, apply) {
-  if (!props || !Object.prototype.hasOwnProperty.call(props, key)) return;
-  const desc = Object.getOwnPropertyDescriptor(props, key);
-  if (desc && typeof desc.get === "function") {
-    effect(() => {
-      apply(props[key]);
-      flushOps();
-    });
-    return;
-  }
-  const value = props[key];
-  if (typeof value === "function") {
-    effect(() => {
-      apply(value());
-      flushOps();
-    });
-  } else {
-    apply(value);
-  }
-}
-
 function hasProp(props, key) {
   return Boolean(props && Object.prototype.hasOwnProperty.call(props, key));
+}
+
+function bindProp(props, key, apply) {
+  if (!hasProp(props, key)) return;
+  const desc = Object.getOwnPropertyDescriptor(props, key);
+  const reactive =
+    (desc && typeof desc.get === "function") || typeof props[key] === "function";
+  if (!reactive) {
+    apply(props[key]);
+    return;
+  }
+  effect(() => {
+    apply(desc && typeof desc.get === "function" ? props[key] : props[key]());
+    flushOps();
+  });
 }
 
 function readPropGetter(props, key) {
   if (!hasProp(props, key)) return null;
   const desc = Object.getOwnPropertyDescriptor(props, key);
-  if (desc && typeof desc.get === "function") {
-    return () => props[key];
-  }
+  if (desc && typeof desc.get === "function") return () => props[key];
   const value = props[key];
   return typeof value === "function" ? value : () => value;
 }
@@ -478,6 +518,7 @@ function bindEvent(id, event, fn) {
   if (typeof fn !== "function") return;
   const handlerId = nextHandlerId++;
   handlers.set(handlerId, fn);
+  if (journal) journal.undo.push(() => handlers.delete(handlerId));
   enqueueOp({ op: "setEvent", id, event, handler: handlerId });
   onCleanup(() => {
     handlers.delete(handlerId);
@@ -496,60 +537,50 @@ function bindCommonProps(id, props, defaultClassBase) {
   } else if (defaultClassBase && defaultClassBase.length > 0) {
     enqueueOp({ op: "setClassStyle", id, base: defaultClassBase, variants: [], isGroup: false });
   }
-  if (hasProp(props, "style")) {
-    bindProp(props, "style", (next) => {
-      enqueueOp({ op: "setInlineStyle", id, decls: parseStyleDecls(next) });
-    });
-  }
-  if (hasProp(props, "tokens")) {
-    bindProp(props, "tokens", (next) => {
-      const entries = next ? Object.entries(next).map(([k, v]) => [k, String(v)]) : [];
-      enqueueOp({ op: "setTokens", id, tokens: entries });
-    });
-  }
-  if (hasProp(props, "disabled")) {
-    bindProp(props, "disabled", (next) => {
-      enqueueOp({ op: "setDisabled", id, disabled: Boolean(next) });
-    });
-  }
-  if (hasProp(props, "focusable")) {
-    bindProp(props, "focusable", (next) => {
-      enqueueOp({ op: "setFocusable", id, focusable: Boolean(next) });
-    });
-  }
-  if (hasProp(props, "trapFocus")) {
-    bindProp(props, "trapFocus", (next) => {
-      const restore = hasProp(props, "restoreFocus") ? Boolean(props.restoreFocus) : true;
-      enqueueOp({ op: "setFocusTrap", id, enabled: Boolean(next), restoreFocus: restore });
-    });
-  }
-  if (hasProp(props, "role")) {
-    bindProp(props, "role", (next) => {
-      enqueueOp({ op: "setRole", id, role: next == null || next === "" ? null : String(next) });
-    });
+  const simpleOps = [
+    ["style", (next) => enqueueOp({ op: "setInlineStyle", id, decls: parseStyleDecls(next) })],
+    [
+      "tokens",
+      (next) =>
+        enqueueOp({
+          op: "setTokens",
+          id,
+          tokens: next ? Object.entries(next).map(([k, v]) => [k, String(v)]) : [],
+        }),
+    ],
+    ["disabled", (next) => enqueueOp({ op: "setDisabled", id, disabled: Boolean(next) })],
+    ["focusable", (next) => enqueueOp({ op: "setFocusable", id, focusable: Boolean(next) })],
+    [
+      "trapFocus",
+      (next) =>
+        enqueueOp({
+          op: "setFocusTrap",
+          id,
+          enabled: Boolean(next),
+          restoreFocus: hasProp(props, "restoreFocus") ? Boolean(props.restoreFocus) : true,
+        }),
+    ],
+    [
+      "role",
+      (next) => enqueueOp({ op: "setRole", id, role: next == null || next === "" ? null : String(next) }),
+    ],
+  ];
+  for (const [key, apply] of simpleOps) {
+    if (hasProp(props, key)) bindProp(props, key, apply);
   }
   if (props) {
     for (const key of Object.keys(props)) {
       if (key.startsWith("data-") && key.length > 5) {
         const dataKey = key.slice(5);
         bindProp(props, key, (val) => {
-          if (val === false || val === null || val === undefined) {
-            enqueueOp({ op: "setData", id, key: dataKey, value: null });
-          } else if (val === true) {
-            enqueueOp({ op: "setData", id, key: dataKey, value: "" });
-          } else {
-            enqueueOp({ op: "setData", id, key: dataKey, value: String(val) });
-          }
+          const value = val === false || val === null || val === undefined ? null : val === true ? "" : String(val);
+          enqueueOp({ op: "setData", id, key: dataKey, value });
         });
       } else if (key.startsWith("aria-") && key.length > 5) {
         const ariaKey = key.slice(5);
-        bindProp(props, key, (val) => {
-          if (val === null || val === undefined) {
-            enqueueOp({ op: "setAria", id, key: ariaKey, value: null });
-          } else {
-            enqueueOp({ op: "setAria", id, key: ariaKey, value: String(val) });
-          }
-        });
+        bindProp(props, key, (val) =>
+          enqueueOp({ op: "setAria", id, key: ariaKey, value: val === null || val === undefined ? null : String(val) })
+        );
       }
     }
     if (hasProp(props, "ref")) {
@@ -600,16 +631,16 @@ function mountChildren(parentId, children) {
   }
 }
 
+function finishView(id, props, events) {
+  bindEvents(id, props, events);
+  if (hasProp(props, "children")) mountChildren(id, props.children);
+  return id;
+}
+
 export function View(props = {}) {
   const id = createNode("view", props);
-  if (props?.autoScroll) {
-    enqueueOp({ op: "setAutoScroll", id, enabled: true });
-  }
-  bindEvents(id, props, POINTER_EVENTS);
-  if (hasProp(props, "children")) {
-    mountChildren(id, props.children);
-  }
-  return id;
+  if (props?.autoScroll) enqueueOp({ op: "setAutoScroll", id, enabled: true });
+  return finishView(id, props, POINTER_EVENTS);
 }
 
 export function ScrollView(props = {}) {
@@ -617,11 +648,7 @@ export function ScrollView(props = {}) {
   if (props?.autoScroll || props?.scrollStick === "bottom") {
     enqueueOp({ op: "setAutoScroll", id, enabled: true });
   }
-  bindEvents(id, props, POINTER_EVENTS);
-  if (hasProp(props, "children")) {
-    mountChildren(id, props.children);
-  }
-  return id;
+  return finishView(id, props, POINTER_EVENTS);
 }
 
 export function Portal(props = {}) {
@@ -646,49 +673,72 @@ export function Portal(props = {}) {
     flushOps();
   });
 
-  bindEvents(id, props, POINTER_EVENTS);
-  if (hasProp(props, "children")) {
-    mountChildren(id, props.children);
-  }
-  return id;
+  return finishView(id, props, POINTER_EVENTS);
 }
 
 export function Image(props = {}) {
   const id = createNode("image", props);
-  if (hasProp(props, "src")) {
-    bindProp(props, "src", (src) => enqueueOp({ op: "setSrc", id, src: String(src) }));
-  }
+  bindProp(props, "src", (src) => enqueueOp({ op: "setSrc", id, src: String(src) }));
   bindEvents(id, props, POINTER_EVENTS);
   return id;
 }
 
 export function Text(props = {}) {
   const id = createNode("text", props);
-  if (hasProp(props, "children")) {
-    bindProp(props, "children", (value) => {
-      enqueueOp({ op: "setText", id, text: flattenTextValue(value) });
-    });
-  }
+  bindProp(props, "children", (value) => enqueueOp({ op: "setText", id, text: flattenTextValue(value) }));
   return id;
 }
 
 export function Input(props = {}) {
   const id = createNode("input", props);
-  if (props?.multiline) {
-    enqueueOp({ op: "setMultiline", id, multiline: true });
-  }
-  if (hasProp(props, "placeholder")) {
-    bindProp(props, "placeholder", (text) => {
-      enqueueOp({ op: "setPlaceholder", id, text: text == null ? "" : String(text) });
-    });
-  }
-  if (hasProp(props, "value")) {
-    bindProp(props, "value", (value) => {
-      enqueueOp({ op: "setText", id, text: flattenTextValue(value) });
-    });
-  }
+  if (props?.multiline) enqueueOp({ op: "setMultiline", id, multiline: true });
+  bindProp(props, "placeholder", (text) =>
+    enqueueOp({ op: "setPlaceholder", id, text: text == null ? "" : String(text) })
+  );
+  bindProp(props, "value", (value) => enqueueOp({ op: "setText", id, text: flattenTextValue(value) }));
   bindEvents(id, props, INPUT_EVENTS);
   return id;
+}
+
+function createBranch(containerId) {
+  let dispose = null;
+  let nodes = [];
+
+  const clear = () => {
+    if (journal && !finishing) {
+      const oldDispose = dispose, oldNodes = nodes;
+      journal.undo.push(() => { dispose = oldDispose; nodes = oldNodes; });
+    }
+    if (dispose) {
+      retire(dispose);
+      dispose = null;
+    }
+    for (const nid of nodes) enqueueOp({ op: "remove", id: nid });
+    nodes = [];
+  };
+
+  const render = (source, invoke, beforeAppend = () => {}) => {
+    clear();
+    createRoot((disposeFn) => {
+      dispose = disposeFn;
+      if (journal) journal.undo.push(disposeFn);
+      try {
+        const rendered = invoke(source);
+        nodes = collectNodeIds(rendered);
+        beforeAppend(nodes);
+        for (const nid of nodes) {
+          enqueueOp({ op: "appendChild", parent: containerId, child: nid });
+        }
+      } catch (err) {
+        disposeFn();
+        dispose = null;
+        throw err;
+      }
+    });
+    return nodes;
+  };
+
+  return { clear, render };
 }
 
 export function Show(props = {}) {
@@ -696,134 +746,368 @@ export function Show(props = {}) {
   const baseInline = hasProp(props, "style") ? parseStyleDecls(props.style) : [];
   const whenFn = readPropGetter(props, "when") ?? (() => false);
 
+  const branch = createBranch(containerId);
   let activeBranch = null;
-  let activeDispose = null;
-  let activeNodes = [];
   let hidden = false;
 
   const setHidden = (nextHidden) => {
     if (hidden === nextHidden) return;
     hidden = nextHidden;
-    if (nextHidden) {
-      enqueueOp({ op: "setInlineStyle", id: containerId, decls: [...baseInline, ["display", "none"]] });
-    } else {
-      enqueueOp({ op: "setInlineStyle", id: containerId, decls: baseInline });
-    }
-  };
-
-  const clearBranch = () => {
-    if (activeDispose) {
-      activeDispose();
-      activeDispose = null;
-    }
-    for (const nid of activeNodes) {
-      enqueueOp({ op: "remove", id: nid });
-    }
-    activeNodes = [];
+    enqueueOp({
+      op: "setInlineStyle",
+      id: containerId,
+      decls: nextHidden ? [...baseInline, ["display", "none"]] : baseInline,
+    });
   };
 
   effect(() => {
     const cond = Boolean(whenFn());
     const nextBranch = cond ? "then" : "else";
     if (nextBranch === activeBranch) return;
+    if (journal) {
+      const previous = activeBranch, wasHidden = hidden;
+      journal.undo.push(() => { activeBranch = previous; hidden = wasHidden; });
+    }
     activeBranch = nextBranch;
 
     batch(() => {
-      clearBranch();
+      branch.clear();
       const source = cond ? props.children : props.fallback;
       if (!source) {
         setHidden(true);
         return;
       }
-      createRoot((dispose) => {
-        activeDispose = dispose;
-        const rendered =
-          typeof source === "function"
-            ? source()
-            : Array.isArray(source)
-              ? source.map((c) => (typeof c === "function" ? c() : c))
-              : source;
-        activeNodes = collectNodeIds(rendered);
-        setHidden(activeNodes.length === 0);
-        for (const nid of activeNodes) {
-          enqueueOp({ op: "appendChild", parent: containerId, child: nid });
-        }
-      });
+      branch.render(
+        source,
+        (value) =>
+          typeof value === "function"
+            ? value()
+            : Array.isArray(value)
+              ? value.map((c) => (typeof c === "function" ? c() : c))
+              : value,
+        (rendered) => setHidden(rendered.length === 0)
+      );
     });
   });
 
+  onCleanup(branch.clear);
+  return containerId;
+}
+
+function defaultForKey(item, idx) {
+  if (typeof item === "string" || typeof item === "number") return item;
+  return item && item.id != null ? item.id : idx;
+}
+
+function readListProps(props) {
+  return {
+    eachFn: readPropGetter(props, "each") ?? (() => []),
+    keyFn: typeof props.key === "function" ? props.key : defaultForKey,
+    renderFn: Array.isArray(props.children) ? props.children[0] : props.children,
+  };
+}
+
+function createItemEntry(renderFn, item, index, parentId, insertIndex) {
+  const itemSig = signal(item);
+  const indexSig = signal(index);
+  let nodeId = null;
+  let disposeFn = null;
+  createRoot((dispose) => {
+    disposeFn = dispose;
+    nodeId = typeof renderFn === "function" ? renderFn(itemSig, indexSig) : null;
+  });
+  if (typeof nodeId !== "number") return null;
+  enqueueOp({ op: "insertChild", parent: parentId, child: nodeId, index: insertIndex });
+  return { nodeId, dispose: disposeFn, itemSig, indexSig };
+}
+
+function createListRenderer(parent, { keyFn, renderFn }) {
+  const entries = new Map();
+  let order = [];
+
+  function remove(entry) {
+    retire(entry.dispose);
+    enqueueOp({ op: "remove", id: entry.nodeId });
+  }
   onCleanup(() => {
-    clearBranch();
+    entries.forEach(remove);
+    entries.clear();
+  });
+
+  return (list, start = 0, end = list.length) => {
+    const keys = [];
+    for (let i = start; i < end; i++) keys.push(keyFn(list[i], i));
+    const active = new Set(keys);
+    if (journal) {
+      const previous = order;
+      journal.undo.push(() => { order = previous; });
+    }
+    batch(() => {
+      for (const [key, entry] of entries) {
+        if (active.has(key)) continue;
+        remove(entry);
+        if (journal) journal.undo.push(() => entries.set(key, entry));
+        entries.delete(key);
+      }
+      for (let index = 0; index < keys.length; index++) {
+        const key = keys[index];
+        const i = start + index;
+        const entry = entries.get(key);
+        if (!entry) {
+          const created = createItemEntry(renderFn, list[i], i, parent, index);
+          if (created) {
+            entries.set(key, created);
+            if (journal) journal.undo.push(() => { entries.delete(key); created.dispose(); });
+          }
+          continue;
+        }
+        entry.itemSig.set(list[i]);
+        entry.indexSig.set(i);
+        if (order[index] !== key) {
+          enqueueOp({ op: "insertChild", parent, child: entry.nodeId, index });
+        }
+      }
+    });
+    order = keys;
+  };
+}
+
+export function For(props = {}) {
+  const container = createNode("view", props);
+  const list = readListProps(props);
+  const render = createListRenderer(container, list);
+  createEffect(() => render(list.eachFn() ?? []), props.deferMount);
+  return container;
+}
+
+export function VirtualFor(props = {}) {
+  const positive = (n, fallback) => Number.isFinite(n) && n > 0 ? n : fallback;
+  const itemHeight = positive(Number(props.itemHeight), 32);
+  const extra = Number(props.overscan);
+  const overscan = Number.isFinite(extra) && extra >= 0 ? Math.floor(extra) : 2;
+  const source = readListProps(props);
+  const owner = currentOwner;
+  const spacerId = createNode("view", { style: { height: 0 } });
+  const measured = new Map();
+  const revision = signal(0);
+  const render = createListRenderer(spacerId, !props.measureItems ? source : {
+    keyFn: source.keyFn,
+    renderFn(item, index) {
+      return View({
+        style: { "flex-shrink": 0 },
+        onResize({ height }) {
+          if (!(height > 0 && Number.isFinite(height))) return;
+          const key = source.keyFn(item(), index());
+          const old = measured.get(key);
+          if (old === height) return;
+          const current = offsets();
+          const i = index();
+          if (i >= current.list.length || source.keyFn(current.list[i], i) !== key) return;
+          if (journal && !finishing) {
+            const prior = current.top(i + 1) - current.top(i);
+            journal.undo.push(() => {
+              if (old === undefined) measured.delete(key);
+              else measured.set(key, old);
+              current.resize(i, prior);
+            });
+          }
+          measured.set(key, height);
+          current.resize(i, height);
+          revision.update(n => n + 1);
+        },
+        children: source.renderFn(item, index),
+      });
+    },
+  });
+  let viewportHeight = positive(Number(props.viewportHeight), itemHeight * 12);
+  let scrollY = positive(Number(props.initialScrollY), 0);
+  let pinned = !scrollY && (props.scrollStick === "bottom" || props.autoScroll);
+  let spacerHeight = -1, padding = -1;
+  let anchor, previous, lastRevision;
+  let restore = scrollY > 0;
+  const offsets = memo(() => {
+    const list = source.eachFn() ?? [];
+    if (!props.heightFor && !props.measureItems) return { list, top: i => i * itemHeight };
+    const sums = new Float64Array(list.length + 1);
+    const keys = new Set();
+    for (let i = 1; i <= list.length; i++) {
+      const key = source.keyFn(list[i - 1], i - 1);
+      keys.add(key);
+      const h = measured.get(key) ?? props.heightFor?.(list[i - 1], i - 1);
+      sums[i] += Number.isFinite(h) && h > 0 ? h : itemHeight;
+      const parent = i + (i & -i);
+      if (parent <= list.length) sums[parent] += sums[i];
+    }
+    for (const [key, height] of measured) {
+      if (keys.has(key)) continue;
+      if (journal && !finishing) journal.undo.push(() => measured.set(key, height));
+      measured.delete(key);
+    }
+    function top(i) {
+      let sum = 0;
+      for (; i > 0; i -= i & -i) sum += sums[i];
+      return sum;
+    }
+    function resize(index, height) {
+      const delta = height - (top(index + 1) - top(index));
+      for (let i = index + 1; i <= list.length; i += i & -i) sums[i] += delta;
+    }
+    return { list, top, resize };
+  });
+  const updateRange = (scroll, height) => {
+    if (journal && !finishing) {
+      const saved = [spacerHeight, padding, anchor, previous, lastRevision, restore, scrollY, pinned, viewportHeight];
+      journal.undo.push(() => {
+        [spacerHeight, padding, anchor, previous, lastRevision, restore, scrollY, pinned, viewportHeight] = saved;
+      });
+    }
+    viewportHeight = positive(Number(height), viewportHeight);
+    if (scroll) {
+      scrollY = positive(Number(scroll.scrollY), 0);
+      pinned = (props.scrollStick === 'bottom' || props.autoScroll) &&
+        scrollY + viewportHeight >= scroll.scrollHeight - 4;
+    }
+    const current = offsets();
+    const { list, top } = current;
+    const total = top(list.length);
+    const max = Math.max(0, total - viewportHeight);
+    const version = revision();
+    if (!pinned && (previous !== current || lastRevision !== version) && anchor && list.length) {
+      let i = anchor.index;
+      if (i >= list.length || source.keyFn(list[i], i) !== anchor.key) {
+        i = list.findIndex((item, index) => source.keyFn(item, index) === anchor.key);
+      }
+      if (i >= 0) {
+        const target = Math.min(max, top(i) + anchor.inset);
+        if (target !== scrollY) {
+          scrollY = target;
+          restore = true;
+        }
+      }
+    }
+    previous = current;
+    lastRevision = version;
+    const y = pinned ? max : Math.min(scrollY, max);
+    let lo = 0, hi = list.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (top(mid + 1) <= y) lo = mid + 1;
+      else hi = mid;
+    }
+    anchor = lo < list.length ? { index: lo, key: source.keyFn(list[lo], lo), inset: y - top(lo) } : null;
+    if (restore && list.length) {
+      enqueueOp({ op: "setScrollY", id: containerId, y: scrollY });
+      restore = false;
+    }
+    const start = Math.max(0, lo - overscan);
+    while (lo < list.length && top(lo) < y + viewportHeight) lo++;
+    if (total !== spacerHeight || padding !== top(start)) {
+      spacerHeight = total;
+      padding = top(start);
+      enqueueOp({ op: "setInlineStyle", id: spacerId, decls: [
+        ["height", total + "px"], ["padding-top", padding + "px"], ["flex-shrink", "0"],
+      ] });
+    }
+    withContext(null, owner, () => render(list, start, Math.min(list.length, lo + overscan)));
+  };
+
+  const containerId = ScrollView(
+    mergeProps(props, {
+      onScroll: (event) => {
+        updateRange(event, event?.viewportHeight);
+        flushOps();
+        props.onScroll?.(event);
+      },
+      onResize: (event) => {
+        updateRange(null, event?.height);
+        flushOps();
+        props.onResize?.(event);
+      },
+      children: [spacerId],
+    })
+  );
+
+  effect(() => {
+    updateRange();
+    flushOps();
   });
 
   return containerId;
 }
 
-export function For(props = {}) {
+export function createResource(fetcher, options = {}) {
+  const loading = signal(false);
+  const data = signal(undefined);
+  const error = signal(null);
+  const source = typeof options.source === "function" ? options.source : null;
+  let token = 0;
+
+  const load = () => {
+    const current = ++token;
+    loading.set(true);
+    error.set(null);
+    let pending;
+    try {
+      pending = Promise.resolve(fetcher(source ? source() : undefined));
+    } catch (err) {
+      pending = Promise.reject(err);
+    }
+    pending.then(
+      (value) => {
+        if (current !== token) return;
+        batch(() => {
+          data.set(value);
+          loading.set(false);
+        });
+      },
+      (err) => {
+        if (current !== token) return;
+        batch(() => {
+          error.set(err instanceof Error ? err : new Error(String(err)));
+          loading.set(false);
+        });
+      }
+    );
+    return pending;
+  };
+
+  const resource = {
+    loading: () => loading(),
+    data: () => data(),
+    error: () => error(),
+    refetch: load,
+  };
+  if (source) {
+    effect(() => {
+      source();
+      load();
+    });
+  } else {
+    load();
+  }
+  return resource;
+}
+
+export function ErrorBoundary(props = {}) {
   const containerId = createNode("view", props);
-
-  const eachFn = readPropGetter(props, "each") ?? (() => []);
-  const keyFn =
-    typeof props.key === "function" ? props.key : (item, idx) => (item && item.id != null ? item.id : idx);
-  const renderFn = Array.isArray(props.children) ? props.children[0] : props.children;
-
-  const entries = new Map();
-  let currentOrder = [];
+  const fallbackFn = readPropGetter(props, "fallback");
+  const childrenFn = readPropGetter(props, "children");
+  const branch = createBranch(containerId);
 
   effect(() => {
-    const list = eachFn() ?? [];
-    const nextKeys = [];
-    for (let i = 0; i < list.length; i++) nextKeys.push(keyFn(list[i], i));
-    const nextKeySet = new Set(nextKeys);
-
-    batch(() => {
-      for (const [k, entry] of entries.entries()) {
-        if (!nextKeySet.has(k)) {
-          entry.dispose();
-          enqueueOp({ op: "remove", id: entry.nodeId });
-          entries.delete(k);
-        }
-      }
-
-      for (let i = 0; i < list.length; i++) {
-        const item = list[i];
-        const k = nextKeys[i];
-        let entry = entries.get(k);
-        if (!entry) {
-          const itemSig = signal(item);
-          const indexSig = signal(i);
-          let nodeId = null;
-          let disposeFn = null;
-          createRoot((dispose) => {
-            disposeFn = dispose;
-            nodeId = typeof renderFn === "function" ? renderFn(itemSig, indexSig) : null;
-          });
-          if (typeof nodeId === "number") {
-            entry = { nodeId, dispose: disposeFn, itemSig, indexSig };
-            entries.set(k, entry);
-            enqueueOp({ op: "insertChild", parent: containerId, child: nodeId, index: i });
-          }
-        } else {
-          entry.itemSig.set(item);
-          entry.indexSig.set(i);
-          if (currentOrder[i] !== k) {
-            enqueueOp({ op: "insertChild", parent: containerId, child: entry.nodeId, index: i });
-          }
-        }
-      }
-    });
-
-    currentOrder = nextKeys;
-  });
-
-  onCleanup(() => {
-    for (const entry of entries.values()) {
-      entry.dispose();
-      enqueueOp({ op: "remove", id: entry.nodeId });
+    try {
+      branch.render(childrenFn ?? (() => null), (render) => (typeof render === "function" ? render() : render));
+    } catch (err) {
+      branch.clear();
+      const error = err instanceof Error ? err : new Error(String(err));
+      const fallback = fallbackFn;
+      branch.render(() => (fallback ? fallback(error) : Text({ children: error.message })), (render) =>
+        typeof render === "function" ? render() : render
+      );
     }
-    entries.clear();
   });
 
+  onCleanup(branch.clear);
   return containerId;
 }
 
@@ -835,10 +1119,20 @@ function snapshotHmrSignals() {
   return snap;
 }
 
-globalThis.__apus_hmr_prepare = () => {
+function captureHmrSignals() {
   hmrBackupSignals = new Map(hmrActiveSignals);
   hmrPreservedValues = snapshotHmrSignals();
   hmrActiveSignals.clear();
+}
+
+function clearHmrCapture() {
+  hmrBackupSignals = null;
+  hmrPreservedValues = null;
+  hmrPrepared = false;
+}
+
+globalThis.__apus_hmr_prepare = () => {
+  captureHmrSignals();
   hmrPrepared = true;
 };
 
@@ -850,19 +1144,12 @@ globalThis.__apus_hmr_rollback = () => {
       hmrActiveSignals.set(k, s);
     }
   }
-  hmrBackupSignals = null;
-  hmrPreservedValues = null;
-  hmrPrepared = false;
+  clearHmrCapture();
 };
 
 export function mount(rootFn) {
   const prevMount = activeMount;
-  const startedHere = !hmrPrepared && prevMount !== null;
-  if (startedHere) {
-    hmrBackupSignals = new Map(hmrActiveSignals);
-    hmrPreservedValues = snapshotHmrSignals();
-    hmrActiveSignals.clear();
-  }
+  if (!hmrPrepared && prevMount !== null) captureHmrSignals();
 
   let nextDispose = null;
   let nextRootId = null;
@@ -874,7 +1161,7 @@ export function mount(rootFn) {
         nextRootId = rootFn();
       });
       if (prevMount) {
-        prevMount.dispose();
+        retire(prevMount.dispose);
         enqueueOp({ op: "remove", id: prevMount.rootId });
       }
       enqueueOp({ op: "setRoot", id: nextRootId });
@@ -887,30 +1174,33 @@ export function mount(rootFn) {
     throw err;
   }
 
-  hmrBackupSignals = null;
-  hmrPreservedValues = null;
-  hmrPrepared = false;
+  if (!journal) clearHmrCapture();
+  else journal.undo.push(() => { activeMount = prevMount; nextDispose(); });
   const current = { dispose: nextDispose, rootId: nextRootId };
   activeMount = current;
 
   return () => {
-    if (activeMount === current) {
-      activeMount = null;
-      hmrActiveSignals.clear();
+    if (activeMount !== current) return;
+    if (journal) {
+      if (!hmrBackupSignals) captureHmrSignals();
+      journal.undo.push(() => { activeMount = current; });
     }
+    activeMount = null;
+    hmrActiveSignals.clear();
     batch(() => {
-      nextDispose();
+      retire(nextDispose);
       enqueueOp({ op: "remove", id: nextRootId });
     });
   };
 }
 
 globalThis.__apus_dispatch = (handlerId, arg) => {
+  if ((handlerId >>> 0) >= 0x80000000) {
+    globalThis.__apus_plugin_event?.(handlerId >>> 0, null, JSON.stringify(arg ?? null));
+    return;
+  }
   const fn = handlers.get(handlerId);
-  if (!fn) return;
-  batch(() => {
-    fn(arg);
-  });
+  if (fn) batch(() => fn(arg));
 };
 
 globalThis.__apus_dispatch_event = (type, targetId, listeners, payload) => {
@@ -936,6 +1226,13 @@ globalThis.__apus_dispatch_event = (type, targetId, listeners, payload) => {
   batch(() => {
     for (const pair of listeners) {
       if (propagationStopped) break;
+      if ((pair[1] >>> 0) >= 0x80000000) {
+        const sameScope = (targetId >>> 16) === (pair[1] >>> 16);
+        globalThis.__apus_plugin_event?.(pair[1] >>> 0, pair[0] >>> 0, JSON.stringify({
+          ...payload, type, target: sameScope ? targetId & 0xffff : null, currentTarget: pair[0] & 0xffff,
+        }));
+        continue;
+      }
       const fn = handlers.get(pair[1]);
       if (!fn) continue;
       event.currentTarget = pair[0];
@@ -953,6 +1250,7 @@ function registerTimer(fn, ms, repeat) {
   const id = nextTimerId++;
   const delay = Number.isFinite(ms) ? Math.max(0, ms) : 0;
   activeTimers.set(id, fn);
+  if (journal) journal.undo.push(() => activeTimers.delete(id));
   if (typeof globalThis.__apus_timer_set === "function") {
     globalThis.__apus_timer_set(id, delay, repeat);
   }
@@ -960,7 +1258,9 @@ function registerTimer(fn, ms, repeat) {
 }
 
 function cancelTimer(id) {
+  const previous = activeTimers.get(id);
   if (!activeTimers.delete(id)) return;
+  if (journal && !finishing) journal.undo.push(() => activeTimers.set(id, previous));
   if (typeof globalThis.__apus_timer_clear === "function") {
     globalThis.__apus_timer_clear(id);
   }
@@ -974,20 +1274,14 @@ if (typeof globalThis.setTimeout !== "function") {
 }
 
 if (typeof globalThis.queueMicrotask !== "function") {
-  globalThis.queueMicrotask = (fn) => {
-    Promise.resolve().then(fn);
-  };
+  globalThis.queueMicrotask = (fn) => Promise.resolve().then(fn);
 }
 
 globalThis.__apus_timer_fire = (id, repeating) => {
   const fn = activeTimers.get(id);
   if (!fn) return;
-  if (!repeating) {
-    activeTimers.delete(id);
-  }
-  batch(() => {
-    fn();
-  });
+  if (!repeating) activeTimers.delete(id);
+  batch(() => fn());
 };
 
 function abortError(reason) {
@@ -1012,21 +1306,15 @@ export class AbortSignal {
   }
 
   addEventListener(type, listener) {
-    if (type === "abort" && typeof listener === "function") {
-      this._listeners.add(listener);
-    }
+    if (type === "abort" && typeof listener === "function") this._listeners.add(listener);
   }
 
   removeEventListener(type, listener) {
-    if (type === "abort") {
-      this._listeners.delete(listener);
-    }
+    if (type === "abort") this._listeners.delete(listener);
   }
 
   throwIfAborted() {
-    if (this.aborted) {
-      throw this.reason;
-    }
+    if (this.aborted) throw this.reason;
   }
 }
 
@@ -1043,12 +1331,8 @@ export class AbortController {
     const event = { type: "abort", target: signal };
     const listeners = Array.from(signal._listeners);
     signal._listeners.clear();
-    for (const listener of listeners) {
-      listener(event);
-    }
-    if (typeof signal.onabort === "function") {
-      signal.onabort(event);
-    }
+    for (const listener of listeners) listener(event);
+    if (typeof signal.onabort === "function") signal.onabort(event);
   }
 }
 
@@ -1105,83 +1389,75 @@ function makeResponse(status, headersMap, chunks) {
   };
 }
 
+function requestHttp(url, opts, stream, handlers) {
+  const { signal, body } = opts;
+  const available = typeof globalThis.__apus_http_start === "function";
+  if (!available || signal?.aborted) {
+    const aborted = signal?.aborted && (stream || available);
+    handlers.onError(aborted ? abortRejection(signal) : new Error("native HTTP bridge unavailable"));
+    return { close() {} };
+  }
+
+  const id = nextHttpId++;
+  function finish() {
+    if (!activeHttp.delete(id)) return false;
+    unlistenAbort(signal, onAbort);
+    return true;
+  }
+  function cancel() {
+    if (!finish()) return false;
+    if (typeof globalThis.__apus_http_abort === "function") globalThis.__apus_http_abort(id);
+    return true;
+  }
+  function onAbort() {
+    if (cancel()) handlers.onError(abortRejection(signal));
+  }
+
+  activeHttp.set(id, { ...handlers, finish });
+  try {
+    listenAbort(signal, onAbort);
+    const headers = normalizeHeaders(opts.headers);
+    if (stream && !headers.some(([key]) => key.toLowerCase() === "accept")) {
+      headers.push(["Accept", "text/event-stream"]);
+    }
+    const method = opts.method || (stream && body != null ? "POST" : "GET");
+    globalThis.__apus_http_start({
+      id, stream, headers,
+      method: String(method).toUpperCase(),
+      url: String(url),
+      body: body != null ? String(body) : undefined,
+    });
+  } catch (err) {
+    if (finish()) handlers.onError(err);
+  }
+  return { close() { cancel(); } };
+}
+
 globalThis.__apus_http_event = (ev) => {
   const entry = activeHttp.get(ev.id);
   if (!entry) return;
   batch(() => {
-    if (ev.type === "head") {
-      entry.status = ev.status;
-      entry.headers = ev.headers || {};
-      callHandler(entry, "onHead", ev.status, entry.headers);
-    } else if (ev.type === "chunk") {
-      if (entry.onChunk) {
-        entry.onChunk(ev.data);
-      } else {
-        entry.chunks.push(ev.data);
-      }
-    } else if (ev.type === "done" || ev.type === "error") {
-      activeHttp.delete(ev.id);
-      callHandler(entry, "cleanup");
-      if (ev.type === "done") {
-        callHandler(entry, "onDone");
-        if (entry.resolve) entry.resolve(makeResponse(entry.status, entry.headers, entry.chunks));
-      } else {
-        const err = new Error(ev.message || "network error");
-        callHandler(entry, "onError", err);
-        callHandler(entry, "reject", err);
-      }
-    }
+    if (ev.type === "head") entry.onHead(ev.status, ev.headers || {});
+    else if (ev.type === "chunk") entry.onChunk(ev.data);
+    else if (ev.type === "done" && entry.finish()) entry.onDone();
+    else if (ev.type === "error" && entry.finish()) entry.onError(new Error(ev.message || "network error"));
   });
 };
 
 export function fetch(url, init = {}) {
-  if (typeof globalThis.__apus_http_start !== "function") {
-    return Promise.reject(new Error("native HTTP bridge unavailable"));
-  }
-  const signal = init && init.signal;
-  if (signal && signal.aborted) {
-    return Promise.reject(abortRejection(signal));
-  }
-  const id = nextHttpId++;
   return new Promise((resolve, reject) => {
-    let settled = false;
-    const finish = () => {
-      if (settled) return false;
-      settled = true;
-      unlistenAbort(signal, onAbort);
-      activeHttp.delete(id);
-      return true;
-    };
-    const settle = (fn) => (value) => {
-      if (finish()) fn(value);
-    };
-    const onAbort = () => {
-      if (!finish()) return;
-      if (typeof globalThis.__apus_http_abort === "function") {
-        globalThis.__apus_http_abort(id);
-      }
-      reject(abortRejection(signal));
-    };
-    listenAbort(signal, onAbort);
-    activeHttp.set(id, {
-      status: 0,
-      headers: {},
-      chunks: [],
-      resolve: settle(resolve),
-      reject: settle(reject),
+    let status = 0;
+    let headers = {};
+    const chunks = [];
+    requestHttp(url, init ?? {}, false, {
+      onHead(code, values) {
+        status = code;
+        headers = values;
+      },
+      onChunk: (data) => chunks.push(data),
+      onDone: () => resolve(makeResponse(status, headers, chunks)),
+      onError: reject,
     });
-    try {
-      globalThis.__apus_http_start({
-        id,
-        method: String((init && init.method) || "GET").toUpperCase(),
-        url: String(url),
-        headers: normalizeHeaders(init && init.headers),
-        body: init && init.body != null ? String(init.body) : undefined,
-        stream: false,
-      });
-    } catch (err) {
-      settle(reject)(err);
-    }
   });
 }
 
@@ -1198,41 +1474,9 @@ export function copyText(text) {
 }
 
 export function streamSSE(url, opts = {}) {
-  const signal = opts.signal;
-  const preflightError =
-    signal && signal.aborted
-      ? abortRejection(signal)
-      : typeof globalThis.__apus_http_start !== "function"
-        ? new Error("native HTTP bridge unavailable")
-        : null;
-  if (preflightError) {
-    if (opts.onError) opts.onError(preflightError);
-    return { close() {} };
-  }
-  const id = nextHttpId++;
   let buf = "";
   let eventName = "message";
   let dataLines = [];
-  let closed = false;
-  const detachSignal = () => unlistenAbort(signal, onSignalAbort);
-
-  const closeStream = () => {
-    if (closed) return;
-    closed = true;
-    activeHttp.delete(id);
-    detachSignal();
-    if (typeof globalThis.__apus_http_abort === "function") {
-      globalThis.__apus_http_abort(id);
-    }
-  };
-
-  function onSignalAbort() {
-    if (closed) return;
-    const err = abortRejection(signal);
-    closeStream();
-    if (opts.onError) opts.onError(err);
-  }
-
   const addDataLine = (line) => {
     const val = line.slice(5);
     dataLines.push(val.startsWith(" ") ? val.slice(1) : val);
@@ -1248,73 +1492,27 @@ export function streamSSE(url, opts = {}) {
     if (opts.onData) opts.onData(data);
   };
 
-  const headers = normalizeHeaders(opts.headers);
-  if (!headers.some(([k]) => k.toLowerCase() === "accept")) {
-    headers.push(["Accept", "text/event-stream"]);
-  }
-
-  listenAbort(signal, onSignalAbort);
-
-  activeHttp.set(id, {
-    status: 0,
-    headers: {},
-    chunks: [],
-    cleanup: detachSignal,
-    onHead: (status, hdrs) => {
-      if (opts.onOpen) opts.onOpen({ status, headers: hdrs });
-    },
+  return requestHttp(url, opts, true, {
+    onHead: (status, hdrs) => opts.onOpen?.({ status, headers: hdrs }),
     onChunk: (chunk) => {
-      if (closed) return;
       buf += chunk.replace(/\r\n/g, "\n");
       let nl;
       while ((nl = buf.indexOf("\n")) !== -1) {
         const line = buf.slice(0, nl);
         buf = buf.slice(nl + 1);
-        if (line === "") {
-          flushEvent();
-        } else if (line.startsWith(":")) {
-          continue;
-        } else if (line.startsWith("event:")) {
-          eventName = line.slice(6).trim() || "message";
-        } else if (line.startsWith("data:")) {
-          addDataLine(line);
-        }
+        if (line === "") flushEvent();
+        else if (line.startsWith(":")) continue;
+        else if (line.startsWith("event:")) eventName = line.slice(6).trim() || "message";
+        else if (line.startsWith("data:")) addDataLine(line);
       }
     },
     onDone: () => {
-      detachSignal();
-      if (buf.startsWith("data:")) {
-        addDataLine(buf);
-      }
+      if (buf.startsWith("data:")) addDataLine(buf);
       flushEvent();
-      closed = true;
-      if (opts.onDone) opts.onDone();
+      opts.onDone?.();
     },
-    onError: (err) => {
-      detachSignal();
-      closed = true;
-      if (opts.onError) opts.onError(err);
-    },
+    onError: (err) => opts.onError?.(err),
   });
-
-  try {
-    globalThis.__apus_http_start({
-      id,
-      method: String(opts.method || (opts.body != null ? "POST" : "GET")).toUpperCase(),
-      url: String(url),
-      headers,
-      body: opts.body != null ? String(opts.body) : undefined,
-      stream: true,
-    });
-  } catch (err) {
-    closed = true;
-    activeHttp.delete(id);
-    detachSignal();
-    if (opts.onError) opts.onError(err);
-    return { close() {} };
-  }
-
-  return { close: closeStream };
 }
 
 let nextWsId = 1;
@@ -1395,3 +1593,89 @@ if (typeof globalThis.WebSocket !== "function") {
   globalThis.WebSocket = WebSocket;
 }
 
+
+export class DesktopError extends Error {
+  constructor(method, code, message) {
+    super(message);
+    this.name = "DesktopError";
+    this.method = method;
+    this.code = code;
+  }
+}
+
+let desktopId = 0;
+const desktopPending = new Map();
+globalThis.__apus_desktop_result = (id, code, value) => desktopPending.get(id)?.(code, value);
+
+function desktopRequest(method, options = {}, argument = "", extra = "") {
+  return new Promise((resolve, reject) => {
+    const { signal } = options;
+    const id = ++desktopId;
+    const abort = () => {
+      globalThis.__apus_desktop_cancel?.(id);
+      finish("ABORTED", "Request aborted");
+    };
+    const finish = (code, value) => {
+      desktopPending.delete(id);
+      unlistenAbort(signal, abort);
+      if (code) return reject(new DesktopError(method, code, value));
+      if (method === "invoke") return resolve(value);
+      if (method === "readBytes") {
+        if (typeof value !== "string" || !/^(?:[0-9a-f]{2})*$/i.test(value)) {
+          return reject(new DesktopError(method, "PLATFORM_ERROR", "Invalid byte data"));
+        }
+        const bytes = new Uint8Array(value.length / 2);
+        for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(value.slice(i*2, i*2+2), 16);
+        return resolve(bytes);
+      }
+      if (["isMaximized", "reducedMotion", "isFullscreen"].includes(method)) return resolve(value === "true");
+      if (method === "clientSize") {
+        try {
+          const [width, height] = JSON.parse(value);
+          return resolve({ width, height });
+        } catch {
+          return reject(new DesktopError(method, "PLATFORM_ERROR", "Invalid client size"));
+        }
+      }
+      resolve(["openFile", "saveFile", "readClipboard", "theme", "appDataDir", "readText", "kvGet", "locale"].includes(method) ? (value ?? null) : undefined);
+    };
+    if (signal?.aborted) return finish("ABORTED", "Request aborted");
+    if (typeof globalThis.__apus_desktop !== "function") return finish("UNSUPPORTED", "Desktop unavailable");
+    if (typeof argument !== "string" || typeof extra !== "string") return finish("INVALID_ARGUMENT", "Expected string");
+    desktopPending.set(id, finish);
+    listenAbort(signal, abort);
+    try {
+      globalThis.__apus_desktop(id, method, argument, extra);
+    } catch (error) {
+      finish("PLATFORM_ERROR", String(error));
+    }
+  });
+}
+
+const DESKTOP_METHODS = [
+  ["invoke", (name, payload = "", options) => desktopRequest("invoke", options, name, payload)],
+  ...["appDataDir", "locale", "reducedMotion", "isFullscreen"].map(name => [name, o => desktopRequest(name, o)]),
+  ...["readText", "readBytes", "kvGet", "kvDelete"].map(name => [name, (key, o) => desktopRequest(name, o, key)]),
+  ...["writeText", "kvSet"].map(name => [name, (key, value, o) => desktopRequest(name, o, key, value)]),
+  ["writeBytes", (path, bytes, o) => {
+    const hex = Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+    return desktopRequest("writeBytes", o, path, hex);
+  }],
+  ["openFile", (o) => desktopRequest("openFile", o, o?.title ?? "")],
+  ["saveFile", (o) => desktopRequest("saveFile", o, o?.title ?? "", o?.defaultName ?? "")],
+  ["readClipboard", (o) => desktopRequest("readClipboard", o)],
+  ["writeClipboard", (text, o) => desktopRequest("writeClipboard", o, text)],
+  ["theme", (o) => desktopRequest("theme", o)],
+  ["setTitle", (title, o) => desktopRequest("setTitle", o, title)],
+  ["minimize", (o) => desktopRequest("minimize", o)],
+  ["maximize", (o) => desktopRequest("maximize", o)],
+  ["restore", (o) => desktopRequest("restore", o)],
+  ["toggleMaximize", (o) => desktopRequest("toggleMaximize", o)],
+  ["startDrag", (o) => desktopRequest("startDrag", o)],
+  ["isMaximized", (o) => desktopRequest("isMaximized", o)],
+  ["clientSize", (o) => desktopRequest("clientSize", o)],
+  ["openExternal", (url, o) => desktopRequest("openExternal", o, url)],
+  ["revealInFolder", (path, o) => desktopRequest("revealInFolder", o, path)],
+];
+
+export const desktop = Object.fromEntries(DESKTOP_METHODS);

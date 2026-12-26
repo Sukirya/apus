@@ -8,14 +8,16 @@ PascalCase components imported from `@apus/runtime` (run-once initialization; re
 
 | Component | Props | Events |
 |---|---|---|
-| `<View>` | `role?: string`, `ref?: RefProp`, `class?: ClassValue`, `style?: StyleInput`, `tokens?: ThemeTokens`, `disabled?: boolean`, `focusable?: boolean`, `trapFocus?: boolean`, `restoreFocus?: boolean`, `autoScroll?: boolean`, `children?: ApusChild` | `onClick?: (event: PointerEvent) => void`, `onPointerDown?: (event: PointerEvent) => void`, `onPointerDownOutside?: (event: PointerEvent) => void`, `onKeyDown?: (event: KeyEvent) => void`, `onFocus?: () => void`, `onBlur?: () => void`, `onScroll?: (event: ScrollEvent) => void`, `onResize?: (event: ResizeEvent) => void` |
-| `<ScrollView>` | `role?: string`, `ref?: RefProp`, `class?: ClassValue`, `style?: StyleInput`, `tokens?: ThemeTokens`, `disabled?: boolean`, `focusable?: boolean`, `trapFocus?: boolean`, `restoreFocus?: boolean`, `autoScroll?: boolean`, `children?: ApusChild`, `scrollStick?: "none" \| "bottom"` | `onClick?: (event: PointerEvent) => void`, `onPointerDown?: (event: PointerEvent) => void`, `onPointerDownOutside?: (event: PointerEvent) => void`, `onKeyDown?: (event: KeyEvent) => void`, `onFocus?: () => void`, `onBlur?: () => void`, `onScroll?: (event: ScrollEvent) => void`, `onResize?: (event: ResizeEvent) => void` |
-| `<Portal>` | `role?: string`, `ref?: RefProp`, `class?: ClassValue`, `style?: StyleInput`, `tokens?: ThemeTokens`, `disabled?: boolean`, `focusable?: boolean`, `trapFocus?: boolean`, `restoreFocus?: boolean`, `autoScroll?: boolean`, `children?: ApusChild`, `anchor?: number \| ElementRef \| null`, `placement?: AnchorPlacement`, `offset?: number`, `flip?: boolean` | `onClick?: (event: PointerEvent) => void`, `onPointerDown?: (event: PointerEvent) => void`, `onPointerDownOutside?: (event: PointerEvent) => void`, `onKeyDown?: (event: KeyEvent) => void`, `onFocus?: () => void`, `onBlur?: () => void`, `onScroll?: (event: ScrollEvent) => void`, `onResize?: (event: ResizeEvent) => void` |
-| `<Image>` | `role?: string`, `ref?: RefProp`, `src: string`, `class?: ClassValue`, `style?: StyleInput`, `disabled?: boolean` | `onClick?: (event: PointerEvent) => void`, `onPointerDown?: (event: PointerEvent) => void`, `onKeyDown?: (event: KeyEvent) => void`, `onResize?: (event: ResizeEvent) => void` |
+| `<View>` | `role?: string`, `ref?: RefProp`, `class?: ClassValue`, `style?: StyleInput`, `tokens?: ThemeTokens`, `disabled?: boolean`, `focusable?: boolean`, `trapFocus?: boolean`, `restoreFocus?: boolean`, `autoScroll?: boolean`, `children?: ApusChild` | `onClick?: (event: PointerEvent) => void`, `onPointerEnter?: (event: PointerEvent) => void`, `onPointerLeave?: (event: PointerEvent) => void`, `onPointerDown?: (event: PointerEvent) => void`, `onPointerDownOutside?: (event: PointerEvent) => void`, `onKeyDown?: (event: KeyEvent) => void`, `onFocus?: () => void`, `onBlur?: () => void`, `onScroll?: (event: ScrollEvent) => void`, `onResize?: (event: ResizeEvent) => void` |
+| `<ScrollView>` | `role?: string`, `ref?: RefProp`, `class?: ClassValue`, `style?: StyleInput`, `tokens?: ThemeTokens`, `disabled?: boolean`, `focusable?: boolean`, `trapFocus?: boolean`, `restoreFocus?: boolean`, `autoScroll?: boolean`, `children?: ApusChild`, `scrollStick?: "none" \| "bottom"` | `onClick?: (event: PointerEvent) => void`, `onPointerEnter?: (event: PointerEvent) => void`, `onPointerLeave?: (event: PointerEvent) => void`, `onPointerDown?: (event: PointerEvent) => void`, `onPointerDownOutside?: (event: PointerEvent) => void`, `onKeyDown?: (event: KeyEvent) => void`, `onFocus?: () => void`, `onBlur?: () => void`, `onScroll?: (event: ScrollEvent) => void`, `onResize?: (event: ResizeEvent) => void` |
+| `<Portal>` | `role?: string`, `ref?: RefProp`, `class?: ClassValue`, `style?: StyleInput`, `tokens?: ThemeTokens`, `disabled?: boolean`, `focusable?: boolean`, `trapFocus?: boolean`, `restoreFocus?: boolean`, `autoScroll?: boolean`, `children?: ApusChild`, `anchor?: number \| ElementRef \| null`, `placement?: AnchorPlacement`, `offset?: number`, `flip?: boolean` | `onClick?: (event: PointerEvent) => void`, `onPointerEnter?: (event: PointerEvent) => void`, `onPointerLeave?: (event: PointerEvent) => void`, `onPointerDown?: (event: PointerEvent) => void`, `onPointerDownOutside?: (event: PointerEvent) => void`, `onKeyDown?: (event: KeyEvent) => void`, `onFocus?: () => void`, `onBlur?: () => void`, `onScroll?: (event: ScrollEvent) => void`, `onResize?: (event: ResizeEvent) => void` |
+| `<Image>` | `role?: string`, `ref?: RefProp`, `src: string`, `class?: ClassValue`, `style?: StyleInput`, `disabled?: boolean` | `onClick?: (event: PointerEvent) => void`, `onPointerEnter?: (event: PointerEvent) => void`, `onPointerLeave?: (event: PointerEvent) => void`, `onPointerDown?: (event: PointerEvent) => void`, `onKeyDown?: (event: KeyEvent) => void`, `onResize?: (event: ResizeEvent) => void` |
 | `<Text>` | `role?: string`, `ref?: RefProp`, `class?: ClassValue`, `style?: StyleInput`, `children?: ApusTextChild` | — |
-| `<Input>` | `role?: string`, `ref?: RefProp`, `value?: string`, `placeholder?: string`, `multiline?: boolean`, `class?: ClassValue`, `style?: StyleInput`, `disabled?: boolean` | `onInput?: (value: string) => void`, `onSubmit?: (value: string) => void`, `onPointerDown?: (event: PointerEvent) => void`, `onKeyDown?: (event: KeyEvent) => void`, `onFocus?: () => void`, `onBlur?: () => void`, `onResize?: (event: ResizeEvent) => void` |
+| `<Input>` | `role?: string`, `ref?: RefProp`, `value?: string`, `placeholder?: string`, `multiline?: boolean`, `class?: ClassValue`, `style?: StyleInput`, `disabled?: boolean` | `onInput?: (value: string) => void`, `onSubmit?: (value: string) => void`, `onPointerEnter?: (event: PointerEvent) => void`, `onPointerLeave?: (event: PointerEvent) => void`, `onPointerDown?: (event: PointerEvent) => void`, `onKeyDown?: (event: KeyEvent) => void`, `onFocus?: () => void`, `onBlur?: () => void`, `onResize?: (event: ResizeEvent) => void` |
 | `<Show>` | `when: unknown`, `fallback?: ApusChild`, `class?: ClassValue`, `style?: StyleInput`, `children?: ApusChild` | — |
-| `<For>` | `each: readonly T[]`, `key?: (item: T, index: number) => string \| number`, `class?: ClassValue`, `style?: StyleInput`, `children: (item: Signal<T>, index: Signal<number>) => number` | — |
+| `<For>` | `deferMount?: boolean`, `each: readonly T[]`, `key?: (item: T, index: number) => string \| number`, `class?: ClassValue`, `style?: StyleInput`, `children: (item: Signal<T>, index: Signal<number>) => number` | — |
+| `<VirtualFor>` | `itemHeight: number`, `measureItems?: boolean`, `heightFor?: (item: T, index: number) => number`, `initialScrollY?: number`, `viewportHeight?: number`, `scrollStick?: "none" \| "bottom"`, `overscan?: number`, `children: (item: Signal<T>, index: Signal<number>) => number` | `onScroll?: (event: ScrollEvent) => void`, `onResize?: (event: ResizeEvent) => void` |
+| `<ErrorBoundary>` | `fallback?: (error: Error) => ApusChild`, `children?: ApusChild` | — |
 
 ## Runtime API (`@apus/runtime`)
 
@@ -44,6 +46,9 @@ PascalCase components imported from `@apus/runtime` (run-once initialization; re
 | `Input` | `Input(props = {})` |
 | `Show` | `Show(props = {})` |
 | `For` | `For(props = {})` |
+| `VirtualFor` | `VirtualFor(props = {})` |
+| `createResource` | `createResource(fetcher, options = {})` |
+| `ErrorBoundary` | `ErrorBoundary(props = {})` |
 | `mount` | `mount(rootFn)` |
 | `AbortSignal` | `class AbortSignal` |
 | `AbortController` | `class AbortController` |
@@ -51,6 +56,7 @@ PascalCase components imported from `@apus/runtime` (run-once initialization; re
 | `copyText` | `copyText(text)` |
 | `streamSSE` | `streamSSE(url, opts = {})` |
 | `WebSocket` | `class WebSocket` |
+| `DesktopError` | `class DesktopError` |
 
 ## Host globals and bridges
 
@@ -75,9 +81,7 @@ Host-backed runtime exports (internal `__apus_*` bridge globals are not app API)
 | `flushOps` | `__apus_commit` |
 | `measure` | `__apus_measure` |
 | `mount` | `__apus_hmr_rollback` |
-| `fetch` | `__apus_http_start`, `__apus_http_abort` |
 | `copyText` | `__apus_copy_text` |
-| `streamSSE` | `__apus_http_start`, `__apus_http_abort` |
 | `WebSocket` | `__apus_ws_start`, `__apus_ws_send`, `__apus_ws_close` |
 
 ## Style properties
@@ -130,12 +134,16 @@ Host-backed runtime exports (internal `__apus_*` bridge globals are not app API)
 | `cursor` | `auto \| default \| pointer \| text` | `pointer` |
 | `user-select` | `none \| text` | `text` |
 | `opacity` | `<number 0..1>` | `0.5` |
+| `line-height` | `<px>` | `24px` |
+| `letter-spacing` | `<px>` | `0.5px` |
+| `text-overflow` | `clip \| ellipsis` | `ellipsis` |
 | `font-size` | `<px>` | `16px` |
 | `font-family` | `sans-serif \| sans \| system-ui \| monospace \| mono \| code` | `sans-serif` |
-| `font-weight` | `normal \| 400 \| bold \| 600 \| 700` | `bold` |
+| `font-weight` | `normal \| 400 \| 500 \| bold \| 600 \| 700` | `bold` |
 | `object-fit` | `cover \| contain \| fill` | `cover` |
 | `scroll-stick` | `none \| bottom` | `bottom` |
 | `transition` | `none \| [<property>] <duration> [linear \| ease-in \| ease-out \| ease \| ease-in-out]; <duration> = <n>ms \| <n>s` | `200ms ease-out` |
+| `font-style` | `normal \| italic \| oblique` | `italic` |
 | `text-align` | `left \| start \| center \| right \| end` | `center` |
 | `flex-grow` | `<number>` | `1` |
 | `flex-shrink` | `<number>` | `0` |
@@ -153,20 +161,21 @@ Host-backed runtime exports (internal `__apus_*` bridge globals are not app API)
 | `outline` | `none \| <px> <color> \| <px> solid <color>` | `2px solid #ff8800` |
 | `outline-width` | `<px>` | `2px` |
 | `outline-color` | `transparent \| #rgb \| #rrggbb \| #rrggbbaa` | `#ff8800` |
+| `caret-color` | `transparent \| #rgb \| #rrggbb \| #rrggbbaa` | `#ff8800` |
 
 ## CLI
 
 - `apus dev <app.tsx>` — `--backend software|gpu`, `--width <px>`, `--height <px>`, `--stats`
 - `apus run-js <app.js>` — `--backend software|gpu`, `--width <px>`, `--height <px>`, `--stats`
-- `apus render-js <app.js>` — `--backend software|gpu`, `--width <px>`, `--height <px>`, `--scale <f>`, `--click <x,y>`, `--drag <x1,y1,x2,y2>`, `--wheel <x,y,dy>`, `--type <text>`, `--key <name>`, `--wait <ms>`, `--out <out.png>`, `--dump-layout <path.json>`, `--dump-commands <path.json>`, `--dump-tree <path.json>`, `--stats`
+- `apus render-js <app.js>` — `--backend software|gpu`, `--width <px>`, `--height <px>`, `--scale <f>`, `--click <x,y>`, `--click-on <selector>`, `--expect <selector>`, `--drag <x1,y1,x2,y2>`, `--wheel <x,y,dy>`, `--type <text>`, `--ime-preedit <text>`, `--ime-commit <text>`, `--ime-cancel`, `--key <name>`, `--wait <ms>`, `--advance <ms>`, `--out <out.png>`, `--dump-layout <path.json>`, `--dump-commands <path.json>`, `--dump-tree <path.json>`, `--stats`
 - `apus bench <app.js>` — `--backend software|gpu`, `--width <px>`, `--height <px>`, `--frames <n>`
 - `apus style-manifest`
 
 ## Known limitations
 
-- Styling uses a compile-time Tailwind utility subset (`class`), semantic theme tokens (`tokens` + `var(--name)`), and state/data/group variants (`hover:`, `active:`, `focus:`, `focus-visible:`, `disabled:`, `data-[...]:`, `group-hover:`, `group-data-[...]:`), with inline `style` as an escape hatch. There are no external `.css` stylesheets, media queries, or browser CSS cascade.
+- Styling uses a compile-time Tailwind utility subset (`class`), semantic theme tokens (`tokens` + `var(--name)`), viewport variants (`sm:`, `md:`, `lg:`, `xl:`, `2xl:`), `dark:` under `data-theme=dark`, and state/data/group variants (`hover:`, `active:`, `focus:`, `focus-visible:`, `disabled:`, `data-[...]:`, `group-hover:`, `group-data-[...]:`), with inline `style` as an escape hatch. There are no external `.css` stylesheets, media queries, or browser CSS cascade.
+- Start with `examples/review-queue.tsx`. Run `node packages/apus-compiler/src/cli.mjs --utilities` to inspect utility names. Compose `class` from literal strings, string constants, arrays, conditions and `props.class`. Use `<For each={rows()}>` for changing lists. Colors like `bg-blue-500` require a matching `defineTheme` token. Literal colors use `bg-[#2563eb]`.
 - Layout covers flexbox plus a basic grid (`grid-template-columns`/`grid-template-rows`, `span <n>` placement). There is no `transform`, `animation`/`@keyframes`, `display: block`, floats, or container queries.
 - Colors are `transparent` or hex (`#rgb`, `#rrggbb`, `#rrggbbaa`), or `var(--token)`; `background` accepts one color or a two-stop `linear-gradient`, and only `px`/`%`/`auto`/`fr` units exist.
-- JSX components are PascalCase imports from `@apus/runtime` (`View`, `ScrollView`, `Portal`, `Text`, `Input`, `Image`, `Show`, `For`) plus the optional headless `@apus/base` library (`Button`, `Checkbox`, `Switch`, `Tabs`, `Dialog`, `Popover`, `DropdownMenu`, `Select`, `Tooltip`); relative TSX/TS/JS modules and `@apus/base` imports are bundled by the compiler. There is no browser DOM (`document`, `window`, `localStorage`) or routing layer.
-- Text selection is per node: a drag selection cannot span separate text nodes or containers.
+- JSX components are PascalCase imports from `@apus/runtime` (`View`, `ScrollView`, `Portal`, `Text`, `Input`, `Image`, `Show`, `For`) plus the optional headless `@apus/base` library (`Button`, `Checkbox`, `Switch`, `Tabs`, `Dialog`, `Popover`, `DropdownMenu`, `Select`, `Tooltip`). Apps own their visual styles. Relative TSX/TS/JS modules and `@apus/base` imports are bundled by the compiler. There is no browser DOM (`document`, `window`, `localStorage`) or routing layer.
 - Semantic `role` and `aria-*` attributes are retained on `UiTree` and exported via `--dump-tree`, but OS-native accessibility bridges (Win32 UI Automation / Android AccessibilityNodeInfo) are not yet wired.

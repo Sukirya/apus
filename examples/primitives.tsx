@@ -137,6 +137,7 @@ export default function Primitives() {
             value={draft()}
             placeholder="Type and press Enter"
             aria-label="Sample text input"
+            data-testid="draft"
             onInput={(value) => draft.set(value)}
             onSubmit={(value) => submitted.set(value)}
             onPointerDown={() => pointerDown.set(true)}

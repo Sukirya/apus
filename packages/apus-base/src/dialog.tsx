@@ -1,5 +1,6 @@
-import { Portal, Show, View, createContext, signal, useContext } from "@apus/runtime";
+import { Portal, Show, View, createContext, useContext } from "@apus/runtime";
 import type { KeyEvent, PointerEvent, ViewProps } from "@apus/runtime";
+import { disabledState, pressHandlers, useControlled } from "./utils";
 
 interface DialogContextValue {
   open: () => boolean;
@@ -28,13 +29,7 @@ export function Dialog({
   onPointerDownOutside,
   ...rest
 }: DialogProps) {
-  const inner = signal(defaultOpen);
-  const isOpen = () => (open !== undefined ? open : inner());
-  const setOpen = (next: boolean) => {
-    if (next === isOpen()) return;
-    if (open === undefined) inner.set(next);
-    onOpenChange?.(next);
-  };
+  const [isOpen, setOpen] = useControlled(() => open, defaultOpen, onOpenChange);
   const ctx: DialogContextValue = { open: isOpen, setOpen };
   return (
     <DialogContext.Provider value={ctx}>
@@ -68,27 +63,10 @@ export function DialogTrigger({
     <View
       {...rest}
       role="button"
-      focusable={!disabled}
-      disabled={disabled}
       aria-haspopup="dialog"
       aria-expanded={ctx.open() ? "true" : "false"}
-      aria-disabled={disabled ? "true" : undefined}
-      data-disabled={disabled ? "" : undefined}
-      onClick={(event) => {
-        if (disabled) {
-          event.preventDefault();
-          return;
-        }
-        open();
-        onClick?.(event);
-      }}
-      onKeyDown={(event) => {
-        if (event.key === "enter" || event.key === "space" || event.key === " ") {
-          event.preventDefault();
-          open();
-        }
-        onKeyDown?.(event);
-      }}
+      {...disabledState(() => disabled)}
+      {...pressHandlers(() => disabled, open, onClick, onKeyDown)}
     />
   );
 }
@@ -112,25 +90,8 @@ export function DialogClose({
     <View
       {...rest}
       role="button"
-      focusable={!disabled}
-      disabled={disabled}
-      aria-disabled={disabled ? "true" : undefined}
-      data-disabled={disabled ? "" : undefined}
-      onClick={(event) => {
-        if (disabled) {
-          event.preventDefault();
-          return;
-        }
-        close();
-        onClick?.(event);
-      }}
-      onKeyDown={(event) => {
-        if (event.key === "enter" || event.key === "space" || event.key === " ") {
-          event.preventDefault();
-          close();
-        }
-        onKeyDown?.(event);
-      }}
+      {...disabledState(() => disabled)}
+      {...pressHandlers(() => disabled, close, onClick, onKeyDown)}
     />
   );
 }

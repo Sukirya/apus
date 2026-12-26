@@ -1,0 +1,108 @@
+name: Android
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      emulator:
+        description: Build x86_64 smoke APK and boot an API 35 emulator
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: aarch64-linux-android
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check Android formatting
+        run: cargo fmt --manifest-path android/Cargo.toml --check
+
+      - name: Run Android host tests
+        run: cargo test --manifest-path android/Cargo.toml --locked -j1
+
+      - name: Check ADB selection and cleanup
+        run: node --test android/smoke.test.mjs
+
+      - name: Lint Android host code
+        run: cargo clippy --manifest-path android/Cargo.toml --locked --all-targets -j1 -- -D warnings
+
+      - name: Install compiler dependencies
+        run: npm --prefix packages/apus-compiler ci
+
+      - name: Ensure pinned Android SDK and NDK packages are available
+        run: |
+          & "$env:ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager.bat" "platforms;android-35" "build-tools;35.0.0" "ndk;27.3.13750724"
+
+      - name: Build and verify signed ARM64 demo
+        run: |
+          ./android/build.ps1 -SdkRoot $env:ANDROID_HOME -NdkRoot "$env:ANDROID_HOME/ndk/27.3.13750724" -JdkRoot $env:JAVA_HOME_17_X64
+
+      - name: Exercise the compiled demo on the host
+        run: cargo test --manifest-path android/Cargo.toml --locked -j1 packaged_demo_counter -- --ignored
+
+      - name: Build and verify isolated ARM64 instrumentation APK
+        run: ./android/build.ps1 -Smoke -SdkRoot $env:ANDROID_HOME -NdkRoot "$env:ANDROID_HOME/ndk/27.3.13750724" -JdkRoot $env:JAVA_HOME_17_X64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apus-debug-arm64
+          path: android/target/package/apus-debug.apk
+          if-no-files-found: error
+
+      - name: Build emulator instrumentation APK
+        if: inputs.emulator
+        run: |
+          rustup target add x86_64-linux-android
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./android/build.ps1 -Smoke -Abi x86_64 -SdkRoot $env:ANDROID_HOME -NdkRoot "$env:ANDROID_HOME/ndk/27.3.13750724" -JdkRoot $env:JAVA_HOME_17_X64
+
+      - uses: actions/upload-artifact@v4
+        if: inputs.emulator
+        with:
+          name: apus-smoke-x86_64
+          path: android/target/smoke-x86_64/apus-debug.apk
+          if-no-files-found: error
+
+  emulator:
+    if: inputs.emulator
+    needs: android
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch smoke APK from this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "$GITHUB_RUN_ID" -n apus-smoke-x86_64 -D android/target/smoke-x86_64
+
+      - name: Boot disposable emulator and run instrumentation
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+          sudo chown "$USER" /dev/kvm
+          image='system-images;android-35;google_apis;x86_64'
+          sdkmanager emulator platform-tools "$image"
+          avdmanager create avd -n apus -k "$image" -d pixel_5 <<< no
+          emulator -avd apus -port 5554 -no-window -no-audio -no-snapshot -gpu swiftshader_indirect -no-boot-anim &
+          emulator_pid=$!
+          trap 'kill "$emulator_pid" || true' EXIT
+          timeout 300 adb -s emulator-5554 wait-for-device shell 'until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 2; done'
+          adb -s emulator-5554 shell wm dismiss-keyguard
+          node android/smoke.mjs emulator-5554 x86_64 --run

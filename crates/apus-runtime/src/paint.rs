@@ -5,18 +5,36 @@ use apus_gpu::{
     Color, DrawCmd, FontFamily as GpuFontFamily, FontWeight as GpuFontWeight, ObjectFit as GpuObjectFit,
     Rect as GpuRect, TextAlign as GpuTextAlign, TextRun,
 };
-use apus_layout::LayoutKind;
+use apus_layout::{FlatNode, LayoutKind};
 use apus_style::{
-    Borders, Color as StyleColor, FontFamily as StyleFontFamily, FontWeight as StyleFontWeight,
-    ObjectFit as StyleObjectFit, Style, TextAlign,
+    Borders, Color as StyleColor, Edges, FontFamily as StyleFontFamily, FontWeight as StyleFontWeight,
+    ObjectFit as StyleObjectFit, PaintStyle, Style, TextAlign,
 };
 
 use crate::style_resolve::{gpu_rect, scale_alpha, to_gpu_clip, to_gpu_rect, update_clip};
-use crate::types::{Drag, NodeId, NodeKind, UiNode};
+use crate::types::{Drag, InputState, NodeBody, NodeId, UiNode};
 use crate::UiTree;
 
+struct PaintCtx {
+    rect: GpuRect,
+    opacity: f32,
+    radius: f32,
+}
+
 impl UiTree {
+    pub fn active_caret(&self) -> Option<NodeId> {
+        let id = self.focused?;
+        let node = self.nodes.get(&id)?;
+        let NodeBody::Input(input) = &node.body else { return None };
+        (!node.disabled && (node.selection_range().is_none() || input.composing.is_some())).then_some(id)
+    }
+
     pub fn build_display_list(&self, clear: Color) -> Vec<DrawCmd> {
+        self.build_display_list_with_caret(clear, true)
+    }
+
+    pub fn build_display_list_with_caret(&self, clear: Color, show_caret: bool) -> Vec<DrawCmd> {
+        let caret = if show_caret { self.active_caret() } else { None };
         let Some(ref layout) = self.last_layout else {
             return vec![DrawCmd::Clear(clear)];
         };
@@ -28,46 +46,60 @@ impl UiTree {
 
             let node_id = NodeId(n.id);
             let ui_node = self.nodes.get(&node_id);
-            let eff_style = ui_node.map(|u| &u.style).unwrap_or(&n.style);
-            let opacity = self.animator.scalar(node_id.0, AnimProp::Opacity).unwrap_or(eff_style.opacity);
+            let paint = ui_node.map(|u| &u.style.paint).unwrap_or(&n.paint);
+            let opacity = self.animator.scalar(node_id.0, AnimProp::Opacity).unwrap_or(paint.opacity);
             if opacity <= 0.0 {
                 continue;
             }
-            let rect = to_gpu_rect(n.rect);
+            let ctx = PaintCtx {
+                rect: to_gpu_rect(n.rect),
+                opacity,
+                radius: ui_node.map_or(n.style.border_radius, |u| u.style.layout.border_radius),
+            };
 
-            if let Some(sh) = eff_style.box_shadow {
+            if let Some(sh) = paint.box_shadow {
                 cmds.push(DrawCmd::BoxShadow {
-                    rect,
+                    rect: ctx.rect,
                     offset_x: sh.offset_x,
                     offset_y: sh.offset_y,
                     blur: sh.blur,
                     color: scale_alpha(sh.color.to_array(), opacity),
-                    radius: eff_style.border_radius,
+                    radius: ctx.radius,
                 });
             }
 
-            if let Some(u) = ui_node.filter(|u| u.kind == NodeKind::Input) {
-                let focused = !u.disabled && self.focused == Some(node_id);
-                emit_input_cmds(&mut cmds, eff_style, u, rect, opacity, focused);
-            } else if let Some(u) = ui_node.filter(|u| u.kind == NodeKind::Image) {
-                emit_image_cmds(&mut cmds, eff_style, u, rect, opacity);
-            } else {
-                let is_active = ui_node.is_some_and(|u| !u.disabled) && self.active == Some(node_id);
-                let has_active_variant = ui_node.is_some_and(UiNode::has_active_variant);
-                let anim_bg = self.animator.color(node_id.0, AnimProp::Background);
-                let anim_color = self.animator.color(node_id.0, AnimProp::Color);
+            match ui_node.map(|u| &u.body) {
+                Some(NodeBody::Input(input)) => {
+                    emit_input_cmds(
+                        &mut cmds,
+                        paint,
+                        &ctx,
+                        ui_node.expect("input node"),
+                        input,
+                        caret == Some(node_id),
+                    );
+                }
+                Some(NodeBody::Image(src)) => {
+                    emit_image_cmds(&mut cmds, paint, &ctx, src.as_ref());
+                }
+                _ => {
+                    let is_active = ui_node.is_some_and(|u| !u.disabled) && self.active == Some(node_id);
+                    let has_active_variant = ui_node.is_some_and(UiNode::has_active_variant);
+                    let anim_bg = self.animator.color(node_id.0, AnimProp::Background);
+                    let anim_color = self.animator.color(node_id.0, AnimProp::Color);
 
-                match n.kind {
-                    LayoutKind::View => {
-                        emit_view_cmds(&mut cmds, eff_style, rect, opacity, is_active, has_active_variant, anim_bg);
-                    }
-                    LayoutKind::Text => {
-                        let selection = ui_node.and_then(UiNode::selection_range);
-                        emit_text_cmds(&mut cmds, n, eff_style, opacity, selection, anim_color);
+                    match n.kind {
+                        LayoutKind::View => {
+                            emit_view_cmds(&mut cmds, paint, &ctx, is_active, has_active_variant, anim_bg);
+                        }
+                        LayoutKind::Text => {
+                            let selection = ui_node.and_then(UiNode::selection_range);
+                            emit_text_cmds(&mut cmds, n, paint, &ctx, selection, anim_color);
+                        }
                     }
                 }
             }
-            emit_outline(&mut cmds, eff_style, rect, opacity);
+            emit_outline(&mut cmds, paint, &ctx);
         }
 
         if active_clip.is_some() {
@@ -75,10 +107,9 @@ impl UiTree {
             active_clip = None;
         }
         for bar in &self.scrollbars {
-            let opacity = self
-                .nodes
-                .get(&bar.container)
-                .map_or(1.0, |u| self.animator.scalar(bar.container.0, AnimProp::Opacity).unwrap_or(u.style.opacity));
+            let opacity = self.nodes.get(&bar.container).map_or(1.0, |u| {
+                self.animator.scalar(bar.container.0, AnimProp::Opacity).unwrap_or(u.style.paint.opacity)
+            });
             update_clip(&mut cmds, &mut active_clip, to_gpu_clip(bar.clip, bar.clip_radius));
             let dragging = matches!(
                 self.drag,
@@ -94,11 +125,11 @@ impl UiTree {
     }
 }
 
-pub(crate) fn input_padding(style: &Style) -> apus_style::Edges {
-    if style.padding.horizontal() == 0.0 && style.padding.vertical() == 0.0 {
-        apus_style::Edges::xy(10.0, 8.0)
+pub(crate) fn input_padding(style: &Style) -> Edges {
+    if style.layout.padding.horizontal() == 0.0 && style.layout.padding.vertical() == 0.0 {
+        Edges::xy(10.0, 8.0)
     } else {
-        style.padding
+        style.layout.padding
     }
 }
 
@@ -106,19 +137,6 @@ fn to_gpu_font_family(f: StyleFontFamily) -> GpuFontFamily {
     match f {
         StyleFontFamily::SansSerif => GpuFontFamily::SansSerif,
         StyleFontFamily::Monospace => GpuFontFamily::Monospace,
-    }
-}
-
-pub(crate) fn text_font_style(s: &Style) -> apus_text::FontStyle {
-    apus_text::FontStyle {
-        family: match s.font_family {
-            StyleFontFamily::SansSerif => apus_text::FontFamily::SansSerif,
-            StyleFontFamily::Monospace => apus_text::FontFamily::Monospace,
-        },
-        weight: match s.font_weight {
-            StyleFontWeight::Normal => apus_text::FontWeight::Normal,
-            StyleFontWeight::Bold => apus_text::FontWeight::Bold,
-        },
     }
 }
 
@@ -143,17 +161,26 @@ pub(crate) fn layout_text(
     style: &Style,
     max_width: Option<f32>,
     align: apus_text::TextAlign,
+    truncate: bool,
 ) -> Arc<apus_text::TextLayout> {
-    apus_text::text_layout_styled(text, style.font_size.unwrap_or(14.0), max_width, align, text_font_style(style))
+    apus_text::text_layout_styled(
+        text,
+        style.layout.font_size.unwrap_or(14.0),
+        max_width,
+        align,
+        apus_layout::text_font_style(&style.layout, truncate),
+    )
 }
 
 pub(crate) fn input_layout(node: &UiNode, inner_w: f32) -> Arc<apus_text::TextLayout> {
-    layout_text(node.text.as_deref().unwrap_or(""), &node.style, Some(inner_w), apus_text::TextAlign::Start)
+    let text = node.text().unwrap_or("");
+    layout_text(text, &node.style, Some(inner_w), apus_text::TextAlign::Start, false)
 }
 
 fn to_gpu_font_weight(w: StyleFontWeight) -> GpuFontWeight {
     match w {
         StyleFontWeight::Normal => GpuFontWeight::Normal,
+        StyleFontWeight::Medium => GpuFontWeight::Medium,
         StyleFontWeight::Bold => GpuFontWeight::Bold,
     }
 }
@@ -166,20 +193,20 @@ fn to_gpu_object_fit(f: StyleObjectFit) -> GpuObjectFit {
     }
 }
 
-fn emit_image_cmds(cmds: &mut Vec<DrawCmd>, s: &Style, u: &UiNode, rect: GpuRect, opacity: f32) {
+fn emit_image_cmds(cmds: &mut Vec<DrawCmd>, s: &PaintStyle, ctx: &PaintCtx, src: Option<&Arc<str>>) {
     if let Some(bg) = s.background {
-        push_fill_rect(cmds, rect, bg.to_array(), s.border_radius, opacity);
+        push_fill_rect(cmds, ctx.rect, bg.to_array(), ctx.radius, ctx.opacity);
     }
-    if let Some(ref src) = u.src {
+    if let Some(src) = src {
         cmds.push(DrawCmd::Image {
-            rect,
+            rect: ctx.rect,
             src: Arc::clone(src),
-            radius: s.border_radius,
+            radius: ctx.radius,
             object_fit: to_gpu_object_fit(s.object_fit),
-            opacity,
+            opacity: ctx.opacity,
         });
     }
-    emit_borders(cmds, rect, &s.borders, s.border_radius, opacity);
+    emit_borders(cmds, ctx.rect, &s.borders, ctx.radius, ctx.opacity);
 }
 
 fn push_fill_rect(cmds: &mut Vec<DrawCmd>, rect: GpuRect, color: Color, radius: f32, opacity: f32) {
@@ -219,47 +246,46 @@ fn emit_borders(cmds: &mut Vec<DrawCmd>, rect: GpuRect, borders: &Borders, radiu
     emit(gpu_rect(rect.right() - right.width, rect.y + top_off, right.width, inner_h), right);
 }
 
-fn emit_input_cmds(cmds: &mut Vec<DrawCmd>, s: &Style, u: &UiNode, rect: GpuRect, opacity: f32, focused: bool) {
-    let bg =
-        s.background.map(StyleColor::to_array).unwrap_or(if focused { [30, 41, 59, 255] } else { [15, 23, 42, 255] });
-    push_fill_rect(cmds, rect, bg, s.border_radius, opacity);
-    if focused {
-        let width = [s.borders.top.width, s.borders.right.width, s.borders.bottom.width, s.borders.left.width]
-            .into_iter()
-            .fold(1.5f32, f32::max);
-        push_border(cmds, rect, Some([56, 189, 248, 255]), width, s.border_radius, opacity);
-    } else {
-        emit_borders(cmds, rect, &s.borders, s.border_radius, opacity);
+fn emit_input_cmds(
+    cmds: &mut Vec<DrawCmd>,
+    s: &PaintStyle,
+    ctx: &PaintCtx,
+    u: &UiNode,
+    input: &InputState,
+    show_caret: bool,
+) {
+    let (rect, opacity, radius) = (ctx.rect, ctx.opacity, ctx.radius);
+    if let Some(bg) = s.background {
+        push_fill_rect(cmds, rect, bg.to_array(), radius, opacity);
     }
+    emit_borders(cmds, rect, &s.borders, radius, opacity);
 
-    let font_size = s.font_size.unwrap_or(14.0);
-    let pad = input_padding(s);
+    let font_size = u.style.layout.font_size.unwrap_or(14.0);
+    let pad = input_padding(&u.style);
     let inner_w = (rect.w - pad.horizontal()).max(0.0);
     let visible_h = (rect.h - pad.vertical()).max(0.0);
     let text_x = rect.x + pad.left;
-    let value = u.text.as_deref().unwrap_or("");
-    let comp = u.composing.as_deref().unwrap_or("");
-    let caret = u.caret.min(value.len());
+    let value = input.edit.text.as_deref().unwrap_or("");
+    let comp = input.composing.as_deref().unwrap_or("");
+    let caret = input.edit.caret.min(value.len());
     let showing_placeholder = value.is_empty() && comp.is_empty();
-    let display = if showing_placeholder {
-        u.placeholder.clone().unwrap_or_default()
+    let (start, end) = if comp.is_empty() { (caret, caret) } else { u.selection_range().unwrap_or((caret, caret)) };
+    let display: Arc<str> = if showing_placeholder {
+        Arc::from(input.placeholder.as_deref().unwrap_or(""))
     } else if comp.is_empty() {
-        value.to_string()
+        input.edit.text.clone().unwrap_or_else(|| Arc::from(""))
     } else {
-        let mut buf = String::with_capacity(value.len() + comp.len());
-        buf.push_str(&value[..caret]);
+        let mut buf = String::with_capacity(value.len() - (end - start) + comp.len());
+        buf.push_str(&value[..start]);
         buf.push_str(comp);
-        buf.push_str(&value[caret..]);
-        buf
+        buf.push_str(&value[end..]);
+        Arc::from(buf)
     };
-    let color = if showing_placeholder {
-        [100, 116, 139, 255]
-    } else {
-        s.color.map(StyleColor::to_array).unwrap_or([248, 250, 252, 255])
-    };
-    let layout = layout_text(&display, s, Some(inner_w), apus_text::TextAlign::Start);
+    let foreground = s.color.map(StyleColor::to_array).unwrap_or([17, 24, 39, 255]);
+    let color = if showing_placeholder { scale_alpha(foreground, 0.55) } else { foreground };
+    let layout = layout_text(&display, &u.style, Some(inner_w), apus_text::TextAlign::Start, false);
     let max_scroll = (layout.height - visible_h).max(0.0);
-    let scroll = u.scroll_y.clamp(0.0, max_scroll);
+    let scroll = input.scroll.scroll_y.clamp(0.0, max_scroll);
     let text_y = rect.y + pad.top - scroll;
 
     if inner_w <= 0.0 || visible_h <= 0.0 {
@@ -275,23 +301,29 @@ fn emit_input_cmds(cmds: &mut Vec<DrawCmd>, s: &Style, u: &UiNode, rect: GpuRect
         cmds.push(DrawCmd::Text(TextRun {
             x: text_x,
             y: text_y,
-            text: Arc::from(display.clone()),
+            text: display,
             font_size,
-            font_family: to_gpu_font_family(s.font_family),
-            font_weight: to_gpu_font_weight(s.font_weight),
+            line_height: u.style.layout.line_height,
+            letter_spacing: u.style.layout.letter_spacing,
+            truncate: false,
+            font_family: to_gpu_font_family(u.style.layout.font_family),
+            font_weight: to_gpu_font_weight(u.style.layout.font_weight),
+            italic: u.style.paint.font_style == apus_style::FontStyle::Italic,
             color: scale_alpha(color, opacity),
             max_width: Some(inner_w),
             align: GpuTextAlign::Start,
         }));
     }
-    if focused {
-        let caret_off = if comp.is_empty() { caret } else { caret + comp.len() };
-        let (top, x) = layout.caret_position(caret_off.min(display.len()));
+    if show_caret {
+        let (top, x) = layout.caret_position(start + comp.len());
+        let height = font_size.min(layout.line_height).max(1.0);
+        let left = text_x + x.min((inner_w - 1.0).max(0.0));
+        let y = text_y + top + (layout.line_height - height) * 0.5;
         push_fill_rect(
             cmds,
-            gpu_rect(text_x + x, text_y + top + 1.0, 2.0, (layout.line_height - 2.0).max(8.0)),
-            [56, 189, 248, 255],
-            1.0,
+            gpu_rect(left, y, 1.0, height),
+            s.caret_color.map(StyleColor::to_array).unwrap_or(foreground),
+            0.0,
             opacity,
         );
     }
@@ -317,48 +349,55 @@ fn emit_selection(
     }
 }
 
-fn emit_outline(cmds: &mut Vec<DrawCmd>, s: &Style, rect: GpuRect, opacity: f32) {
-    push_border(cmds, rect, s.outline_color.map(StyleColor::to_array), s.outline_width, s.border_radius, opacity);
+fn emit_outline(cmds: &mut Vec<DrawCmd>, s: &PaintStyle, ctx: &PaintCtx) {
+    push_border(cmds, ctx.rect, s.outline_color.map(StyleColor::to_array), s.outline_width, ctx.radius, ctx.opacity);
 }
 
 fn emit_view_cmds(
     cmds: &mut Vec<DrawCmd>,
-    s: &Style,
-    rect: GpuRect,
-    opacity: f32,
+    s: &PaintStyle,
+    ctx: &PaintCtx,
     is_active: bool,
     has_active_variant: bool,
     anim_bg: Option<Color>,
 ) {
+    let (rect, opacity, radius) = (ctx.rect, ctx.opacity, ctx.radius);
     let active_opacity = if is_active && !has_active_variant { opacity * 0.85 } else { opacity };
     if let Some(bg) = anim_bg {
-        push_fill_rect(cmds, rect, bg, s.border_radius, active_opacity);
+        push_fill_rect(cmds, rect, bg, radius, active_opacity);
     } else if let Some(grad) = s.background_gradient {
         cmds.push(DrawCmd::FillGradientRect {
             rect,
             start_color: scale_alpha(grad.start.to_array(), active_opacity),
             end_color: scale_alpha(grad.end.to_array(), active_opacity),
             angle_deg: grad.angle_deg,
-            radius: s.border_radius,
+            radius,
         });
     } else if let Some(bg) = s.background {
-        push_fill_rect(cmds, rect, bg.to_array(), s.border_radius, active_opacity);
+        push_fill_rect(cmds, rect, bg.to_array(), radius, active_opacity);
     }
-    emit_borders(cmds, rect, &s.borders, s.border_radius, opacity);
+    emit_borders(cmds, rect, &s.borders, radius, opacity);
 }
 
 fn emit_text_cmds(
     cmds: &mut Vec<DrawCmd>,
-    n: &apus_layout::FlatNode,
-    s: &Style,
-    opacity: f32,
+    n: &FlatNode,
+    s: &PaintStyle,
+    ctx: &PaintCtx,
     selection: Option<(usize, usize)>,
     anim_color: Option<Color>,
 ) {
+    let opacity = ctx.opacity;
     let text = n.text.as_deref().unwrap_or("");
     let max_width = Some((n.rect.w - n.style.padding.horizontal()).max(0.0));
     if let Some(range) = selection {
-        let layout = layout_text(text, s, max_width, to_text_align(s.text_align));
+        let layout = apus_text::text_layout_styled(
+            text,
+            n.style.font_size.unwrap_or(14.0),
+            max_width,
+            to_text_align(s.text_align),
+            apus_layout::text_font_style(&n.style, n.style.truncate),
+        );
         emit_selection(
             cmds,
             &layout,
@@ -373,9 +412,13 @@ fn emit_text_cmds(
         x: n.rect.x + n.style.padding.left,
         y: n.rect.y + n.style.padding.top,
         text: n.text.clone().unwrap_or_else(|| Arc::from("")),
-        font_size: s.font_size.unwrap_or(14.0),
-        font_family: to_gpu_font_family(s.font_family),
-        font_weight: to_gpu_font_weight(s.font_weight),
+        font_size: n.style.font_size.unwrap_or(14.0),
+        line_height: n.style.line_height,
+        letter_spacing: n.style.letter_spacing,
+        truncate: n.style.truncate,
+        font_family: to_gpu_font_family(n.style.font_family),
+        font_weight: to_gpu_font_weight(n.style.font_weight),
+        italic: s.font_style == apus_style::FontStyle::Italic,
         color: scale_alpha(color, opacity),
         max_width,
         align: to_gpu_text_align(s.text_align),

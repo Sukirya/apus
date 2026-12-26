@@ -1,9 +1,14 @@
+mod accessibility;
+mod ime;
+mod preferences;
+pub(crate) mod uia;
+
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ptr::{null, null_mut};
 use std::sync::Once;
 
-use apus_gpu::{PhysicalSize, RawWindowHandle, ScaleFactor, Win32WindowHandle};
+use apus_gpu::{PhysicalSize, ScaleFactor};
 use windows_sys::Win32::Foundation::{
     GetLastError, ERROR_SUCCESS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
@@ -24,16 +29,15 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
     OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
+use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForWindow, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows_sys::Win32::UI::Input::Ime::{
-    ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR, GCS_RESULTSTR,
-};
+use windows_sys::Win32::UI::Input::Ime::{ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
-    VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
+    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL,
+    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -43,17 +47,21 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, HTCAPTION, IDC_ARROW, IDC_HAND, IDC_IBEAM, MSG, PM_REMOVE,
     SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_APP,
     WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCLBUTTONDOWN, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW,
     WS_OVERLAPPEDWINDOW,
 };
 
-use crate::{ButtonState, ControlFlow, CursorKind, Key, PlatformError, PointerButton, WindowConfig, WindowEvent};
+use crate::{
+    ButtonState, ControlFlow, CursorKind, Key, PlatformError, PointerButton, RawWindowHandle, Win32WindowHandle,
+    WindowConfig, WindowEvent,
+};
 
 const CF_UNICODETEXT: u32 = 13;
 const ANIM_TIMER_ID: usize = 1;
 const JS_TIMER_ID: usize = 2;
 const WM_APP_WAKE: u32 = WM_APP + 1;
+const SWP_NOSIZE_DEFERRED: u32 = 0x0002;
 
 static REGISTER_CLASS: Once = Once::new();
 const CLASS_NAME: &[u16] = &[
@@ -72,36 +80,19 @@ const CLASS_NAME: &[u16] = &[
 
 fn last_error(op: &'static str) -> PlatformError {
     // SAFETY: `GetLastError` has no preconditions.
-    let code = unsafe { GetLastError() };
-    PlatformError::OsError { op, code }
+    PlatformError::OsError { op, code: unsafe { GetLastError() } }
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn shell_execute(
-    hwnd: HWND,
-    verb: Option<&str>,
-    file: &str,
-    params: Option<&str>,
-    op: &'static str,
-) -> Result<(), PlatformError> {
-    let verb = verb.map(to_wide);
-    let file = to_wide(file);
-    let params = params.map(to_wide);
+fn shell_execute(hwnd: HWND, file: &str, params: Option<&str>, op: &'static str) -> Result<(), PlatformError> {
+    let (verb, file, params) = (to_wide("open"), to_wide(file), params.map(to_wide));
+    let params_ptr = params.as_deref().map_or(null(), |p| p.as_ptr());
     // SAFETY: All pointers are null-terminated UTF-16 buffers live for the call; `ShellExecuteW`
     // returns a value > 32 on success.
-    let result = unsafe {
-        ShellExecuteW(
-            hwnd,
-            verb.as_ref().map_or(null(), |v| v.as_ptr()),
-            file.as_ptr(),
-            params.as_ref().map_or(null(), |p| p.as_ptr()),
-            null(),
-            SW_SHOWNORMAL,
-        )
-    };
+    let result = unsafe { ShellExecuteW(hwnd, verb.as_ptr(), file.as_ptr(), params_ptr, null(), SW_SHOWNORMAL) };
     if result as isize <= 32 {
         return Err(PlatformError::OsError { op, code: result as usize as u32 });
     }
@@ -125,9 +116,7 @@ impl Drop for ComScope {
     fn drop(&mut self) {
         if self.uninitialize {
             // SAFETY: Balances the successful `CoInitializeEx` in `ComScope::new`.
-            unsafe {
-                CoUninitialize();
-            }
+            unsafe { CoUninitialize() };
         }
     }
 }
@@ -175,10 +164,8 @@ pub fn system_theme_is_dark() -> bool {
 }
 
 fn registry_dword(root: HKEY, subkey: &str, value: &str) -> Option<u32> {
-    let subkey = to_wide(subkey);
-    let value = to_wide(value);
-    let mut data: u32 = 0;
-    let mut size = std::mem::size_of::<u32>() as u32;
+    let (subkey, value) = (to_wide(subkey), to_wide(value));
+    let (mut data, mut size) = (0u32, std::mem::size_of::<u32>() as u32);
     // SAFETY: `subkey`/`value` are null-terminated UTF-16; `data`/`size` describe a writable u32.
     let status = unsafe {
         RegGetValueW(
@@ -187,44 +174,73 @@ fn registry_dword(root: HKEY, subkey: &str, value: &str) -> Option<u32> {
             value.as_ptr(),
             RRF_RT_REG_DWORD,
             null_mut(),
-            &mut data as *mut u32 as *mut core::ffi::c_void,
+            (&mut data as *mut u32).cast(),
             &mut size,
         )
     };
-    if status != ERROR_SUCCESS || size != std::mem::size_of::<u32>() as u32 {
-        return None;
-    }
-    Some(data)
+    (status == ERROR_SUCCESS && size == std::mem::size_of::<u32>() as u32).then_some(data)
 }
 
 fn query_client_size(hwnd: HWND) -> PhysicalSize {
     let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     // SAFETY: `hwnd` is a valid window handle and `rect` is writable.
-    let ok = unsafe { GetClientRect(hwnd, &mut rect) };
-    if ok == 0 {
+    if unsafe { GetClientRect(hwnd, &mut rect) } == 0 {
         return PhysicalSize::default();
     }
     PhysicalSize { width: (rect.right - rect.left).max(0) as u32, height: (rect.bottom - rect.top).max(0) as u32 }
 }
 
-fn query_scale_factor(hwnd: HWND) -> ScaleFactor {
-    // SAFETY: `hwnd` is a valid window handle.
-    let dpi = unsafe { GetDpiForWindow(hwnd) };
-    if dpi == 0 {
-        ScaleFactor(1.0)
-    } else {
-        ScaleFactor(dpi as f32 / 96.0)
+fn dpi_to_scale(dpi: u32) -> ScaleFactor {
+    ScaleFactor(if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 })
+}
+
+fn resize_client(hwnd: HWND, scale: ScaleFactor, width: u32, height: u32) {
+    let scale_f = scale.as_f32();
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: (width as f32 * scale_f).round() as i32,
+        bottom: (height as f32 * scale_f).round() as i32,
+    };
+    // SAFETY: `hwnd` is live and `rect` is writable.
+    unsafe {
+        AdjustWindowRectExForDpi(&mut rect, WS_OVERLAPPEDWINDOW, 0, 0, (scale_f * 96.0).round() as u32);
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            0,
+            0,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE_DEFERRED,
+        );
     }
+}
+
+fn invalidate_and_flush(hwnd: HWND, in_callback: bool) {
+    // SAFETY: Request and flush repaint immediately so live resize does not starve WM_PAINT.
+    unsafe {
+        InvalidateRect(hwnd, null(), 0);
+        if !in_callback {
+            UpdateWindow(hwnd);
+        }
+    }
+}
+
+fn userdata_ptr(hwnd: HWND) -> *const WindowState {
+    // SAFETY: `GWLP_USERDATA` is either 0 or a live `*const WindowState` cleared in `Window::drop`.
+    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowState }
 }
 
 type CallbackInvoke = unsafe fn(*mut (), &WindowHandle, WindowEvent) -> ControlFlow;
 
 struct WindowState {
+    high_surrogate: Cell<Option<u16>>,
     handle: WindowHandle,
     callback: RefCell<Option<*mut ()>>,
     callback_invoke: Cell<Option<CallbackInvoke>>,
     in_callback: Cell<bool>,
-    pending: RefCell<VecDeque<WindowEvent>>,
+    pending: RefCell<VecDeque<PendingEvent>>,
     exited: Cell<bool>,
 }
 
@@ -237,9 +253,7 @@ impl WindowWaker {
     pub fn wake(&self) {
         if self.hwnd != 0 {
             // SAFETY: `PostMessageW` is thread-safe and ignores stale/destroyed HWNDs harmlessly.
-            unsafe {
-                PostMessageW(self.hwnd as HWND, WM_APP_WAKE, 0, 0);
-            }
+            unsafe { PostMessageW(self.hwnd as HWND, WM_APP_WAKE, 0, 0) };
         }
     }
 }
@@ -251,6 +265,8 @@ pub struct WindowHandle {
     scale: Cell<ScaleFactor>,
     cursor: Cell<CursorKind>,
     anim_timer_active: Cell<bool>,
+    accessible_name: RefCell<Option<String>>,
+    automation: uia::Automation,
 }
 
 impl WindowHandle {
@@ -268,39 +284,31 @@ impl WindowHandle {
 
     pub fn request_redraw(&self) {
         // SAFETY: `self.hwnd` is a valid window handle owned by this thread.
-        unsafe {
-            InvalidateRect(self.hwnd, null(), 0);
-        }
+        unsafe { InvalidateRect(self.hwnd, null(), 0) };
     }
 
     /// Requests closure through the `CloseRequested` event; return `ControlFlow::Exit` from the
     /// event handler to end the message loop.
     pub fn close(&self) {
         // SAFETY: `self.hwnd` is live for the lifetime of this handle.
-        unsafe {
-            PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
-        }
+        unsafe { PostMessageW(self.hwnd, WM_CLOSE, 0, 0) };
+    }
+
+    fn show(&self, cmd: i32) {
+        // SAFETY: `self.hwnd` is a live window owned by this thread.
+        unsafe { ShowWindow(self.hwnd, cmd) };
     }
 
     pub fn minimize(&self) {
-        // SAFETY: `self.hwnd` is a live window owned by this thread.
-        unsafe {
-            ShowWindow(self.hwnd, SW_MINIMIZE);
-        }
+        self.show(SW_MINIMIZE);
     }
 
     pub fn maximize(&self) {
-        // SAFETY: `self.hwnd` is a live window owned by this thread.
-        unsafe {
-            ShowWindow(self.hwnd, SW_MAXIMIZE);
-        }
+        self.show(SW_MAXIMIZE);
     }
 
     pub fn restore(&self) {
-        // SAFETY: `self.hwnd` is a live window owned by this thread.
-        unsafe {
-            ShowWindow(self.hwnd, SW_RESTORE);
-        }
+        self.show(SW_RESTORE);
     }
 
     pub fn toggle_maximize(&self) {
@@ -319,9 +327,7 @@ impl WindowHandle {
     pub fn set_title(&self, title: &str) {
         let wide = to_wide(title);
         // SAFETY: `self.hwnd` is live and `wide` is null-terminated UTF-16.
-        unsafe {
-            SetWindowTextW(self.hwnd, wide.as_ptr());
-        }
+        unsafe { SetWindowTextW(self.hwnd, wide.as_ptr()) };
     }
 
     /// Enters the system move loop for custom title bars; call from a pointer-down handler on the
@@ -347,37 +353,17 @@ impl WindowHandle {
 
     /// Opens an external URL in the system's registered handler.
     pub fn open_external_url(&self, url: &str) -> Result<(), PlatformError> {
-        shell_execute(self.hwnd, Some("open"), url, None, "ShellExecuteW")
+        shell_execute(self.hwnd, url, None, "ShellExecuteW")
     }
 
     /// Reveals `path` in the system file manager, selecting it when present.
     pub fn reveal_in_folder(&self, path: &str) -> Result<(), PlatformError> {
         let params = format!("/select,\"{}\"", path.replace('"', ""));
-        shell_execute(self.hwnd, Some("open"), "explorer.exe", Some(&params), "ShellExecuteW")
+        shell_execute(self.hwnd, "explorer.exe", Some(&params), "ShellExecuteW")
     }
 
     pub fn set_client_size(&self, logical_width: u32, logical_height: u32) {
-        let scale = self.scale.get().as_f32();
-        let dpi = (scale * 96.0).round() as u32;
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: (logical_width as f32 * scale).round() as i32,
-            bottom: (logical_height as f32 * scale).round() as i32,
-        };
-        // SAFETY: `self.hwnd` is live and `rect` is writable.
-        unsafe {
-            AdjustWindowRectExForDpi(&mut rect, WS_OVERLAPPEDWINDOW, 0, 0, dpi);
-            SetWindowPos(
-                self.hwnd,
-                null_mut(),
-                0,
-                0,
-                rect.right - rect.left,
-                rect.bottom - rect.top,
-                SWP_NOZORDER | SWP_NOACTIVATE | 0x0002,
-            );
-        }
+        resize_client(self.hwnd, self.scale.get(), logical_width, logical_height);
     }
 
     pub fn waker(&self) -> WindowWaker {
@@ -389,8 +375,7 @@ impl WindowHandle {
     }
 
     pub fn present_bgra_rect(&self, width: u32, height: u32, bgra: &[u8], dirty: (i32, i32, i32, i32)) {
-        let expected = (width as usize) * (height as usize) * 4;
-        if width == 0 || height == 0 || bgra.len() < expected {
+        if width == 0 || height == 0 || bgra.len() < (width as usize) * (height as usize) * 4 {
             return;
         }
         let bmi = BITMAPINFO {
@@ -410,54 +395,23 @@ impl WindowHandle {
             bmiColors: [unsafe { std::mem::zeroed() }],
         };
         let client = self.physical.get();
-        let dst_w = client.width.max(1) as i32;
-        let dst_h = client.height.max(1) as i32;
+        let (dst_w, dst_h) = (client.width.max(1) as i32, client.height.max(1) as i32);
         let (dx, dy, dw, dh) = dirty;
-        let same_size = dst_w == width as i32 && dst_h == height as i32;
-        // SAFETY: `self.hwnd` is live; `bgra` has `width * height * 4` bytes matching `bmi`.
+        let partial = dst_w == width as i32 && dst_h == height as i32 && dw > 0 && dh > 0 && (dw < dst_w || dh < dst_h);
+        let (x, y, w, h, sx, sy, sw, sh) = if partial {
+            let (x, y) = (dx.clamp(0, dst_w), dy.clamp(0, dst_h));
+            let (w, h) = (dw.min(dst_w - x), dh.min(dst_h - y));
+            // Win32 StretchDIBits measures ySrc from the bottom of the DIB even when biHeight < 0.
+            (x, y, w, h, x, height as i32 - (y + h), w, h)
+        } else {
+            (0, 0, dst_w, dst_h, 0, 0, width as i32, height as i32)
+        };
+        // SAFETY: `self.hwnd` is live, `bgra` covers the DIB described by `bmi`, and `w`/`h` are clipped to the client.
         unsafe {
             let hdc = GetDC(self.hwnd);
             if !hdc.is_null() {
-                if same_size && dw > 0 && dh > 0 && (dw < dst_w || dh < dst_h) {
-                    let x = dx.clamp(0, dst_w);
-                    let y = dy.clamp(0, dst_h);
-                    let w = dw.min(dst_w - x);
-                    let h = dh.min(dst_h - y);
-                    if w > 0 && h > 0 {
-                        // Win32 StretchDIBits measures ySrc from the bottom of the DIB even when biHeight < 0.
-                        let y_src = height as i32 - (y + h);
-                        StretchDIBits(
-                            hdc,
-                            x,
-                            y,
-                            w,
-                            h,
-                            x,
-                            y_src,
-                            w,
-                            h,
-                            bgra.as_ptr() as *const core::ffi::c_void,
-                            &bmi,
-                            DIB_RGB_COLORS,
-                            SRCCOPY,
-                        );
-                    }
-                } else {
-                    StretchDIBits(
-                        hdc,
-                        0,
-                        0,
-                        dst_w,
-                        dst_h,
-                        0,
-                        0,
-                        width as i32,
-                        height as i32,
-                        bgra.as_ptr() as *const core::ffi::c_void,
-                        &bmi,
-                        DIB_RGB_COLORS,
-                        SRCCOPY,
-                    );
+                if w > 0 && h > 0 {
+                    StretchDIBits(hdc, x, y, w, h, sx, sy, sw, sh, bgra.as_ptr().cast(), &bmi, DIB_RGB_COLORS, SRCCOPY);
                 }
                 ReleaseDC(self.hwnd, hdc);
             }
@@ -465,37 +419,42 @@ impl WindowHandle {
     }
 
     pub fn set_cursor(&self, cursor: CursorKind) {
-        if self.cursor.get() == cursor {
-            return;
+        if self.cursor.get() != cursor {
+            self.cursor.set(cursor);
+            self.apply_cursor_now(cursor);
         }
-        self.cursor.set(cursor);
-        self.apply_cursor_now(cursor);
     }
 
     pub fn set_animation_active(&self, active: bool) {
-        if self.anim_timer_active.get() == active {
-            return;
+        if self.anim_timer_active.get() != active {
+            self.anim_timer_active.set(active);
+            self.set_timer(ANIM_TIMER_ID, active.then_some(16));
         }
-        self.anim_timer_active.set(active);
-        // SAFETY: `self.hwnd` is live on this thread; timer ID 1 drives active animations only.
-        unsafe {
-            if active {
-                SetTimer(self.hwnd, ANIM_TIMER_ID, 16, None);
-            } else {
-                KillTimer(self.hwnd, ANIM_TIMER_ID);
-            }
+    }
+
+    pub fn caret_interval(&self) -> Option<std::time::Duration> {
+        // SAFETY: GetCaretBlinkTime takes no arguments and returns the system interval in milliseconds.
+        let ms = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetCaretBlinkTime() };
+        match ms {
+            u32::MAX => None,
+            0 => Some(std::time::Duration::from_millis(500)),
+            _ => Some(std::time::Duration::from_millis(ms.into())),
         }
     }
 
     pub fn schedule_wakeup(&self, delay_ms: Option<u32>) {
-        // SAFETY: `self.hwnd` is live on this thread; timer ID 2 is a one-shot wakeup for JS timers.
+        self.set_timer(JS_TIMER_ID, delay_ms.map(|ms| ms.max(1)));
+    }
+
+    fn set_timer(&self, id: usize, delay: Option<u32>) {
+        // SAFETY: `self.hwnd` is live on this thread; timer IDs 1 (animations) and 2 (one-shot JS wakeup).
         unsafe {
-            match delay_ms {
+            match delay {
                 Some(ms) => {
-                    SetTimer(self.hwnd, JS_TIMER_ID, ms.max(1), None);
+                    SetTimer(self.hwnd, id, ms, None);
                 }
                 None => {
-                    KillTimer(self.hwnd, JS_TIMER_ID);
+                    KillTimer(self.hwnd, id);
                 }
             }
         }
@@ -516,55 +475,61 @@ impl WindowHandle {
         }
     }
 
-    pub fn get_clipboard_text(&self) -> Option<String> {
-        // SAFETY: Opening and reading `CF_UNICODETEXT` from the Win32 clipboard.
+    fn with_clipboard<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        // SAFETY: `OpenClipboard` acquires the clipboard for this thread; `CloseClipboard` always
+        // pairs with the successful open before returning.
         unsafe {
             if OpenClipboard(self.hwnd) == 0 {
                 return None;
             }
-            let handle = GetClipboardData(CF_UNICODETEXT);
-            let result = if !handle.is_null() {
-                let ptr = GlobalLock(handle) as *const u16;
-                if !ptr.is_null() {
-                    let mut len = 0usize;
-                    while *ptr.add(len) != 0 {
-                        len += 1;
-                    }
-                    let slice = std::slice::from_raw_parts(ptr, len);
-                    let text = String::from_utf16_lossy(slice);
-                    GlobalUnlock(handle);
-                    Some(text)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+            let result = f();
             CloseClipboard();
-            result
+            Some(result)
         }
     }
 
-    pub fn set_clipboard_text(&self, text: &str) {
-        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-        let byte_len = wide.len() * 2;
-        // SAFETY: Writing null-terminated UTF-16 text into a `GMEM_MOVEABLE` block for Win32 clipboard.
-        unsafe {
-            if OpenClipboard(self.hwnd) == 0 {
-                return;
+    pub fn get_clipboard_text(&self) -> Option<String> {
+        self.with_clipboard(|| {
+            // SAFETY: The clipboard is open on this thread, and `CF_UNICODETEXT` data is global
+            // memory owned by the clipboard until the next `OpenClipboard`.
+            unsafe {
+                let handle = GetClipboardData(CF_UNICODETEXT);
+                if handle.is_null() {
+                    return None;
+                }
+                let ptr = GlobalLock(handle) as *const u16;
+                if ptr.is_null() {
+                    return None;
+                }
+                let mut len = 0usize;
+                while *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+                GlobalUnlock(handle);
+                Some(text)
             }
-            EmptyClipboard();
-            let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
-            if !hmem.is_null() {
-                let ptr = GlobalLock(hmem) as *mut u16;
-                if !ptr.is_null() {
-                    std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
-                    GlobalUnlock(hmem);
-                    SetClipboardData(CF_UNICODETEXT, hmem);
+        })?
+    }
+
+    pub fn set_clipboard_text(&self, text: &str) {
+        let wide = to_wide(text);
+        self.with_clipboard(|| {
+            // SAFETY: Writing null-terminated UTF-16 text into a `GMEM_MOVEABLE` block while the
+            // clipboard is open on this thread.
+            unsafe {
+                EmptyClipboard();
+                let hmem = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2);
+                if !hmem.is_null() {
+                    let ptr = GlobalLock(hmem) as *mut u16;
+                    if !ptr.is_null() {
+                        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+                        GlobalUnlock(hmem);
+                        SetClipboardData(CF_UNICODETEXT, hmem);
+                    }
                 }
             }
-            CloseClipboard();
-        }
+        });
     }
 }
 
@@ -572,44 +537,53 @@ pub struct Window {
     state: Box<WindowState>,
 }
 
+impl std::ops::Deref for Window {
+    type Target = WindowHandle;
+
+    fn deref(&self) -> &WindowHandle {
+        &self.state.handle
+    }
+}
+
+fn register_class(hinstance: HINSTANCE) -> Option<PlatformError> {
+    let mut register_err = None;
+    REGISTER_CLASS.call_once(|| {
+        // SAFETY: `IDC_ARROW` is a standard Win32 cursor resource.
+        let cursor = unsafe { LoadCursorW(null_mut(), IDC_ARROW) };
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: null_mut(),
+            hCursor: cursor,
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: CLASS_NAME.as_ptr(),
+            hIconSm: null_mut(),
+        };
+        // SAFETY: `wc` is fully initialized with valid static `CLASS_NAME`.
+        if unsafe { RegisterClassExW(&wc) } == 0 {
+            register_err = Some(last_error("RegisterClassExW"));
+        }
+    });
+    register_err
+}
+
 impl Window {
     pub fn create(config: WindowConfig) -> Result<Self, PlatformError> {
         // SAFETY: Setting Per-Monitor V2 DPI awareness before window creation; failing if already
         // set by manifest or prior call is harmless.
-        unsafe {
-            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        }
+        unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 
         // SAFETY: `null()` requests the handle of the current executable module.
         let hinstance = unsafe { GetModuleHandleW(null()) };
         if hinstance.is_null() {
             return Err(last_error("GetModuleHandleW"));
         }
-
-        let mut register_err: Option<PlatformError> = None;
-        REGISTER_CLASS.call_once(|| {
-            // SAFETY: `IDC_ARROW` is a standard Win32 cursor resource.
-            let cursor = unsafe { LoadCursorW(null_mut(), IDC_ARROW) };
-            let wc = WNDCLASSEXW {
-                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                style: CS_HREDRAW | CS_VREDRAW,
-                lpfnWndProc: Some(wnd_proc),
-                cbClsExtra: 0,
-                cbWndExtra: 0,
-                hInstance: hinstance,
-                hIcon: null_mut(),
-                hCursor: cursor,
-                hbrBackground: null_mut(),
-                lpszMenuName: null(),
-                lpszClassName: CLASS_NAME.as_ptr(),
-                hIconSm: null_mut(),
-            };
-            // SAFETY: `wc` is fully initialized with valid static `CLASS_NAME`.
-            if unsafe { RegisterClassExW(&wc) } == 0 {
-                register_err = Some(last_error("RegisterClassExW"));
-            }
-        });
-        if let Some(err) = register_err {
+        if let Some(err) = register_class(hinstance) {
             return Err(err);
         }
 
@@ -635,31 +609,15 @@ impl Window {
             return Err(last_error("CreateWindowExW"));
         }
 
-        let scale = query_scale_factor(hwnd);
-        let dpi = (scale.as_f32() * 96.0).round() as u32;
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: (config.width as f32 * scale.as_f32()).round() as i32,
-            bottom: (config.height as f32 * scale.as_f32()).round() as i32,
-        };
-        // SAFETY: `rect` is writable and `dpi` was queried from `hwnd`.
-        unsafe {
-            AdjustWindowRectExForDpi(&mut rect, WS_OVERLAPPEDWINDOW, 0, 0, dpi);
-            SetWindowPos(
-                hwnd,
-                null_mut(),
-                0,
-                0,
-                rect.right - rect.left,
-                rect.bottom - rect.top,
-                SWP_NOZORDER | SWP_NOACTIVATE | 0x0002,
-            );
-            ShowWindow(hwnd, if config.visible { SW_SHOW } else { SW_HIDE });
-        }
+        // SAFETY: `hwnd` is a live window handle.
+        let scale = dpi_to_scale(unsafe { GetDpiForWindow(hwnd) });
+        resize_client(hwnd, scale, config.width, config.height);
+        // SAFETY: `hwnd` is live on this thread.
+        unsafe { ShowWindow(hwnd, if config.visible { SW_SHOW } else { SW_HIDE }) };
 
         let physical = query_client_size(hwnd);
         let state = Box::new(WindowState {
+            high_surrogate: Cell::new(None),
             handle: WindowHandle {
                 hinstance,
                 hwnd,
@@ -667,6 +625,8 @@ impl Window {
                 scale: Cell::new(scale),
                 cursor: Cell::new(CursorKind::Default),
                 anim_timer_active: Cell::new(false),
+                accessible_name: RefCell::new(None),
+                automation: uia::Automation::new(hwnd),
             },
             callback: RefCell::new(None),
             callback_invoke: Cell::new(None),
@@ -675,86 +635,10 @@ impl Window {
             exited: Cell::new(false),
         });
 
-        let state_ptr = &*state as *const WindowState as isize;
         // SAFETY: `state` is heap-allocated via `Box`, stays pinned until `Window::drop`, and
         // `GWLP_USERDATA` is cleared before `DestroyWindow`.
-        unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr);
-        }
-
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, &*state as *const WindowState as isize) };
         Ok(Self { state })
-    }
-
-    pub fn raw_handle(&self) -> RawWindowHandle {
-        self.state.handle.raw_handle()
-    }
-
-    pub fn physical_size(&self) -> PhysicalSize {
-        self.state.handle.physical_size()
-    }
-
-    pub fn scale_factor(&self) -> ScaleFactor {
-        self.state.handle.scale_factor()
-    }
-
-    pub fn request_redraw(&self) {
-        self.state.handle.request_redraw();
-    }
-
-    pub fn waker(&self) -> WindowWaker {
-        self.state.handle.waker()
-    }
-
-    pub fn set_client_size(&self, logical_width: u32, logical_height: u32) {
-        self.state.handle.set_client_size(logical_width, logical_height);
-    }
-
-    pub fn close(&self) {
-        self.state.handle.close();
-    }
-
-    pub fn minimize(&self) {
-        self.state.handle.minimize();
-    }
-
-    pub fn maximize(&self) {
-        self.state.handle.maximize();
-    }
-
-    pub fn restore(&self) {
-        self.state.handle.restore();
-    }
-
-    pub fn toggle_maximize(&self) {
-        self.state.handle.toggle_maximize();
-    }
-
-    pub fn is_maximized(&self) -> bool {
-        self.state.handle.is_maximized()
-    }
-
-    pub fn set_title(&self, title: &str) {
-        self.state.handle.set_title(title);
-    }
-
-    pub fn start_drag(&self) {
-        self.state.handle.start_drag();
-    }
-
-    pub fn open_file_dialog(&self, title: &str) -> Option<String> {
-        self.state.handle.open_file_dialog(title)
-    }
-
-    pub fn save_file_dialog(&self, title: &str, default_name: &str) -> Option<String> {
-        self.state.handle.save_file_dialog(title, default_name)
-    }
-
-    pub fn open_external_url(&self, url: &str) -> Result<(), PlatformError> {
-        self.state.handle.open_external_url(url)
-    }
-
-    pub fn reveal_in_folder(&self, path: &str) -> Result<(), PlatformError> {
-        self.state.handle.reveal_in_folder(path)
     }
 
     pub fn run<F>(mut self, mut handler: F)
@@ -821,6 +705,8 @@ impl Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
+        self.state.handle.clear_accessible_name();
+        self.state.handle.automation.disconnect();
         // SAFETY: Detach `GWLP_USERDATA` before destroying the window so `wnd_proc` never
         // dereferences `state` during teardown.
         unsafe {
@@ -830,16 +716,21 @@ impl Drop for Window {
     }
 }
 
+enum PendingEvent {
+    Window(WindowEvent),
+    Automation(usize),
+}
+
 fn dispatch_event(state: &WindowState, event: WindowEvent) -> ControlFlow {
+    dispatch_pending(state, PendingEvent::Window(event))
+}
+
+fn dispatch_pending(state: &WindowState, event: PendingEvent) -> ControlFlow {
     state.pending.borrow_mut().push_back(event);
     if state.in_callback.get() {
         return ControlFlow::Continue;
     }
-    let Some(data) = *state.callback.borrow() else {
-        state.pending.borrow_mut().clear();
-        return ControlFlow::Continue;
-    };
-    let Some(invoke) = state.callback_invoke.get() else {
+    let (Some(data), Some(invoke)) = (*state.callback.borrow(), state.callback_invoke.get()) else {
         state.pending.borrow_mut().clear();
         return ControlFlow::Continue;
     };
@@ -847,8 +738,13 @@ fn dispatch_event(state: &WindowState, event: WindowEvent) -> ControlFlow {
     let mut last_flow = ControlFlow::Continue;
     loop {
         let next = state.pending.borrow_mut().pop_front();
-        let Some(ev) = next else {
-            break;
+        let ev = match next {
+            None => break,
+            Some(PendingEvent::Window(event)) => event,
+            Some(PendingEvent::Automation(token)) => {
+                let Some(event) = state.handle.automation.take_action(token) else { continue };
+                event
+            }
         };
         // SAFETY: `data` and `invoke` were installed by `Window::with_callback` on this thread
         // and `in_callback` prevents reentrant `&mut` aliasing.
@@ -866,9 +762,40 @@ fn dispatch_event(state: &WindowState, event: WindowEvent) -> ControlFlow {
 }
 
 fn pointer_coords(lparam: LPARAM, scale: ScaleFactor) -> (f32, f32) {
-    let x = (lparam & 0xFFFF) as i16 as f32 / scale.as_f32().max(0.01);
-    let y = ((lparam >> 16) & 0xFFFF) as i16 as f32 / scale.as_f32().max(0.01);
-    (x, y)
+    let s = scale.as_f32().max(0.01);
+    ((lparam & 0xFFFF) as i16 as f32 / s, ((lparam >> 16) & 0xFFFF) as i16 as f32 / s)
+}
+
+fn translate_key(wparam: u32, ctrl: bool, shift: bool) -> Option<Key> {
+    if ctrl {
+        return match wparam {
+            0x41 => Some(Key::SelectAll),
+            0x43 => Some(Key::Copy),
+            0x58 => Some(Key::Cut),
+            0x56 => Some(Key::Paste),
+            0x5A if shift => Some(Key::Redo),
+            0x5A => Some(Key::Undo),
+            0x59 => Some(Key::Redo),
+            _ => None,
+        };
+    }
+    match wparam as u16 {
+        VK_BACK => Some(Key::Backspace),
+        VK_DELETE => Some(Key::Delete),
+        VK_RETURN if shift => Some(Key::InsertNewline),
+        VK_RETURN => Some(Key::Enter),
+        VK_LEFT => Some(Key::Left),
+        VK_RIGHT => Some(Key::Right),
+        VK_UP => Some(Key::Up),
+        VK_DOWN => Some(Key::Down),
+        VK_HOME => Some(Key::Home),
+        VK_END => Some(Key::End),
+        VK_ESCAPE => Some(Key::Escape),
+        VK_TAB if shift => Some(Key::ShiftTab),
+        VK_TAB => Some(Key::Tab),
+        VK_SPACE => Some(Key::Space),
+        _ => None,
+    }
 }
 
 fn read_ime_string(hwnd: HWND, index: u32) -> Option<String> {
@@ -879,52 +806,77 @@ fn read_ime_string(hwnd: HWND, index: u32) -> Option<String> {
     }
     // SAFETY: Querying composition string byte length with null buffer.
     let byte_len = unsafe { ImmGetCompositionStringW(himc, index, null_mut(), 0) };
-    let result = if byte_len > 0 {
-        let u16_len = (byte_len as usize) / 2;
-        let mut buf = vec![0u16; u16_len];
+    let mut result = (byte_len == 0).then(String::new);
+    if byte_len > 0 && byte_len % 2 == 0 {
+        let mut buf = vec![0u16; (byte_len as usize) / 2];
         // SAFETY: `buf` has `byte_len` bytes of writable space.
-        let written = unsafe {
-            ImmGetCompositionStringW(himc, index, buf.as_mut_ptr() as *mut core::ffi::c_void, byte_len as u32)
-        };
-        if written > 0 {
-            Some(String::from_utf16_lossy(&buf[..(written as usize) / 2]))
-        } else {
-            None
+        let written = unsafe { ImmGetCompositionStringW(himc, index, buf.as_mut_ptr().cast(), byte_len as u32) };
+        if (0..=byte_len).contains(&written) && written % 2 == 0 {
+            result = Some(String::from_utf16_lossy(&buf[..(written as usize) / 2]));
         }
-    } else {
-        None
-    };
+    }
     // SAFETY: Releasing the HIMC acquired from `ImmGetContext`.
     unsafe { ImmReleaseContext(hwnd, himc) };
     result
 }
 
+fn def_window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // SAFETY: Forwarding unhandled or default-processed messages to `DefWindowProcW`.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn key_pressed(vk: u16) -> bool {
+    // SAFETY: `GetKeyState` queries current thread's virtual key state.
+    (unsafe { GetKeyState(vk as i32) } as u16 & 0x8000) != 0
+}
+
+fn mouse_button(msg: u32) -> Option<(PointerButton, ButtonState)> {
+    Some(match msg {
+        WM_LBUTTONDOWN => (PointerButton::Primary, ButtonState::Pressed),
+        WM_LBUTTONUP => (PointerButton::Primary, ButtonState::Released),
+        WM_RBUTTONDOWN => (PointerButton::Secondary, ButtonState::Pressed),
+        WM_RBUTTONUP => (PointerButton::Secondary, ButtonState::Released),
+        WM_MBUTTONDOWN => (PointerButton::Middle, ButtonState::Pressed),
+        WM_MBUTTONUP => (PointerButton::Middle, ButtonState::Released),
+        _ => return None,
+    })
+}
+
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    // SAFETY: `GWLP_USERDATA` is either 0 or a live `*const WindowState` cleared in `Window::drop`.
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WindowState;
+    let ptr = userdata_ptr(hwnd);
     if ptr.is_null() {
-        // SAFETY: Forwarding unhandled messages to `DefWindowProcW`.
-        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        return def_window_proc(hwnd, msg, wparam, lparam);
     }
     // SAFETY: `ptr` is non-null and valid on the window's owning thread.
     let state = unsafe { &*ptr };
 
     match msg {
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_GETOBJECT
+            if lparam as i32 == windows_sys::Win32::UI::Accessibility::UiaRootObjectId =>
+        {
+            let automation = &state.handle.automation;
+            if automation.activate() {
+                dispatch_event(state, WindowEvent::AccessibilityRequested);
+            }
+            automation.respond(wparam, lparam)
+        }
+        uia::ACTION_MESSAGE => {
+            dispatch_pending(state, PendingEvent::Automation(wparam));
+            0
+        }
         WM_ERASEBKGND => 1,
         WM_APP_WAKE => {
             dispatch_event(state, WindowEvent::TimerTick);
             0
         }
-        WM_TIMER => {
-            if wparam == ANIM_TIMER_ID {
-                state.handle.request_redraw();
-            } else if wparam == JS_TIMER_ID {
-                // SAFETY: Cancel one-shot JS wakeup timer before dispatching so idle windows have 0 wakeups.
-                unsafe {
-                    KillTimer(hwnd, JS_TIMER_ID);
-                }
-                dispatch_event(state, WindowEvent::TimerTick);
-            }
+        WM_TIMER if wparam == ANIM_TIMER_ID => {
+            state.handle.request_redraw();
+            0
+        }
+        WM_TIMER if wparam == JS_TIMER_ID => {
+            // SAFETY: Cancel one-shot JS wakeup timer before dispatching so idle windows have 0 wakeups.
+            unsafe { KillTimer(hwnd, JS_TIMER_ID) };
+            dispatch_event(state, WindowEvent::TimerTick);
             0
         }
         WM_PAINT => {
@@ -942,18 +894,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let scale = state.handle.scale.get();
             state.handle.physical.set(physical);
             dispatch_event(state, WindowEvent::Resized { physical, scale });
-            // SAFETY: Request and flush repaint immediately so live resize does not starve WM_PAINT.
-            unsafe {
-                InvalidateRect(hwnd, null(), 0);
-                if !state.in_callback.get() {
-                    UpdateWindow(hwnd);
-                }
-            }
+            invalidate_and_flush(hwnd, state.in_callback.get());
             0
         }
         WM_DPICHANGED => {
-            let dpi = ((wparam >> 16) & 0xFFFF) as u32;
-            let scale = ScaleFactor(if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 });
+            let scale = dpi_to_scale(((wparam >> 16) & 0xFFFF) as u32);
             state.handle.scale.set(scale);
             // SAFETY: Win32 guarantees `lparam` points to a valid suggested `RECT` for `WM_DPICHANGED`.
             let suggested = unsafe { &*(lparam as *const RECT) };
@@ -972,30 +917,37 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let physical = query_client_size(hwnd);
             state.handle.physical.set(physical);
             dispatch_event(state, WindowEvent::ScaleFactorChanged { physical, scale });
-            // SAFETY: Request and flush repaint at the new DPI scale.
-            unsafe {
-                InvalidateRect(hwnd, null(), 0);
-                if !state.in_callback.get() {
-                    UpdateWindow(hwnd);
-                }
-            }
+            invalidate_and_flush(hwnd, state.in_callback.get());
             0
         }
+        WM_MOUSELEAVE => {
+            dispatch_event(state, WindowEvent::PointerLeft);
+            0
+        }
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_SETFOCUS => {
+            dispatch_event(state, WindowEvent::FocusGained);
+            def_window_proc(hwnd, msg, wparam, lparam)
+        }
+        WM_KILLFOCUS => {
+            state.high_surrogate.set(None);
+            dispatch_event(state, WindowEvent::FocusLost);
+            def_window_proc(hwnd, msg, wparam, lparam)
+        }
         WM_MOUSEMOVE => {
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            // SAFETY: live window and initialized tracking request.
+            unsafe { TrackMouseEvent(&mut track) };
             let (x, y) = pointer_coords(lparam, state.handle.scale.get());
             dispatch_event(state, WindowEvent::PointerMoved { x, y });
             0
         }
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP => {
-            let (button, btn_state) = match msg {
-                WM_LBUTTONDOWN => (PointerButton::Primary, ButtonState::Pressed),
-                WM_LBUTTONUP => (PointerButton::Primary, ButtonState::Released),
-                WM_RBUTTONDOWN => (PointerButton::Secondary, ButtonState::Pressed),
-                WM_RBUTTONUP => (PointerButton::Secondary, ButtonState::Released),
-                WM_MBUTTONDOWN => (PointerButton::Middle, ButtonState::Pressed),
-                WM_MBUTTONUP => (PointerButton::Middle, ButtonState::Released),
-                _ => unreachable!(),
-            };
+            let (button, btn_state) = mouse_button(msg).unwrap();
             let (x, y) = pointer_coords(lparam, state.handle.scale.get());
             // SAFETY: `hwnd` is live; capture keeps drag moves and release delivered outside the client area.
             unsafe {
@@ -1010,15 +962,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_CAPTURECHANGED => {
             if lparam as HWND != hwnd {
-                dispatch_event(
-                    state,
-                    WindowEvent::PointerButton {
-                        button: PointerButton::Primary,
-                        state: ButtonState::Released,
-                        x: 0.0,
-                        y: 0.0,
-                    },
-                );
+                let event = WindowEvent::PointerButton {
+                    button: PointerButton::Primary,
+                    state: ButtonState::Released,
+                    x: 0.0,
+                    y: 0.0,
+                };
+                dispatch_event(state, event);
             }
             0
         }
@@ -1027,8 +977,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             // SAFETY: `hwnd` is live and `pt` is writable.
             unsafe { ScreenToClient(hwnd, &mut pt) };
             let scale = state.handle.scale.get().as_f32().max(0.01);
-            let raw_delta = ((wparam >> 16) & 0xFFFF) as i16 as f32;
-            let delta_y = -(raw_delta / 120.0) * 36.0;
+            let delta_y = -((((wparam >> 16) & 0xFFFF) as i16 as f32) / 120.0) * 36.0;
             dispatch_event(
                 state,
                 WindowEvent::PointerWheel { x: pt.x as f32 / scale, y: pt.y as f32 / scale, delta_y },
@@ -1040,88 +989,36 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 state.handle.apply_cursor_now(state.handle.cursor.get());
                 return 1;
             }
-            // SAFETY: Non-client hit-test areas fall back to default resize cursors.
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            def_window_proc(hwnd, msg, wparam, lparam)
         }
         WM_KEYDOWN => {
-            // SAFETY: `GetKeyState` queries current thread's virtual key state.
-            let ctrl = (unsafe { GetKeyState(VK_CONTROL as i32) } as u16 & 0x8000) != 0;
-            // SAFETY: `GetKeyState` queries current thread's virtual key state.
-            let shift = (unsafe { GetKeyState(VK_SHIFT as i32) } as u16 & 0x8000) != 0;
-            let key = if ctrl {
-                match wparam as u32 {
-                    0x41 => Some(Key::SelectAll),
-                    0x43 => Some(Key::Copy),
-                    0x58 => Some(Key::Cut),
-                    0x56 => Some(Key::Paste),
-                    0x5A if shift => Some(Key::Redo),
-                    0x5A => Some(Key::Undo),
-                    0x59 => Some(Key::Redo),
-                    _ => None,
-                }
-            } else {
-                match wparam as u16 {
-                    VK_BACK => Some(Key::Backspace),
-                    VK_DELETE => Some(Key::Delete),
-                    VK_RETURN if shift => Some(Key::InsertNewline),
-                    VK_RETURN => Some(Key::Enter),
-                    VK_LEFT => Some(Key::Left),
-                    VK_RIGHT => Some(Key::Right),
-                    VK_UP => Some(Key::Up),
-                    VK_DOWN => Some(Key::Down),
-                    VK_HOME => Some(Key::Home),
-                    VK_END => Some(Key::End),
-                    VK_ESCAPE => Some(Key::Escape),
-                    VK_TAB if shift => Some(Key::ShiftTab),
-                    VK_TAB => Some(Key::Tab),
-                    _ => None,
-                }
-            };
-            if let Some(k) = key {
+            if let Some(k) = translate_key(wparam as u32, key_pressed(VK_CONTROL), key_pressed(VK_SHIFT)) {
                 dispatch_event(state, WindowEvent::KeyDown(k));
                 return 0;
             }
-            // SAFETY: Forwarding unhandled key messages to `DefWindowProcW`.
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            def_window_proc(hwnd, msg, wparam, lparam)
         }
-        WM_CHAR => {
-            let code = wparam as u32;
-            if code >= 0x20 && code != 0x7F {
-                if let Some(ch) = char::from_u32(code) {
-                    dispatch_event(state, WindowEvent::TextInput(ch.to_string()));
-                }
+        WM_CHAR | WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION => {
+            if ime::handle(
+                &state.high_surrogate,
+                msg,
+                wparam as u32,
+                lparam as u32,
+                |index| read_ime_string(hwnd, index),
+                |event| {
+                    dispatch_event(state, event);
+                },
+            ) {
+                0
+            } else {
+                def_window_proc(hwnd, msg, wparam, lparam)
             }
-            0
-        }
-        WM_IME_COMPOSITION => {
-            let flags = lparam as u32;
-            if (flags & GCS_RESULTSTR) != 0 {
-                if let Some(text) = read_ime_string(hwnd, GCS_RESULTSTR) {
-                    dispatch_event(state, WindowEvent::ImeComposition { text, committed: true });
-                }
-                return 0;
-            }
-            if (flags & GCS_COMPSTR) != 0 {
-                let text = read_ime_string(hwnd, GCS_COMPSTR).unwrap_or_default();
-                dispatch_event(state, WindowEvent::ImeComposition { text, committed: false });
-                return 0;
-            }
-            // SAFETY: Forwarding other IME composition flags to `DefWindowProcW`.
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-        }
-        WM_IME_ENDCOMPOSITION => {
-            dispatch_event(state, WindowEvent::ImeComposition { text: String::new(), committed: false });
-            // SAFETY: Forwarding `WM_IME_ENDCOMPOSITION` to `DefWindowProcW`.
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_CLOSE => {
             dispatch_event(state, WindowEvent::CloseRequested);
             0
         }
-        _ => {
-            // SAFETY: Forwarding unhandled messages to `DefWindowProcW`.
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-        }
+        _ => def_window_proc(hwnd, msg, wparam, lparam),
     }
 }
 
@@ -1136,7 +1033,6 @@ mod host_tests {
         let mut window =
             Window::create(WindowConfig { title: "apus-software-test".into(), width: 240, height: 180, visible: true })
                 .expect("create Win32 window");
-
         let redraws = Cell::new(0u32);
         let timer_ticks = Cell::new(0u32);
         let mut handle_event = |wh: &WindowHandle, ev: WindowEvent| -> ControlFlow {
@@ -1149,9 +1045,7 @@ mod host_tests {
                     }
                     redraws.set(redraws.get() + 1);
                 }
-                WindowEvent::TimerTick => {
-                    timer_ticks.set(timer_ticks.get() + 1);
-                }
+                WindowEvent::TimerTick => timer_ticks.set(timer_ticks.get() + 1),
                 WindowEvent::CloseRequested => return ControlFlow::Exit,
                 _ => {}
             }
@@ -1161,13 +1055,11 @@ mod host_tests {
         window.request_redraw();
         window.pump_pending(&mut handle_event);
         assert!(redraws.get() >= 1);
-
         let after_initial = redraws.get();
-        window.state.handle.schedule_wakeup(Some(15));
+        window.schedule_wakeup(Some(15));
         std::thread::sleep(Duration::from_millis(40));
         window.pump_pending(&mut handle_event);
         assert!(timer_ticks.get() >= 1, "expected TimerTick from schedule_wakeup");
-
         let after_wakeup = redraws.get();
         std::thread::sleep(Duration::from_millis(80));
         window.pump_pending(&mut handle_event);
@@ -1177,9 +1069,24 @@ mod host_tests {
 
     #[test]
     fn system_theme_is_dark_reads_registry_without_panic() {
-        let first = system_theme_is_dark();
-        let second = system_theme_is_dark();
-        assert_eq!(first, second);
+        assert_eq!(system_theme_is_dark(), system_theme_is_dark());
+    }
+
+    #[test]
+    fn translate_key_maps_space_only_without_ctrl() {
+        for (vk, ctrl, shift, expected) in [
+            (VK_SPACE as u32, false, false, Some(Key::Space)),
+            (VK_SPACE as u32, false, true, Some(Key::Space)),
+            (VK_SPACE as u32, true, false, None),
+            (VK_RETURN as u32, false, true, Some(Key::InsertNewline)),
+            (VK_TAB as u32, false, true, Some(Key::ShiftTab)),
+            (VK_TAB as u32, false, false, Some(Key::Tab)),
+            (0x41, true, false, Some(Key::SelectAll)),
+            (0x5A, true, false, Some(Key::Undo)),
+            (0x5A, true, true, Some(Key::Redo)),
+        ] {
+            assert_eq!(translate_key(vk, ctrl, shift), expected);
+        }
     }
 
     #[test]
@@ -1187,42 +1094,43 @@ mod host_tests {
         let mut window =
             Window::create(WindowConfig { title: "apus-controls-test".into(), width: 200, height: 150, visible: true })
                 .expect("create Win32 window");
-        let handle = &window.state.handle;
+        {
+            let handle = &window.state.handle;
+            handle.set_title("apus-controls-renamed");
+            let mut title_buf = [0u16; 64];
+            // SAFETY: `handle.hwnd` is live and `title_buf` is writable for its full length.
+            let title_len = unsafe { GetWindowTextW(handle.hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
+            assert_eq!(String::from_utf16_lossy(&title_buf[..title_len as usize]), "apus-controls-renamed");
 
-        handle.set_title("apus-controls-renamed");
-        let mut title_buf = [0u16; 64];
-        // SAFETY: `handle.hwnd` is live and `title_buf` is writable for its full length.
-        let title_len = unsafe { GetWindowTextW(handle.hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
-        assert_eq!(String::from_utf16_lossy(&title_buf[..title_len as usize]), "apus-controls-renamed");
-
-        assert!(!handle.is_maximized());
-        handle.maximize();
-        assert!(handle.is_maximized());
-        handle.toggle_maximize();
-        assert!(!handle.is_maximized());
-        handle.toggle_maximize();
-        assert!(handle.is_maximized());
-        handle.restore();
-        assert!(!handle.is_maximized());
-
-        handle.minimize();
-        // SAFETY: `handle.hwnd` is live.
-        assert!(unsafe { IsIconic(handle.hwnd) } != 0);
-        handle.restore();
-        // SAFETY: `handle.hwnd` is live.
-        assert!(unsafe { IsIconic(handle.hwnd) } == 0);
-
+            assert!(!handle.is_maximized());
+            handle.toggle_maximize();
+            assert!(handle.is_maximized());
+            handle.toggle_maximize();
+            assert!(!handle.is_maximized());
+            handle.maximize();
+            handle.restore();
+            assert!(!handle.is_maximized());
+            handle.minimize();
+            // SAFETY: `handle.hwnd` is live.
+            assert!(unsafe { IsIconic(handle.hwnd) } != 0);
+            handle.restore();
+            // SAFETY: `handle.hwnd` is live.
+            assert!(unsafe { IsIconic(handle.hwnd) } == 0);
+        }
         let closed = Cell::new(false);
-        let mut handler = |_wh: &WindowHandle, ev: WindowEvent| -> ControlFlow {
-            if let WindowEvent::CloseRequested = ev {
+        let mut handler = |_: &WindowHandle, ev: WindowEvent| -> ControlFlow {
+            if ev == WindowEvent::CloseRequested {
                 closed.set(true);
                 return ControlFlow::Exit;
             }
             ControlFlow::Continue
         };
+        let waker = window.waker();
         window.request_redraw();
         window.pump_pending(&mut handler);
-        window.state.handle.close();
+        waker.wake();
+        window.pump_pending(&mut handler);
+        window.close();
         window.pump_pending(&mut handler);
         assert!(closed.get());
     }

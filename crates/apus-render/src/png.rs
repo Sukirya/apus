@@ -30,11 +30,7 @@ impl Crc32 {
     }
 
     pub fn update(&mut self, data: &[u8]) {
-        let mut s = self.state;
-        for &b in data {
-            s = CRC32_TABLE[((s ^ b as u32) & 0xFF) as usize] ^ (s >> 8);
-        }
-        self.state = s;
+        self.state = data.iter().fold(self.state, |s, &b| CRC32_TABLE[((s ^ b as u32) & 0xFF) as usize] ^ (s >> 8));
     }
 
     pub fn finish(self) -> u32 {
@@ -76,7 +72,7 @@ fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
 /// Encodes an RGBA8 or BGRA8 framebuffer as a PNG file (color type 6, 8-bit, no interlace).
 pub fn encode_png(fb: &Framebuffer) -> Vec<u8> {
     let mut out = Vec::with_capacity(fb.pixels.len() + fb.height as usize + 128);
-    out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
     let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&fb.width.to_be_bytes());
     ihdr.extend_from_slice(&fb.height.to_be_bytes());
@@ -88,29 +84,26 @@ pub fn encode_png(fb: &Framebuffer) -> Vec<u8> {
     for y in 0..fb.height as usize {
         raw.push(0);
         let row = &fb.pixels[y * row_len..(y + 1) * row_len];
-        match fb.format {
-            PixelFormat::Rgba => raw.extend_from_slice(row),
-            PixelFormat::Bgra => {
-                for px in row.as_chunks::<4>().0 {
-                    raw.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
-                }
+        if fb.format == PixelFormat::Rgba {
+            raw.extend_from_slice(row);
+        } else {
+            for px in row.as_chunks::<4>().0 {
+                raw.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
             }
         }
     }
     let mut zlib = Vec::with_capacity(raw.len() + raw.len() / 65535 * 5 + 16);
     zlib.extend_from_slice(&[0x78, 0x01]);
-    let mut offset = 0;
-    loop {
-        let len = (raw.len() - offset).min(65535);
-        let final_block = offset + len == raw.len();
-        zlib.push(u8::from(final_block));
-        zlib.extend_from_slice(&(len as u16).to_le_bytes());
-        zlib.extend_from_slice(&(!(len as u16)).to_le_bytes());
-        zlib.extend_from_slice(&raw[offset..offset + len]);
-        offset += len;
-        if final_block {
-            break;
-        }
+    let mut blocks = raw.chunks(65535).peekable();
+    if blocks.peek().is_none() {
+        zlib.extend_from_slice(&[1, 0, 0, 0xFF, 0xFF]);
+    }
+    while let Some(block) = blocks.next() {
+        let len = block.len() as u16;
+        zlib.push(u8::from(blocks.peek().is_none()));
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(block);
     }
     zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
     write_chunk(&mut out, b"IDAT", &zlib);
@@ -122,12 +115,8 @@ pub fn decode_png(data: &[u8]) -> Option<DecodedImage> {
     if data.len() < 33 || &data[..8] != b"\x89PNG\r\n\x1a\n" {
         return None;
     }
-    let mut pos = 8;
-    let (mut width, mut height, mut color_type) = (0u32, 0u32, 0u8);
-    let mut idat = Vec::new();
-    let mut palette: Vec<[u8; 3]> = Vec::new();
-    let mut trns: Vec<u8> = Vec::new();
-
+    let (mut pos, mut width, mut height, mut color_type) = (8, 0u32, 0u32, 0u8);
+    let (mut idat, mut palette, mut trns) = (Vec::new(), Vec::new(), Vec::new());
     while pos + 12 <= data.len() {
         let len = u32::from_be_bytes(data[pos..pos + 4].try_into().ok()?) as usize;
         let kind = &data[pos + 4..pos + 8];
@@ -141,17 +130,12 @@ pub fn decode_png(data: &[u8]) -> Option<DecodedImage> {
             b"IHDR" if chunk.len() >= 13 => {
                 width = u32::from_be_bytes(chunk[0..4].try_into().ok()?);
                 height = u32::from_be_bytes(chunk[4..8].try_into().ok()?);
-                let bit_depth = chunk[8];
                 color_type = chunk[9];
-                if bit_depth != 8 || chunk[10] != 0 || chunk[11] != 0 || chunk[12] != 0 {
+                if chunk[8] != 8 || chunk[10..13].iter().any(|&b| b != 0) {
                     return None;
                 }
             }
-            b"PLTE" => {
-                for rgb in chunk.as_chunks::<3>().0 {
-                    palette.push([rgb[0], rgb[1], rgb[2]]);
-                }
-            }
+            b"PLTE" => palette.extend(chunk.as_chunks::<3>().0.iter().copied()),
             b"tRNS" => trns.extend_from_slice(chunk),
             b"IDAT" => idat.extend_from_slice(chunk),
             b"IEND" => break,
@@ -174,63 +158,63 @@ pub fn decode_png(data: &[u8]) -> Option<DecodedImage> {
     if raw.len() < (height as usize).checked_mul(stride + 1)? {
         return None;
     }
-    let mut prev = vec![0u8; stride];
-    let mut cur = vec![0u8; stride];
+    let (mut prev, mut cur) = (vec![0u8; stride], vec![0u8; stride]);
     let mut pixels = vec![0u8; (width as usize) * (height as usize) * 4];
-
     for y in 0..height as usize {
         let row = &raw[y * (stride + 1)..(y + 1) * (stride + 1)];
-        let filter = row[0];
-        let src = &row[1..];
-        for i in 0..stride {
-            let a = if i >= bpp { cur[i - bpp] } else { 0 };
-            let b = prev[i];
-            let c = if i >= bpp { prev[i - bpp] } else { 0 };
-            cur[i] = match filter {
-                0 => src[i],
-                1 => src[i].wrapping_add(a),
-                2 => src[i].wrapping_add(b),
-                3 => src[i].wrapping_add(((a as u16 + b as u16) / 2) as u8),
-                4 => src[i].wrapping_add(paeth(a, b, c)),
-                _ => return None,
-            };
-        }
-        let dst_row = &mut pixels[y * (width as usize) * 4..(y + 1) * (width as usize) * 4];
-        if color_type == 6 {
-            dst_row.copy_from_slice(&cur);
-        } else {
-            let dst = dst_row.as_chunks_mut::<4>().0;
-            match color_type {
-                2 => {
-                    for (d, s) in dst.iter_mut().zip(cur.as_chunks::<3>().0) {
-                        *d = [s[0], s[1], s[2], 255];
-                    }
-                }
-                0 => {
-                    for (d, &g) in dst.iter_mut().zip(&cur) {
-                        *d = [g, g, g, 255];
-                    }
-                }
-                4 => {
-                    for (d, s) in dst.iter_mut().zip(cur.as_chunks::<2>().0) {
-                        *d = [s[0], s[0], s[0], s[1]];
-                    }
-                }
-                3 => {
-                    for (d, &idx) in dst.iter_mut().zip(&cur) {
-                        let idx = idx as usize;
-                        let rgb = palette.get(idx).copied().unwrap_or([0, 0, 0]);
-                        let a = trns.get(idx).copied().unwrap_or(255);
-                        *d = [rgb[0], rgb[1], rgb[2], a];
-                    }
-                }
-                _ => return None,
-            }
-        }
+        unfilter(row[0], &row[1..], &mut cur, &prev, bpp)?;
+        let dst = y * (width as usize) * 4;
+        expand_row(color_type, &cur, &palette, &trns, &mut pixels[dst..dst + (width as usize) * 4]);
         std::mem::swap(&mut prev, &mut cur);
     }
-
     Some(DecodedImage { width, height, pixels: Arc::from(pixels) })
+}
+
+fn unfilter(filter: u8, src: &[u8], cur: &mut [u8], prev: &[u8], bpp: usize) -> Option<()> {
+    for i in 0..cur.len() {
+        let (a, c) = if i >= bpp { (cur[i - bpp], prev[i - bpp]) } else { (0, 0) };
+        let b = prev[i];
+        cur[i] = src[i].wrapping_add(match filter {
+            0 => 0,
+            1 => a,
+            2 => b,
+            3 => ((a as u16 + b as u16) / 2) as u8,
+            4 => paeth(a, b, c),
+            _ => return None,
+        });
+    }
+    Some(())
+}
+
+fn expand_row(color_type: u8, cur: &[u8], palette: &[[u8; 3]], trns: &[u8], dst_row: &mut [u8]) {
+    if color_type == 6 {
+        dst_row.copy_from_slice(cur);
+        return;
+    }
+    let dst = dst_row.as_chunks_mut::<4>().0;
+    match color_type {
+        2 => {
+            for (d, s) in dst.iter_mut().zip(cur.as_chunks::<3>().0) {
+                *d = [s[0], s[1], s[2], 255];
+            }
+        }
+        0 => {
+            for (d, &g) in dst.iter_mut().zip(cur) {
+                *d = [g, g, g, 255];
+            }
+        }
+        4 => {
+            for (d, s) in dst.iter_mut().zip(cur.as_chunks::<2>().0) {
+                *d = [s[0], s[0], s[0], s[1]];
+            }
+        }
+        _ => {
+            for (d, &idx) in dst.iter_mut().zip(cur) {
+                let rgb = palette.get(idx as usize).copied().unwrap_or([0, 0, 0]);
+                *d = [rgb[0], rgb[1], rgb[2], trns.get(idx as usize).copied().unwrap_or(255)];
+            }
+        }
+    }
 }
 
 fn paeth(a: u8, b: u8, c: u8) -> u8 {
@@ -348,22 +332,18 @@ const DIST_EXTRA: [u32; 30] =
     [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
 
 fn fixed_tables() -> Option<(HuffTable, HuffTable)> {
-    let mut ll = [0u8; 288];
-    ll[..144].fill(8);
+    let mut ll = [8u8; 288];
     ll[144..256].fill(9);
     ll[256..280].fill(7);
-    ll[280..288].fill(8);
     Some((HuffTable::from_lengths(&ll)?, HuffTable::from_lengths(&[5u8; 32])?))
 }
 
 fn dynamic_tables(r: &mut BitReader<'_>) -> Option<(HuffTable, HuffTable)> {
-    let hlit = r.read(5)? as usize + 257;
-    let hdist = r.read(5)? as usize + 1;
-    let hclen = r.read(4)? as usize + 4;
+    let (hlit, hdist, hclen) = (r.read(5)? as usize + 257, r.read(5)? as usize + 1, r.read(4)? as usize + 4);
     const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
     let mut cl = [0u8; 19];
-    for i in 0..hclen {
-        cl[ORDER[i]] = r.read(3)? as u8;
+    for &i in &ORDER[..hclen] {
+        cl[i] = r.read(3)? as u8;
     }
     let cl_table = HuffTable::from_lengths(&cl)?;
     let mut lens = Vec::with_capacity(hlit + hdist);
@@ -372,17 +352,10 @@ fn dynamic_tables(r: &mut BitReader<'_>) -> Option<(HuffTable, HuffTable)> {
             sym @ 0..=15 => lens.push(sym as u8),
             16 => {
                 let prev = *lens.last()?;
-                let rep = r.read(2)? as usize + 3;
-                lens.resize(lens.len() + rep, prev);
+                lens.resize(lens.len() + r.read(2)? as usize + 3, prev);
             }
-            17 => {
-                let rep = r.read(3)? as usize + 3;
-                lens.resize(lens.len() + rep, 0);
-            }
-            18 => {
-                let rep = r.read(7)? as usize + 11;
-                lens.resize(lens.len() + rep, 0);
-            }
+            17 => lens.resize(lens.len() + r.read(3)? as usize + 3, 0),
+            18 => lens.resize(lens.len() + r.read(7)? as usize + 11, 0),
             _ => return None,
         }
     }
@@ -392,11 +365,10 @@ fn dynamic_tables(r: &mut BitReader<'_>) -> Option<(HuffTable, HuffTable)> {
 fn inflate_huffman(r: &mut BitReader<'_>, out: &mut Vec<u8>, btype: u32) -> Option<()> {
     let (lit_table, dist_table) = if btype == 1 { fixed_tables()? } else { dynamic_tables(r)? };
     loop {
-        let sym = lit_table.decode(r)? as usize;
-        match sym {
-            0..=255 => out.push(sym as u8),
+        match lit_table.decode(r)? as usize {
+            sym @ 0..=255 => out.push(sym as u8),
             256 => return Some(()),
-            257..=285 => {
+            sym @ 257..=285 => {
                 let li = sym - 257;
                 let length = LEN_BASE[li] + r.read(LEN_EXTRA[li])? as usize;
                 let di = dist_table.decode(r)? as usize;
@@ -421,18 +393,14 @@ fn zlib_inflate(data: &[u8]) -> Option<Vec<u8>> {
     if data.len() < 6 || (data[0] & 0x0F) != 8 {
         return None;
     }
-    let mut start = 2;
-    if (data[1] & 0x20) != 0 {
-        start += 4;
-    }
+    let start = if data[1] & 0x20 != 0 { 6 } else { 2 };
     if start >= data.len() {
         return None;
     }
     let mut r = BitReader::new(&data[start..]);
     let mut out = Vec::new();
     loop {
-        let bfinal = r.read(1)?;
-        let btype = r.read(2)?;
+        let (bfinal, btype) = (r.read(1)?, r.read(2)?);
         match btype {
             0 => {
                 let len = r.read_u16_aligned()? as usize;

@@ -1,7 +1,7 @@
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
 
@@ -16,6 +16,24 @@ pub enum HmrEvent {
 pub struct DevOverlay {
     pub title: String,
     pub lines: Vec<String>,
+}
+
+impl DevOverlay {
+    fn new(title: impl Into<String>, lines: Vec<String>) -> Self {
+        Self { title: title.into(), lines }
+    }
+
+    pub fn runtime(err: &str) -> Self {
+        Self::new("Runtime Error", err.lines().map(str::to_string).collect())
+    }
+
+    pub fn load(path: &str, err: &str) -> Self {
+        Self::new("Load Error", vec![format!("cannot read `{path}`: {err}")])
+    }
+
+    pub fn compile(ms: f64, lines: Vec<String>) -> Self {
+        Self::new(format!("Compile Error ({ms:.1} ms)"), lines)
+    }
 }
 
 pub struct DevWatcher {
@@ -39,10 +57,14 @@ impl DevWatcher {
         let stdout = child.stdout.take().ok_or("watcher stdout unavailable")?;
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines() {
-                match line {
-                    Ok(raw) => {
+            let mut reader = BufReader::new(stdout).lines();
+            let finish = |tx: &Sender<HmrEvent>, reason: String| {
+                let _ = tx.send(HmrEvent::Exited { reason });
+                wake();
+            };
+            loop {
+                match reader.next() {
+                    Some(Ok(raw)) => {
                         if let Some(ev) = parse_watch_event(&raw) {
                             if tx.send(ev).is_err() {
                                 return;
@@ -50,17 +72,11 @@ impl DevWatcher {
                             wake();
                         }
                     }
-                    Err(err) => {
-                        let _ = tx.send(HmrEvent::Exited { reason: format!("watcher read error: {err}") });
-                        wake();
-                        return;
-                    }
+                    Some(Err(err)) => return finish(&tx, format!("watcher read error: {err}")),
+                    None => return finish(&tx, "compiler watcher exited".into()),
                 }
             }
-            let _ = tx.send(HmrEvent::Exited { reason: "compiler watcher exited".into() });
-            wake();
         });
-
         Ok(Self { child, rx })
     }
 
@@ -82,8 +98,7 @@ impl Drop for DevWatcher {
 
 pub fn dev_output_path(tsx_path: &str) -> PathBuf {
     let stem = Path::new(tsx_path).file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("app");
-    let pid = std::process::id();
-    std::env::temp_dir().join("apus-dev").join(format!("{stem}-{pid}.js"))
+    std::env::temp_dir().join("apus-dev").join(format!("{stem}-{}.js", std::process::id()))
 }
 
 pub fn append_error_overlay(cmds: &mut Vec<DrawCmd>, lw: f32, lh: f32, overlay: &DevOverlay) {
@@ -101,9 +116,26 @@ pub fn append_error_overlay(cmds: &mut Vec<DrawCmd>, lw: f32, lh: f32, overlay: 
     let line_h = 20.0;
     let body_h = (shown.max(1) as f32) * line_h + if extra > 0 { line_h } else { 0.0 };
     let card_h = (118.0 + body_h).min((lh - pad * 2.0).max(160.0));
-    let card_x = ((lw - card_w) * 0.5).max(pad);
-    let card_y = ((lh - card_h) * 0.35).max(pad);
-    let card_rect = GpuRect { x: card_x, y: card_y, w: card_w, h: card_h };
+    let card_rect =
+        GpuRect { x: ((lw - card_w) * 0.5).max(pad), y: ((lh - card_h) * 0.35).max(pad), w: card_w, h: card_h };
+    let (card_x, card_y) = (card_rect.x, card_rect.y);
+    let label = |y, text: &str, font_size, font_family, font_weight, color| {
+        DrawCmd::Text(TextRun {
+            x: card_x + 16.0,
+            y,
+            text: text.into(),
+            color,
+            font_size,
+            line_height: None,
+            letter_spacing: 0.0,
+            truncate: false,
+            font_family,
+            font_weight,
+            italic: false,
+            max_width: Some(card_w - 32.0),
+            align: TextAlign::Start,
+        })
+    };
 
     cmds.push(DrawCmd::BoxShadow {
         rect: card_rect,
@@ -114,25 +146,26 @@ pub fn append_error_overlay(cmds: &mut Vec<DrawCmd>, lw: f32, lh: f32, overlay: 
         radius: 12.0,
     });
     cmds.push(DrawCmd::FillRect { rect: card_rect, color: [18, 21, 29, 250], radius: 12.0 });
-    let header_rect = GpuRect { x: card_x, y: card_y, w: card_w, h: 42.0 };
-    cmds.push(DrawCmd::FillRect { rect: header_rect, color: [48, 20, 26, 255], radius: 12.0 });
+    let header_color = [48, 20, 26, 255];
+    cmds.push(DrawCmd::FillRect {
+        rect: GpuRect { x: card_x, y: card_y, w: card_w, h: 42.0 },
+        color: header_color,
+        radius: 12.0,
+    });
     cmds.push(DrawCmd::FillRect {
         rect: GpuRect { x: card_x, y: card_y + 30.0, w: card_w, h: 12.0 },
-        color: [48, 20, 26, 255],
+        color: header_color,
         radius: 0.0,
     });
     cmds.push(DrawCmd::StrokeRect { rect: card_rect, color: [239, 68, 68, 220], width: 1.5, radius: 12.0 });
-    cmds.push(DrawCmd::Text(TextRun {
-        x: card_x + 16.0,
-        y: card_y + 11.0,
-        text: overlay.title.clone().into(),
-        color: [252, 165, 165, 255],
-        font_size: 14.0,
-        font_family: FontFamily::SansSerif,
-        font_weight: FontWeight::Bold,
-        max_width: Some(card_w - 32.0),
-        align: TextAlign::Start,
-    }));
+    cmds.push(label(
+        card_y + 11.0,
+        &overlay.title,
+        14.0,
+        FontFamily::SansSerif,
+        FontWeight::Bold,
+        [252, 165, 165, 255],
+    ));
 
     cmds.push(DrawCmd::PushClip(GpuRect {
         x: card_x + 14.0,
@@ -142,90 +175,61 @@ pub fn append_error_overlay(cmds: &mut Vec<DrawCmd>, lw: f32, lh: f32, overlay: 
     }));
     let mut y = card_y + 54.0;
     for line in overlay.lines.iter().take(max_lines) {
-        cmds.push(DrawCmd::Text(TextRun {
-            x: card_x + 16.0,
-            y,
-            text: line.clone().into(),
-            color: [232, 237, 245, 255],
-            font_size: 12.5,
-            font_family: FontFamily::Monospace,
-            font_weight: FontWeight::Normal,
-            max_width: Some(card_w - 32.0),
-            align: TextAlign::Start,
-        }));
+        cmds.push(label(y, line, 12.5, FontFamily::Monospace, FontWeight::Normal, [232, 237, 245, 255]));
         y += line_h;
     }
     if extra > 0 {
-        cmds.push(DrawCmd::Text(TextRun {
-            x: card_x + 16.0,
+        cmds.push(label(
             y,
-            text: format!("... and {extra} more diagnostic(s)").into(),
-            color: [148, 160, 184, 255],
-            font_size: 12.0,
-            font_family: FontFamily::Monospace,
-            font_weight: FontWeight::Normal,
-            max_width: Some(card_w - 32.0),
-            align: TextAlign::Start,
-        }));
+            &format!("... and {extra} more diagnostic(s)"),
+            12.0,
+            FontFamily::Monospace,
+            FontWeight::Normal,
+            [148, 160, 184, 255],
+        ));
     }
     cmds.push(DrawCmd::PopClip);
 
-    cmds.push(DrawCmd::Text(TextRun {
-        x: card_x + 16.0,
-        y: card_y + card_h - 26.0,
-        text: "Fix the error and save to hot-reload (last valid state preserved)".into(),
-        color: [148, 160, 184, 255],
-        font_size: 11.5,
-        font_family: FontFamily::SansSerif,
-        font_weight: FontWeight::Normal,
-        max_width: Some(card_w - 32.0),
-        align: TextAlign::Start,
-    }));
+    cmds.push(label(
+        card_y + card_h - 26.0,
+        "Fix the error and save to reload. Execution limits reset app state.",
+        11.5,
+        FontFamily::SansSerif,
+        FontWeight::Normal,
+        [148, 160, 184, 255],
+    ));
 }
 
 fn find_watch_script(tsx_path: &str) -> Result<PathBuf, String> {
     let rel = Path::new("packages").join("apus-compiler").join("src").join("watch.mjs");
     let mut candidates = Vec::new();
     if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join(&rel));
-        candidates.push(cwd.join("apus").join(&rel));
+        candidates.extend([cwd.join(&rel), cwd.join("apus").join(&rel)]);
     }
-    if let Ok(exe) = std::env::current_exe() {
-        for ancestor in exe.ancestors().skip(1) {
-            candidates.push(ancestor.join(&rel));
-        }
+    let anchors = [std::env::current_exe().ok(), std::fs::canonicalize(tsx_path).ok()];
+    for anc in anchors.into_iter().flatten() {
+        candidates.extend(anc.ancestors().skip(1).map(|a| a.join(&rel)));
     }
-    if let Ok(abs) = std::fs::canonicalize(tsx_path) {
-        for ancestor in abs.ancestors().skip(1) {
-            candidates.push(ancestor.join(&rel));
-        }
-    }
-    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join(&rel));
-    for cand in candidates {
-        if cand.is_file() {
-            return Ok(cand);
-        }
-    }
-    Err("cannot locate packages/apus-compiler/src/watch.mjs".into())
+    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(&rel));
+    candidates
+        .into_iter()
+        .find(|c| c.is_file())
+        .ok_or_else(|| "cannot locate packages/apus-compiler/src/watch.mjs".into())
 }
 
 pub fn parse_watch_event(line: &str) -> Option<HmrEvent> {
-    let trimmed = line.trim();
-    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+    let json = line.trim();
+    if !json.starts_with('{') || !json.ends_with('}') {
         return None;
     }
-    let kind = json_string_field(trimmed, "type")?;
-    let ms = json_number_field(trimmed, "ms").unwrap_or(0.0);
-    match kind.as_str() {
+    let ms = json_number_field(json, "ms").unwrap_or(0.0);
+    match json_string_field(json, "type")?.as_str() {
         "ok" => {
-            let path = json_string_field(trimmed, "path")?;
-            let version = json_number_field(trimmed, "version").unwrap_or(0.0) as u64;
+            let path = json_string_field(json, "path")?;
+            let version = json_number_field(json, "version").unwrap_or(0.0) as u64;
             Some(HmrEvent::Compiled { path, ms, version })
         }
-        "error" => {
-            let lines = json_string_array_field(trimmed, "lines").unwrap_or_default();
-            Some(HmrEvent::Error { lines, ms })
-        }
+        "error" => Some(HmrEvent::Error { lines: json_string_array_field(json, "lines").unwrap_or_default(), ms }),
         _ => None,
     }
 }
@@ -234,26 +238,15 @@ fn find_field_value<'a>(json: &'a str, key: &str) -> Option<&'a str> {
     let needle = format!("\"{key}\":");
     let bytes = json.as_bytes();
     let mut i = 0;
-    let mut in_str = false;
-    let mut esc = false;
     while i < bytes.len() {
-        let b = bytes[i];
-        if in_str {
-            if esc {
-                esc = false;
-            } else if b == b'\\' {
-                esc = true;
-            } else if b == b'"' {
-                in_str = false;
+        if bytes[i] == b'"' {
+            if json[i..].starts_with(&needle) {
+                return Some(json[i + needle.len()..].trim_start());
             }
             i += 1;
-            continue;
-        }
-        if json[i..].starts_with(&needle) {
-            return Some(json[i + needle.len()..].trim_start());
-        }
-        if b == b'"' {
-            in_str = true;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += if bytes[i] == b'\\' { 2 } else { 1 };
+            }
         }
         i += 1;
     }
@@ -269,31 +262,23 @@ fn parse_json_string(s: &str) -> Option<(String, &str)> {
     while let Some((idx, ch)) = chars.next() {
         match ch {
             '"' => return Some((out, &s[idx + 1..])),
-            '\\' => {
-                let (_, esc) = chars.next()?;
-                match esc {
-                    '"' => out.push('"'),
-                    '\\' => out.push('\\'),
-                    '/' => out.push('/'),
-                    'b' => out.push('\u{08}'),
-                    'f' => out.push('\u{0c}'),
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    'u' => {
-                        let mut hex = String::with_capacity(4);
-                        for _ in 0..4 {
-                            hex.push(chars.next()?.1);
-                        }
-                        if let Ok(code) = u32::from_str_radix(&hex, 16) {
-                            if let Some(c) = char::from_u32(code) {
-                                out.push(c);
-                            }
-                        }
+            '\\' => match chars.next()?.1 {
+                'b' => out.push('\u{08}'),
+                'f' => out.push('\u{0c}'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let mut hex = String::with_capacity(4);
+                    for _ in 0..4 {
+                        hex.push(chars.next()?.1);
                     }
-                    other => out.push(other),
+                    if let Some(c) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                        out.push(c);
+                    }
                 }
-            }
+                other => out.push(other),
+            },
             other => out.push(other),
         }
     }
@@ -301,14 +286,13 @@ fn parse_json_string(s: &str) -> Option<(String, &str)> {
 }
 
 fn json_string_field(json: &str, key: &str) -> Option<String> {
-    let rest = find_field_value(json, key)?;
-    parse_json_string(rest).map(|(val, _)| val)
+    parse_json_string(find_field_value(json, key)?).map(|(val, _)| val)
 }
 
 fn json_number_field(json: &str, key: &str) -> Option<f64> {
     let rest = find_field_value(json, key)?;
     let end = rest.find(|c: char| !matches!(c, '0'..='9' | '.' | '-' | '+' | 'e' | 'E')).unwrap_or(rest.len());
-    rest[..end].parse::<f64>().ok()
+    rest[..end].parse().ok()
 }
 
 fn json_string_array_field(json: &str, key: &str) -> Option<Vec<String>> {
@@ -321,8 +305,8 @@ fn json_string_array_field(json: &str, key: &str) -> Option<Vec<String>> {
         let (item, after) = parse_json_string(rest)?;
         items.push(item);
         rest = after.trim_start();
-        if rest.starts_with(',') {
-            rest = rest[1..].trim_start();
+        if let Some(next) = rest.strip_prefix(',') {
+            rest = next.trim_start();
         } else if rest.starts_with(']') {
             return Some(items);
         } else {
@@ -346,7 +330,6 @@ mod tests {
             }
             _ => panic!("expected Compiled"),
         }
-
         let err = parse_watch_event(
             r#"{"type":"error","ms":18.2,"lines":["app.tsx:4:10 APUS_CLASS_UNKNOWN: unknown class \"bogus\""]}"#,
         )
@@ -357,6 +340,9 @@ mod tests {
                 assert_eq!(lines, vec![r#"app.tsx:4:10 APUS_CLASS_UNKNOWN: unknown class "bogus""#]);
             }
             _ => panic!("expected Error"),
+        }
+        for invalid in ["", "not json", "[]", r#"{"type":"other"}"#, r#"{"type":"ok","ms":1}"#] {
+            assert!(parse_watch_event(invalid).is_none(), "accepted {invalid:?}");
         }
     }
 
@@ -410,7 +396,6 @@ mod tests {
         renderer.submit(&mut fb, &cmds).unwrap();
         let png = encode_png(&fb);
         assert!(png.len() > 2000);
-
         let verify_dir =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("target").join("verify").join("hmr");
         let _ = std::fs::create_dir_all(&verify_dir);
@@ -427,44 +412,31 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("apus-hmr-e2e-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let tsx = dir.join("app.tsx");
-        let out = dir.join("app.js");
-
-        let v1 = r#"import { Text, View, signal } from "@apus/runtime";
-export default function App() {
-  const count = signal(0);
-  return (
-    <View class="p-4" onClick={() => count.update((n) => n + 1)}>
-      <Text>v1:{count()}</Text>
-    </View>
-  );
-}
-"#;
-        std::fs::write(&tsx, v1).unwrap();
-
+        let (tsx, out) = (dir.join("app.tsx"), dir.join("app.js"));
+        let template = |label: &str, body: &str| {
+            format!(
+                "import {{ Text, View, signal }} from \"@apus/runtime\";\n\
+                 export default function App() {{\n  const count = signal(0);\n  return (\n    <View class=\"p-4\"{body}>\n      <Text>{label}:{{count()}}</Text>\n    </View>\n  );\n}}\n"
+            )
+        };
+        std::fs::write(&tsx, template("v1", " onClick={() => count.update((n) => n + 1)}")).unwrap();
         let watcher = DevWatcher::spawn(tsx.to_str().unwrap(), out.to_str().unwrap(), Arc::new(|| {})).unwrap();
 
         let mut engine = JsEngine::new().unwrap();
         let mut tree = UiTree::new();
-
+        let text = |tree: &UiTree| tree.snapshot_tree().into_iter().find_map(|n| n.text);
         match watcher.recv_initial().unwrap() {
             HmrEvent::Compiled { path, version, .. } => {
                 let js = std::fs::read_to_string(&path).unwrap();
                 engine.eval_module(&format!("{path}#v{version}"), &js, &mut tree).unwrap();
             }
-            other => panic!(
-                "expected initial Compiled event, got {}",
-                match other {
-                    HmrEvent::Error { lines, .. } => format!("Error({lines:?})"),
-                    HmrEvent::Exited { reason } => format!("Exited({reason})"),
-                    HmrEvent::Compiled { .. } => unreachable!(),
-                }
-            ),
+            HmrEvent::Error { lines, .. } => panic!("expected Compiled, got Error({lines:?})"),
+            HmrEvent::Exited { reason } => panic!("expected Compiled, got Exited({reason})"),
         }
         tree.layout(300.0, 120.0);
         let (_id, handler) = tree.dispatch_click(10.0, 10.0).expect("click v1");
         engine.dispatch_handler(handler, &mut tree).unwrap();
-        assert_eq!(tree.snapshot_tree().into_iter().find_map(|n| n.text).as_deref(), Some("v1: 1"));
+        assert_eq!(text(&tree).as_deref(), Some("v1:1"));
 
         let wait_event = |w: &DevWatcher| -> HmrEvent {
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -476,13 +448,8 @@ export default function App() {
                 thread::sleep(Duration::from_millis(20));
             }
         };
-
-        let broken = r#"import { Text, View, signal } from "@apus/runtime";
-export default function App() {
-  const count = signal(0);
-  return <View class="totally-bogus-class"><Text>{count()}</Text></View>;
-}
-"#;
+        let broken = "import { Text, View, signal } from \"@apus/runtime\";\n\
+                      export default function App() {\n  const count = signal(0);\n  return <View class=\"totally-bogus-class\"><Text>{count()}</Text></View>;\n}\n";
         std::fs::write(&tsx, broken).unwrap();
         match wait_event(&watcher) {
             HmrEvent::Error { lines, .. } => {
@@ -490,19 +457,9 @@ export default function App() {
             }
             _ => panic!("expected compile Error event"),
         }
-        assert_eq!(tree.snapshot_tree().into_iter().find_map(|n| n.text).as_deref(), Some("v1: 1"));
+        assert_eq!(text(&tree).as_deref(), Some("v1:1"));
 
-        let v2 = r#"import { Text, View, signal } from "@apus/runtime";
-export default function App() {
-  const count = signal(0);
-  return (
-    <View class="p-4">
-      <Text>v2:{count()}</Text>
-    </View>
-  );
-}
-"#;
-        std::fs::write(&tsx, v2).unwrap();
+        std::fs::write(&tsx, template("v2", "")).unwrap();
         match wait_event(&watcher) {
             HmrEvent::Compiled { path, version, ms } => {
                 let js = std::fs::read_to_string(&path).unwrap();
@@ -511,8 +468,7 @@ export default function App() {
             }
             _ => panic!("expected Compiled event after fix"),
         }
-        assert_eq!(tree.snapshot_tree().into_iter().find_map(|n| n.text).as_deref(), Some("v2: 1"));
-
+        assert_eq!(text(&tree).as_deref(), Some("v2:1"));
         drop(watcher);
         let _ = std::fs::remove_dir_all(&dir);
     }

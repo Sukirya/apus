@@ -1,9 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
 use apus_layout::Rect;
-use apus_style::{Style, StyleCondition, VariantRule};
+use apus_style::{ScrollStick, Style, StyleCondition, VariantRule};
+use apus_text::clamp_caret;
+
+use crate::style_resolve::{CompiledVariantRule, StyleDecl};
 
 const MAX_UNDO_DEPTH: usize = 256;
 
@@ -13,63 +16,59 @@ pub struct NodeId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HandlerId(pub u32);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NodeKind {
-    View,
-    Text,
-    Input,
-    Image,
-}
+macro_rules! wire_enum {
+    ($name:ident { $($variant:ident => $label:literal),+ $(,)? }) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub enum $name { $($variant),+ }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum EventKind {
-    Click,
-    Input,
-    Submit,
-    PointerDown,
-    PointerDownOutside,
-    KeyDown,
-    Focus,
-    Blur,
-    Scroll,
-    Resize,
-}
+        impl $name {
+            pub fn parse(s: &str) -> Option<Self> {
+                match s { $($label => Some(Self::$variant),)+ _ => None }
+            }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AnchorPlacement {
-    Top,
-    TopStart,
-    TopEnd,
-    Bottom,
-    BottomStart,
-    BottomEnd,
-    Left,
-    LeftStart,
-    LeftEnd,
-    Right,
-    RightStart,
-    RightEnd,
-}
-
-impl AnchorPlacement {
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "top" => Some(Self::Top),
-            "top-start" => Some(Self::TopStart),
-            "top-end" => Some(Self::TopEnd),
-            "bottom" => Some(Self::Bottom),
-            "bottom-start" => Some(Self::BottomStart),
-            "bottom-end" => Some(Self::BottomEnd),
-            "left" => Some(Self::Left),
-            "left-start" => Some(Self::LeftStart),
-            "left-end" => Some(Self::LeftEnd),
-            "right" => Some(Self::Right),
-            "right-start" => Some(Self::RightStart),
-            "right-end" => Some(Self::RightEnd),
-            _ => None,
+            pub fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $label),+ }
+            }
         }
-    }
+    };
 }
+
+wire_enum! { NodeKind {
+    View => "view",
+    Text => "text",
+    Input => "input",
+    Image => "image",
+} }
+
+wire_enum! { EventKind {
+    Click => "click",
+    Input => "input",
+    Submit => "submit",
+    PointerEnter => "pointerenter",
+    PointerLeave => "pointerleave",
+    PointerDown => "pointerdown",
+    PointerDownOutside => "pointerdownoutside",
+    KeyDown => "keydown",
+    Focus => "focus",
+    Blur => "blur",
+    Scroll => "scroll",
+    Resize => "resize",
+} }
+
+wire_enum! { AnchorPlacement {
+    Top => "top",
+    TopStart => "top-start",
+    TopEnd => "top-end",
+    Bottom => "bottom",
+    BottomStart => "bottom-start",
+    BottomEnd => "bottom-end",
+    Left => "left",
+    LeftStart => "left-start",
+    LeftEnd => "left-end",
+    Right => "right",
+    RightStart => "right-start",
+    RightEnd => "right-end",
+} }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PortalAnchor {
@@ -210,6 +209,7 @@ pub enum TreeOp {
     SetPlaceholder { id: NodeId, text: String },
     SetSrc { id: NodeId, src: String },
     SetMultiline { id: NodeId, multiline: bool },
+    SetScrollY { id: NodeId, y: f32 },
     SetAutoScroll { id: NodeId, enabled: bool },
     SetEvent { id: NodeId, event: EventKind, handler: Option<HandlerId> },
 }
@@ -247,18 +247,155 @@ impl std::error::Error for RuntimeError {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TextSnapshot {
-    pub(crate) text: Option<String>,
+    pub(crate) text: Option<Arc<str>>,
     pub(crate) caret: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TextBody {
+    pub(crate) text: Option<Arc<str>>,
+    pub(crate) selection_anchor: Option<usize>,
+    pub(crate) caret: usize,
+}
+
+impl TextBody {
+    fn selection_range(&self) -> Option<(usize, usize)> {
+        let len = self.text.as_deref().map_or(0, str::len);
+        let a = self.selection_anchor?.min(len);
+        let c = self.caret.min(len);
+        let (lo, hi) = if a <= c { (a, c) } else { (c, a) };
+        (lo < hi).then_some((lo, hi))
+    }
+
+    fn set_caret(&mut self, next: usize) -> bool {
+        self.selection_anchor = None;
+        if self.caret == next {
+            return false;
+        }
+        self.caret = next;
+        true
+    }
+
+    fn place_caret(&mut self, offset: usize) {
+        self.selection_anchor = Some(offset);
+        self.caret = offset;
+    }
+
+    fn clear_selection(&mut self) -> bool {
+        self.selection_anchor.take().is_some()
+    }
+
+    fn drain_selection(&mut self) -> Option<String> {
+        let range = self.selection_range();
+        self.selection_anchor = None;
+        let (lo, hi) = range?;
+        let stored = self.text.get_or_insert_with(|| Arc::from(""));
+        let mut buf = String::from(stored.as_ref());
+        let out = buf[lo..hi].to_string();
+        buf.replace_range(lo..hi, "");
+        *stored = Arc::from(buf);
+        self.caret = clamp_caret(stored, lo);
+        Some(out)
+    }
+
+    fn set_text(&mut self, text: &str) -> bool {
+        if self.text.as_deref() == Some(text) {
+            return false;
+        }
+        self.caret = clamp_caret(text, self.caret);
+        self.selection_anchor = None;
+        self.text = Some(Arc::from(text));
+        true
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ScrollState {
+    pub(crate) auto_scroll: bool,
+    pub(crate) stick_to_bottom: bool,
+    pub(crate) scroll_y: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct InputState {
+    pub(crate) edit: TextBody,
+    pub(crate) placeholder: Option<String>,
+    pub(crate) multiline: bool,
+    pub(crate) scroll: ScrollState,
+    pub(crate) composing: Option<String>,
+    pub(crate) undo_stack: VecDeque<TextSnapshot>,
+    pub(crate) redo_stack: VecDeque<TextSnapshot>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum NodeBody {
+    View(ScrollState),
+    Text(TextBody),
+    Input(Box<InputState>),
+    Image(Option<Arc<str>>),
+}
+
+impl NodeBody {
+    fn new(kind: NodeKind) -> Self {
+        match kind {
+            NodeKind::View => NodeBody::View(ScrollState::default()),
+            NodeKind::Text => NodeBody::Text(TextBody::default()),
+            NodeKind::Input => NodeBody::Input(Box::default()),
+            NodeKind::Image => NodeBody::Image(None),
+        }
+    }
+
+    pub(crate) fn kind(&self) -> NodeKind {
+        match self {
+            NodeBody::View(_) => NodeKind::View,
+            NodeBody::Text(_) => NodeKind::Text,
+            NodeBody::Input(_) => NodeKind::Input,
+            NodeBody::Image(_) => NodeKind::Image,
+        }
+    }
+
+    fn text_body(&self) -> Option<&TextBody> {
+        match self {
+            NodeBody::Text(t) => Some(t),
+            NodeBody::Input(s) => Some(&s.edit),
+            NodeBody::View(_) | NodeBody::Image(_) => None,
+        }
+    }
+
+    fn text_body_mut(&mut self) -> Option<&mut TextBody> {
+        match self {
+            NodeBody::Text(t) => Some(t),
+            NodeBody::Input(s) => Some(&mut s.edit),
+            NodeBody::View(_) | NodeBody::Image(_) => None,
+        }
+    }
+
+    fn scroll_state(&self) -> Option<&ScrollState> {
+        match self {
+            NodeBody::View(s) => Some(s),
+            NodeBody::Input(s) => Some(&s.scroll),
+            NodeBody::Text(_) | NodeBody::Image(_) => None,
+        }
+    }
+
+    fn scroll_state_mut(&mut self) -> Option<&mut ScrollState> {
+        match self {
+            NodeBody::View(s) => Some(s),
+            NodeBody::Input(s) => Some(&mut s.scroll),
+            NodeBody::Text(_) | NodeBody::Image(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct UiNode {
-    pub(crate) kind: NodeKind,
+    pub(crate) style_boundary: Option<Arc<()>>,
     pub(crate) parent: Option<NodeId>,
     pub(crate) children: Vec<NodeId>,
-    pub(crate) class_base: Vec<(String, String)>,
-    pub(crate) variant_rules: Vec<VariantRule>,
-    pub(crate) inline_decls: Vec<(String, String)>,
+    pub(crate) body: NodeBody,
+    pub(crate) class_base: Vec<StyleDecl>,
+    pub(crate) variant_rules: Vec<CompiledVariantRule>,
+    pub(crate) inline_decls: Vec<StyleDecl>,
     pub(crate) tokens: BTreeMap<String, String>,
     pub(crate) data: BTreeMap<String, String>,
     pub(crate) disabled: bool,
@@ -271,27 +408,16 @@ pub(crate) struct UiNode {
     pub(crate) aria: BTreeMap<String, String>,
     pub(crate) is_group: bool,
     pub(crate) style: Style,
-    pub(crate) text: Option<String>,
-    pub(crate) placeholder: Option<String>,
-    pub(crate) src: Option<Arc<str>>,
-    pub(crate) multiline: bool,
-    pub(crate) auto_scroll: bool,
-    pub(crate) stick_to_bottom: bool,
-    pub(crate) caret: usize,
-    pub(crate) selection_anchor: Option<usize>,
-    pub(crate) composing: Option<String>,
-    pub(crate) undo_stack: Vec<TextSnapshot>,
-    pub(crate) redo_stack: Vec<TextSnapshot>,
-    pub(crate) scroll_y: f32,
     pub(crate) events: BTreeMap<EventKind, HandlerId>,
 }
 
 impl UiNode {
     pub(crate) fn new(kind: NodeKind) -> Self {
         Self {
-            kind,
+            style_boundary: None,
             parent: None,
             children: Vec::new(),
+            body: NodeBody::new(kind),
             class_base: Vec::new(),
             variant_rules: Vec::new(),
             inline_decls: Vec::new(),
@@ -307,24 +433,16 @@ impl UiNode {
             aria: BTreeMap::new(),
             is_group: false,
             style: Style::default(),
-            text: None,
-            placeholder: None,
-            src: None,
-            multiline: false,
-            auto_scroll: false,
-            stick_to_bottom: false,
-            caret: 0,
-            selection_anchor: None,
-            composing: None,
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
-            scroll_y: 0.0,
             events: BTreeMap::new(),
         }
     }
 
-    pub(crate) fn has_condition(&self, predicate: impl Fn(&StyleCondition) -> bool) -> bool {
-        self.variant_rules.iter().any(|r| r.conditions.iter().any(&predicate))
+    pub(crate) fn kind(&self) -> NodeKind {
+        self.body.kind()
+    }
+
+    pub(crate) fn is_kind(&self, kind: NodeKind) -> bool {
+        self.body.kind() == kind
     }
 
     pub(crate) fn has_hover_variant(&self) -> bool {
@@ -335,54 +453,146 @@ impl UiNode {
         self.has_condition(|c| matches!(c, StyleCondition::Active))
     }
 
-    pub(crate) fn set_inline_decl(&mut self, key: String, value: String) {
-        if let Some(slot) = self.inline_decls.iter_mut().find(|(k, _)| *k == key) {
-            slot.1 = value;
+    fn has_condition(&self, predicate: impl Fn(&StyleCondition) -> bool) -> bool {
+        self.variant_rules.iter().any(|r| r.conditions.iter().any(&predicate))
+    }
+
+    pub(crate) fn accepts_hover(&self) -> bool {
+        self.has_hover_variant() || self.is_group || self.events.contains_key(&EventKind::Click)
+    }
+
+    pub(crate) fn accepts_active(&self) -> bool {
+        self.has_active_variant() || self.is_group || self.events.contains_key(&EventKind::Click)
+    }
+
+    pub(crate) fn set_inline_decl(&mut self, decl: StyleDecl) {
+        if let Some(slot) = self.inline_decls.iter_mut().find(|d| d.key == decl.key) {
+            *slot = decl;
         } else {
-            self.inline_decls.push((key, value));
+            self.inline_decls.push(decl);
         }
     }
-    pub(crate) fn set_text(&mut self, text: &str) -> bool {
-        if self.text.as_deref() == Some(text) {
+
+    pub(crate) fn text(&self) -> Option<&str> {
+        self.body.text_body().and_then(|t| t.text.as_deref())
+    }
+
+    pub(crate) fn text_arc(&self) -> Option<Arc<str>> {
+        self.body.text_body().and_then(|t| t.text.clone())
+    }
+
+    pub(crate) fn input(&self) -> Option<&InputState> {
+        match &self.body {
+            NodeBody::Input(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn input_mut(&mut self) -> Option<&mut InputState> {
+        match &mut self.body {
+            NodeBody::Input(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn text_body(&self) -> Option<&TextBody> {
+        self.body.text_body()
+    }
+
+    pub(crate) fn text_body_mut(&mut self) -> Option<&mut TextBody> {
+        self.body.text_body_mut()
+    }
+
+    pub(crate) fn scroll_y(&self) -> f32 {
+        self.body.scroll_state().map_or(0.0, |s| s.scroll_y)
+    }
+
+    pub(crate) fn set_scroll_y(&mut self, value: f32) -> bool {
+        let Some(state) = self.body.scroll_state_mut() else {
+            return false;
+        };
+        if (state.scroll_y - value).abs() <= 0.01 {
             return false;
         }
-        self.caret = clamp_caret(text, self.caret);
-        self.selection_anchor = None;
-        self.text = Some(text.to_string());
+        state.scroll_y = value;
+        true
+    }
+
+    pub(crate) fn is_multiline(&self) -> bool {
+        matches!(&self.body, NodeBody::Input(s) if s.multiline)
+    }
+
+    pub(crate) fn set_text(&mut self, text: &str) -> bool {
+        let Some(body) = self.body.text_body_mut() else {
+            return false;
+        };
+        if !body.set_text(text) {
+            return false;
+        }
+        if let NodeBody::Input(state) = &mut self.body {
+            state.undo_stack.clear();
+            state.redo_stack.clear();
+        }
         true
     }
 
     pub(crate) fn set_placeholder(&mut self, text: &str) -> bool {
-        if self.placeholder.as_deref() == Some(text) {
+        let NodeBody::Input(state) = &mut self.body else {
+            return false;
+        };
+        if state.placeholder.as_deref() == Some(text) {
             return false;
         }
-        self.placeholder = Some(text.to_string());
+        state.placeholder = Some(text.to_string());
         true
     }
 
     pub(crate) fn set_src(&mut self, src: &str) -> bool {
-        if self.src.as_deref() == Some(src) {
+        let NodeBody::Image(current) = &mut self.body else {
+            return false;
+        };
+        if current.as_deref() == Some(src) {
             return false;
         }
-        self.src = Some(Arc::from(src));
+        *current = Some(Arc::from(src));
         true
     }
 
     pub(crate) fn set_multiline(&mut self, multiline: bool) -> bool {
-        if self.multiline == multiline {
+        let NodeBody::Input(state) = &mut self.body else {
+            return false;
+        };
+        if state.multiline == multiline {
             return false;
         }
-        self.multiline = multiline;
+        state.multiline = multiline;
         true
     }
 
     pub(crate) fn set_auto_scroll(&mut self, enabled: bool) -> bool {
-        if self.auto_scroll == enabled {
+        let Some(s) = self.body.scroll_state_mut() else {
+            return false;
+        };
+        if s.auto_scroll == enabled {
             return false;
         }
-        self.auto_scroll = enabled;
-        self.stick_to_bottom = enabled;
+        s.auto_scroll = enabled;
+        s.stick_to_bottom = enabled;
         true
+    }
+
+    pub(crate) fn set_stick_to_bottom(&mut self, stick: bool) {
+        if let Some(s) = self.body.scroll_state_mut() {
+            s.stick_to_bottom = stick;
+        }
+    }
+
+    pub(crate) fn auto_scroll(&self) -> bool {
+        self.body.scroll_state().is_some_and(|s| s.auto_scroll)
+    }
+
+    pub(crate) fn stick_to_bottom(&self) -> bool {
+        self.body.scroll_state().is_some_and(|s| s.stick_to_bottom)
     }
 
     pub(crate) fn set_event(&mut self, event: EventKind, handler: Option<HandlerId>) {
@@ -397,87 +607,104 @@ impl UiNode {
     }
 
     pub(crate) fn sync_scroll_stick(&mut self) {
-        if self.style.scroll_stick == apus_style::ScrollStick::Bottom && !self.auto_scroll {
-            self.auto_scroll = true;
-            self.stick_to_bottom = true;
+        if self.style.layout.scroll_stick == ScrollStick::Bottom && !self.auto_scroll() {
+            self.set_auto_scroll(true);
         }
     }
 
     pub(crate) fn selection_range(&self) -> Option<(usize, usize)> {
-        let len = self.text.as_deref().map_or(0, str::len);
-        let a = self.selection_anchor?.min(len);
-        let c = self.caret.min(len);
-        let (lo, hi) = if a <= c { (a, c) } else { (c, a) };
-        (lo < hi).then_some((lo, hi))
+        self.body.text_body()?.selection_range()
     }
 
     pub(crate) fn set_caret(&mut self, next: usize) -> bool {
-        self.selection_anchor = None;
-        if self.caret == next {
-            return false;
+        self.body.text_body_mut().is_some_and(|t| t.set_caret(next))
+    }
+
+    pub(crate) fn place_caret(&mut self, offset: usize) {
+        if let Some(t) = self.body.text_body_mut() {
+            t.place_caret(offset);
         }
-        self.caret = next;
-        true
+    }
+
+    pub(crate) fn clear_selection(&mut self) -> bool {
+        self.body.text_body_mut().is_some_and(TextBody::clear_selection)
     }
 
     pub(crate) fn drain_selection(&mut self) -> Option<String> {
-        let range = self.selection_range();
-        self.selection_anchor = None;
-        let (lo, hi) = range?;
-        self.caret = lo;
-        self.text.as_mut().map(|t| t.drain(lo..hi).collect())
+        self.body.text_body_mut()?.drain_selection()
     }
 
-    pub(crate) fn snapshot(&self) -> TextSnapshot {
-        TextSnapshot { text: self.text.clone(), caret: self.caret }
+    pub(crate) fn snapshot(&self) -> Option<TextSnapshot> {
+        let state = self.input()?;
+        Some(TextSnapshot { text: state.edit.text.clone(), caret: state.edit.caret })
     }
 
     pub(crate) fn record_undo(&mut self) {
-        let snapshot = self.snapshot();
-        push_bounded(&mut self.undo_stack, snapshot);
-        self.redo_stack.clear();
+        let Some(snapshot) = self.snapshot() else {
+            return;
+        };
+        let Some(state) = self.input_mut() else {
+            return;
+        };
+        push_bounded(&mut state.undo_stack, snapshot);
+        state.redo_stack.clear();
     }
 
-    pub(crate) fn restore_snapshot(&mut self, snapshot: TextSnapshot) {
+    fn restore_snapshot(&mut self, snapshot: TextSnapshot) {
+        let Some(state) = self.input_mut() else {
+            return;
+        };
         let TextSnapshot { text, caret } = snapshot;
-        self.caret = text.as_deref().map_or(0, |value| clamp_caret(value, caret));
-        self.text = text;
-        self.selection_anchor = None;
-        self.composing = None;
+        state.edit.caret = text.as_deref().map_or(0, |value| clamp_caret(value, caret));
+        state.edit.text = text;
+        state.edit.selection_anchor = None;
+        state.composing = None;
     }
 
     pub(crate) fn undo(&mut self) -> bool {
-        let Some(prev) = self.undo_stack.pop() else {
+        self.step_history(true)
+    }
+
+    pub(crate) fn redo(&mut self) -> bool {
+        self.step_history(false)
+    }
+
+    fn step_history(&mut self, undo: bool) -> bool {
+        let Some(state) = self.input_mut() else {
             return false;
         };
-        let current = self.snapshot();
-        push_bounded(&mut self.redo_stack, current);
+        let stack = if undo { &mut state.undo_stack } else { &mut state.redo_stack };
+        let Some(prev) = stack.pop_back() else {
+            return false;
+        };
+        let current = self.snapshot().expect("input snapshot");
+        let state = self.input_mut().expect("input state");
+        let target = if undo { &mut state.redo_stack } else { &mut state.undo_stack };
+        push_bounded(target, current);
         self.restore_snapshot(prev);
         true
     }
 
-    pub(crate) fn redo(&mut self) -> bool {
-        let Some(next) = self.redo_stack.pop() else {
-            return false;
-        };
-        let current = self.snapshot();
-        push_bounded(&mut self.undo_stack, current);
-        self.restore_snapshot(next);
-        true
-    }
-
     pub(crate) fn to_node_snapshot(&self, id: NodeId) -> NodeSnapshot {
+        let (text, placeholder, src, multiline) = match &self.body {
+            NodeBody::View(_) => (None, None, None, false),
+            NodeBody::Text(t) => (t.text.as_deref().map(str::to_string), None, None, false),
+            NodeBody::Input(s) => {
+                (s.edit.text.as_deref().map(str::to_string), s.placeholder.clone(), None, s.multiline)
+            }
+            NodeBody::Image(src) => (None, None, src.as_ref().map(|s| s.to_string()), false),
+        };
         NodeSnapshot {
             id,
-            kind: self.kind,
+            kind: self.kind(),
             parent: self.parent,
             children: self.children.clone(),
             style: self.style.clone(),
-            text: self.text.clone(),
-            placeholder: self.placeholder.clone(),
-            src: self.src.as_ref().map(|s| s.to_string()),
-            multiline: self.multiline,
-            scroll_y: self.scroll_y,
+            text,
+            placeholder,
+            src,
+            multiline,
+            scroll_y: self.scroll_y(),
             events: self.events.iter().map(|(&event, &handler)| (event, handler)).collect(),
             disabled: self.disabled,
             data: self.data.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
@@ -506,34 +733,24 @@ pub struct NodeSnapshot {
     pub aria: Vec<(String, String)>,
 }
 
-pub(crate) fn clamp_caret(text: &str, caret: usize) -> usize {
-    let mut caret = caret.min(text.len());
-    while !text.is_char_boundary(caret) {
-        caret = caret.saturating_sub(1);
-    }
-    caret
+pub(crate) fn ancestor_chain<'a>(
+    nodes: &'a BTreeMap<NodeId, UiNode>,
+    start: Option<NodeId>,
+) -> impl Iterator<Item = (NodeId, &'a UiNode)> + 'a {
+    let mut cur = start;
+    std::iter::from_fn(move || {
+        let id = cur?;
+        let node = nodes.get(&id)?;
+        cur = node.parent;
+        Some((id, node))
+    })
 }
 
-fn push_bounded(stack: &mut Vec<TextSnapshot>, snapshot: TextSnapshot) {
+fn push_bounded(stack: &mut VecDeque<TextSnapshot>, snapshot: TextSnapshot) {
     if stack.len() >= MAX_UNDO_DEPTH {
-        stack.remove(0);
+        stack.pop_front();
     }
-    stack.push(snapshot);
-}
-
-pub(crate) fn prev_char_boundary(text: &str, caret: usize) -> usize {
-    text[..caret].char_indices().next_back().map_or(0, |(idx, _)| idx)
-}
-
-pub(crate) fn next_char_boundary(text: &str, caret: usize) -> usize {
-    text[caret..].chars().next().map_or(caret, |ch| caret + ch.len_utf8())
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct HitBox {
-    pub(crate) id: NodeId,
-    pub(crate) rect: Rect,
-    pub(crate) clip: Option<Rect>,
+    stack.push_back(snapshot);
 }
 
 #[derive(Clone, Copy, Debug)]

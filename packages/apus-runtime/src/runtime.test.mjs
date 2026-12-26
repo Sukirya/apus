@@ -6,9 +6,11 @@ import {
   blur,
   copyText,
   createContext,
+  createResource,
   createRoot,
   defineTheme,
   effect,
+  ErrorBoundary,
   fetch,
   focus,
   For,
@@ -26,6 +28,7 @@ import {
   Text,
   useContext,
   View,
+  VirtualFor,
   WebSocket,
 } from "./runtime.js";
 
@@ -586,6 +589,175 @@ import {
   );
 
   dispose();
+  delete globalThis.__apus_commit;
+}
+
+{
+  const committed = [];
+  globalThis.__apus_commit = (ops) => committed.push(ops);
+  const items = signal(["a", "b", "c"]);
+  const created = [];
+  const cleaned = [];
+  const dispose = mount(() =>
+    For({
+      each: () => items(),
+      children: (item) => {
+        const v = item();
+        created.push(v);
+        onCleanup(() => cleaned.push(v));
+        return Text({ get children() { return item(); } });
+      },
+    })
+  );
+  assert.deepEqual(created, ["a", "b", "c"]);
+  items.set(["c", "b", "a"]);
+  assert.deepEqual(created, ["a", "b", "c"]);
+  assert.deepEqual(cleaned, []);
+  const orderOps = committed[committed.length - 1].filter((op) => op.op === "insertChild");
+  assert.ok(orderOps.some((op) => op.index === 0));
+  assert.ok(orderOps.some((op) => op.index === 2));
+  dispose();
+  assert.deepEqual(cleaned.sort(), ["a", "b", "c"]);
+  delete globalThis.__apus_commit;
+}
+
+{
+  const committed = [];
+  globalThis.__apus_commit = (ops) => committed.push(ops);
+  const items = signal(Array.from({ length: 100 }, (_, i) => `row-${i}`));
+  const created = [];
+  const dispose = mount(() =>
+    VirtualFor({
+      each: () => items(),
+      itemHeight: 20,
+      overscan: 0,
+      children: (item) => {
+        created.push(item());
+        return Text({ get children() { return item(); } });
+      },
+    })
+  );
+  const resizeHandler = committed
+    .flat()
+    .find((op) => op.op === "setEvent" && op.event === "resize");
+  globalThis.__apus_dispatch(resizeHandler.handler, { width: 300, height: 60 });
+  created.length = 0;
+  items.set(Array.from({ length: 100 }, (_, i) => `row-${i}`));
+  assert.ok(created.length <= 5, `created ${created.length}`);
+  const scrollHandler = committed
+    .flat()
+    .find((op) => op.op === "setEvent" && op.event === "scroll");
+  const before = committed.length;
+  globalThis.__apus_dispatch(scrollHandler.handler, { scrollY: 400, scrollHeight: 2000, viewportHeight: 60 });
+  assert.ok(committed.length > before);
+  const removed = committed.slice(before).flat().filter((op) => op.op === "remove");
+  assert.ok(removed.length > 0);
+  const spacer = committed.flat().find((op) => op.op === "setInlineStyle" && op.decls.some(([k, v]) => k === "height" && v === "2000px"));
+  assert.ok(spacer);
+  dispose();
+  delete globalThis.__apus_commit;
+}
+
+{
+  const items = Array.from({ length: 10_000 }, (_, i) => i);
+  const tick = signal(0);
+  const observed = [];
+  const clicked = [];
+  const live = new Map();
+  const handlers = new Map();
+  let scroll;
+  let commits = 0;
+  globalThis.__apus_commit = (ops) => {
+    commits++;
+    for (const op of ops) {
+      if (op.op !== "setEvent") continue;
+      if (op.event === "scroll") scroll = op.handler;
+      if (op.event === "click") handlers.set(op.id, op.handler);
+    }
+  };
+
+  const dispose = mount(() => VirtualFor({
+    each: items, itemHeight: 20, viewportHeight: 60, overscan: 0,
+    children(item) {
+      const key = item();
+      const ref = {};
+      const id = View({ ref, onClick: () => clicked.push(key) });
+      assert.ok(!live.has(key));
+      live.set(key, { id, ref });
+      effect(() => {
+        tick();
+        observed.push(key);
+      });
+      onCleanup(() => assert.ok(live.delete(key), `duplicate cleanup for row ${key}`));
+      return id;
+    },
+  }));
+
+  function checkWindow(expected, previous) {
+    assert.deepEqual([...live.keys()].sort((a, b) => a - b), expected);
+    for (const [key, row] of previous) {
+      if (live.has(key)) {
+        assert.equal(live.get(key), row);
+      } else {
+        assert.equal(row.ref.current, null);
+        globalThis.__apus_dispatch(handlers.get(row.id));
+      }
+    }
+    for (const key of expected) {
+      const row = live.get(key);
+      assert.ok(row.ref.current);
+      globalThis.__apus_dispatch(handlers.get(row.id));
+    }
+    assert.deepEqual(clicked.splice(0), expected);
+    observed.length = 0;
+    tick.update(n => n + 1);
+    assert.deepEqual(observed.sort((a, b) => a - b), expected);
+  }
+
+  checkWindow([0, 1, 2], []);
+  for (let round = 0; round < 50; round++) {
+    for (const first of [1, 5000, 9997, 9996, 0]) {
+      const previous = new Map(live);
+      globalThis.__apus_dispatch(scroll, { scrollY: first * 20, viewportHeight: 60, scrollHeight: 200_000 });
+      checkWindow([first, first + 1, first + 2], previous);
+    }
+  }
+  const previous = new Map(live);
+  dispose();
+  const afterDispose = commits;
+  globalThis.__apus_dispatch(scroll, { scrollY: 400, viewportHeight: 60, scrollHeight: 200_000 });
+  for (const handler of handlers.values()) globalThis.__apus_dispatch(handler);
+  checkWindow([], previous);
+  assert.equal(commits, afterDispose);
+  delete globalThis.__apus_commit;
+}
+
+{
+  const committed = [];
+  globalThis.__apus_commit = (ops) => committed.push(ops);
+  assert.throws(() => View({ class: "p-4" }), /dynamic class strings/);
+  const dispose = mount(() =>
+    ErrorBoundary({
+      fallback: (error) => Text({ children: `caught: ${error.message}` }),
+      children: () => {
+        throw new Error("boom");
+      },
+    })
+  );
+  assert.ok(committed.flat().some((op) => op.op === "setText" && op.text === "caught: boom"));
+  dispose();
+  delete globalThis.__apus_commit;
+}
+
+{
+  const committed = [];
+  globalThis.__apus_commit = (ops) => committed.push(ops);
+  const resource = createResource(() => Promise.resolve(7));
+  assert.equal(resource.loading(), true);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(resource.loading(), false);
+  assert.equal(resource.data(), 7);
+  assert.equal(resource.error(), null);
   delete globalThis.__apus_commit;
 }
 

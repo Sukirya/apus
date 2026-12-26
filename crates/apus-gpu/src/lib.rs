@@ -50,19 +50,6 @@ impl ScaleFactor {
     }
 }
 
-#[cfg(windows)]
-#[derive(Clone, Copy, Debug)]
-pub struct Win32WindowHandle {
-    pub hinstance: *mut core::ffi::c_void,
-    pub hwnd: *mut core::ffi::c_void,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub enum RawWindowHandle {
-    #[cfg(windows)]
-    Win32(Win32WindowHandle),
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextAlign {
     Start,
@@ -81,6 +68,7 @@ pub enum FontFamily {
 pub enum FontWeight {
     #[default]
     Normal,
+    Medium,
     Bold,
 }
 
@@ -98,8 +86,12 @@ pub struct TextRun {
     pub y: f32,
     pub text: std::sync::Arc<str>,
     pub font_size: f32,
+    pub line_height: Option<f32>,
+    pub letter_spacing: f32,
+    pub truncate: bool,
     pub font_family: FontFamily,
     pub font_weight: FontWeight,
+    pub italic: bool,
     pub color: Color,
     pub max_width: Option<f32>,
     pub align: TextAlign,

@@ -60,18 +60,63 @@ pub enum Key {
     Paste,
     Undo,
     Redo,
+    Space,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug)]
+pub struct Win32WindowHandle {
+    pub hinstance: *mut core::ffi::c_void,
+    pub hwnd: *mut core::ffi::c_void,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum RawWindowHandle {
+    #[cfg(windows)]
+    Win32(Win32WindowHandle),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum WindowEvent {
-    Resized { physical: PhysicalSize, scale: ScaleFactor },
-    ScaleFactorChanged { physical: PhysicalSize, scale: ScaleFactor },
-    PointerMoved { x: f32, y: f32 },
-    PointerButton { button: PointerButton, state: ButtonState, x: f32, y: f32 },
-    PointerWheel { x: f32, y: f32, delta_y: f32 },
+    #[cfg(windows)]
+    AccessibilityRequested,
+    #[cfg(windows)]
+    AccessibilityAction {
+        id: u32,
+        action: AccessibleAction,
+    },
+    Resized {
+        physical: PhysicalSize,
+        scale: ScaleFactor,
+    },
+    ScaleFactorChanged {
+        physical: PhysicalSize,
+        scale: ScaleFactor,
+    },
+    PointerLeft,
+    FocusGained,
+    FocusLost,
+    PointerMoved {
+        x: f32,
+        y: f32,
+    },
+    PointerButton {
+        button: PointerButton,
+        state: ButtonState,
+        x: f32,
+        y: f32,
+    },
+    PointerWheel {
+        x: f32,
+        y: f32,
+        delta_y: f32,
+    },
     KeyDown(Key),
     TextInput(String),
-    ImeComposition { text: String, committed: bool },
+    ImeComposition {
+        text: String,
+        committed: bool,
+    },
     TimerTick,
     RedrawRequested,
     CloseRequested,
@@ -103,156 +148,45 @@ impl fmt::Display for PlatformError {
 impl std::error::Error for PlatformError {}
 
 #[cfg(windows)]
+pub use win32::uia::{AccessibleAction, AccessibleNode};
+#[cfg(windows)]
 pub use win32::{system_theme_is_dark, Window, WindowHandle, WindowWaker};
 
 #[cfg(not(windows))]
-pub fn system_theme_is_dark() -> bool {
-    false
-}
+mod stub {
+    use apus_gpu::{PhysicalSize, ScaleFactor};
 
-#[cfg(not(windows))]
-#[derive(Clone)]
-pub struct WindowWaker;
+    use super::{ControlFlow, CursorKind, PlatformError, RawWindowHandle, WindowConfig, WindowEvent};
 
-#[cfg(not(windows))]
-impl WindowWaker {
-    pub fn wake(&self) {}
-}
-
-#[cfg(not(windows))]
-pub struct WindowHandle;
-
-#[cfg(not(windows))]
-impl WindowHandle {
-    pub fn physical_size(&self) -> PhysicalSize {
-        PhysicalSize::default()
-    }
-
-    pub fn scale_factor(&self) -> ScaleFactor {
-        ScaleFactor(1.0)
-    }
-
-    pub fn request_redraw(&self) {}
-
-    pub fn close(&self) {}
-
-    pub fn minimize(&self) {}
-
-    pub fn maximize(&self) {}
-
-    pub fn restore(&self) {}
-
-    pub fn toggle_maximize(&self) {}
-
-    pub fn is_maximized(&self) -> bool {
+    pub fn system_theme_is_dark() -> bool {
         false
     }
 
-    pub fn set_title(&self, _title: &str) {}
+    #[derive(Clone)]
+    pub struct WindowWaker;
 
-    pub fn start_drag(&self) {}
-
-    pub fn open_file_dialog(&self, _title: &str) -> Option<String> {
-        None
+    impl WindowWaker {
+        pub fn wake(&self) {}
     }
 
-    pub fn save_file_dialog(&self, _title: &str, _default_name: &str) -> Option<String> {
-        None
+    pub struct WindowHandle;
+
+    impl WindowHandle {
+        pub fn create(_config: WindowConfig) -> Result<Self, PlatformError> {
+            Err(PlatformError::UnsupportedPlatform)
+        }
+
+        pub fn raw_handle(&self) -> RawWindowHandle {
+            unreachable!()
+        }
+
+        pub fn physical_size(&self) -> PhysicalSize {
+            PhysicalSize::default()
+        }
     }
 
-    pub fn open_external_url(&self, _url: &str) -> Result<(), PlatformError> {
-        Err(PlatformError::UnsupportedPlatform)
-    }
-
-    pub fn reveal_in_folder(&self, _path: &str) -> Result<(), PlatformError> {
-        Err(PlatformError::UnsupportedPlatform)
-    }
-
-    pub fn present_bgra(&self, _width: u32, _height: u32, _bgra: &[u8]) {}
-
-    pub fn present_bgra_rect(&self, _width: u32, _height: u32, _bgra: &[u8], _dirty: (i32, i32, i32, i32)) {}
-
-    pub fn waker(&self) -> WindowWaker {
-        WindowWaker
-    }
-
-    pub fn set_cursor(&self, _cursor: CursorKind) {}
-
-    pub fn set_animation_active(&self, _active: bool) {}
-
-    pub fn schedule_wakeup(&self, _delay_ms: Option<u32>) {}
-
-    pub fn get_clipboard_text(&self) -> Option<String> {
-        None
-    }
-
-    pub fn set_clipboard_text(&self, _text: &str) {}
+    pub type Window = WindowHandle;
 }
 
 #[cfg(not(windows))]
-pub struct Window;
-
-#[cfg(not(windows))]
-impl Window {
-    pub fn create(_config: WindowConfig) -> Result<Self, PlatformError> {
-        Err(PlatformError::UnsupportedPlatform)
-    }
-
-    pub fn raw_handle(&self) -> apus_gpu::RawWindowHandle {
-        unreachable!()
-    }
-
-    pub fn physical_size(&self) -> PhysicalSize {
-        PhysicalSize::default()
-    }
-
-    pub fn scale_factor(&self) -> ScaleFactor {
-        ScaleFactor(1.0)
-    }
-
-    pub fn request_redraw(&self) {}
-
-    pub fn close(&self) {}
-
-    pub fn minimize(&self) {}
-
-    pub fn maximize(&self) {}
-
-    pub fn restore(&self) {}
-
-    pub fn toggle_maximize(&self) {}
-
-    pub fn is_maximized(&self) -> bool {
-        false
-    }
-
-    pub fn set_title(&self, _title: &str) {}
-
-    pub fn start_drag(&self) {}
-
-    pub fn open_file_dialog(&self, _title: &str) -> Option<String> {
-        None
-    }
-
-    pub fn save_file_dialog(&self, _title: &str, _default_name: &str) -> Option<String> {
-        None
-    }
-
-    pub fn open_external_url(&self, _url: &str) -> Result<(), PlatformError> {
-        Err(PlatformError::UnsupportedPlatform)
-    }
-
-    pub fn reveal_in_folder(&self, _path: &str) -> Result<(), PlatformError> {
-        Err(PlatformError::UnsupportedPlatform)
-    }
-
-    pub fn waker(&self) -> WindowWaker {
-        WindowWaker
-    }
-
-    pub fn run<F>(self, _handler: F)
-    where
-        F: FnMut(&WindowHandle, WindowEvent) -> ControlFlow,
-    {
-    }
-}
+pub use stub::{system_theme_is_dark, Window, WindowHandle, WindowWaker};

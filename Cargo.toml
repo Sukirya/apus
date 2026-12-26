@@ -10,6 +10,7 @@ members = [
     "crates/apus-runtime",
     "crates/apus-js",
     "crates/apus-platform",
+    "crates/apus-app",
     "crates/apus-cli",
 ]
 

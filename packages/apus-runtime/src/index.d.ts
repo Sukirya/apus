@@ -50,8 +50,12 @@ export interface StyleObject {
   cursor?: string | number | boolean;
   "user-select"?: string | number | boolean;
   opacity?: string | number | boolean;
+  "line-height"?: string | number;
+  "letter-spacing"?: string | number;
+  "text-overflow"?: "clip" | "ellipsis";
   "font-size"?: string | number | boolean;
   "font-family"?: string | number | boolean;
+  "font-style"?: string | number | boolean;
   "font-weight"?: string | number | boolean;
   "object-fit"?: string | number | boolean;
   "scroll-stick"?: string | number | boolean;
@@ -72,11 +76,13 @@ export interface StyleObject {
   "z-index"?: string | number | boolean;
   outline?: string | number | boolean;
   "outline-width"?: string | number | boolean;
+  "caret-color"?: string | number | boolean;
   "outline-color"?: string | number | boolean;
 }
 
 export type StyleInput = string | StyleObject;
-export type ClassValue = string | false | null | undefined | ClassValue[];
+export type ClassSpec = { b: Array<[string, string]>; v: Array<[string[], string, string]>; g?: number };
+export type ClassValue = string | ClassSpec | false | null | undefined | ClassValue[];
 export type ThemeTokens = Record<string, string>;
 export type ApusChild = number | boolean | null | undefined | string | ApusChild[];
 export type ApusTextChild = string | number | boolean | null | undefined | ApusTextChild[];
@@ -162,6 +168,8 @@ export interface ViewProps extends DataAttributes, AriaAttributes {
   restoreFocus?: boolean;
   autoScroll?: boolean;
   onClick?: (event: PointerEvent) => void;
+  onPointerEnter?: (event: PointerEvent) => void;
+  onPointerLeave?: (event: PointerEvent) => void;
   onPointerDown?: (event: PointerEvent) => void;
   onPointerDownOutside?: (event: PointerEvent) => void;
   onKeyDown?: (event: KeyEvent) => void;
@@ -190,6 +198,8 @@ export interface ImageProps extends DataAttributes, AriaAttributes {
   style?: StyleInput;
   disabled?: boolean;
   onClick?: (event: PointerEvent) => void;
+  onPointerEnter?: (event: PointerEvent) => void;
+  onPointerLeave?: (event: PointerEvent) => void;
   onPointerDown?: (event: PointerEvent) => void;
   onKeyDown?: (event: KeyEvent) => void;
   onResize?: (event: ResizeEvent) => void;
@@ -212,6 +222,8 @@ export interface InputProps extends DataAttributes, AriaAttributes {
   disabled?: boolean;
   onInput?: (value: string) => void;
   onSubmit?: (value: string) => void;
+  onPointerEnter?: (event: PointerEvent) => void;
+  onPointerLeave?: (event: PointerEvent) => void;
   onPointerDown?: (event: PointerEvent) => void;
   onKeyDown?: (event: KeyEvent) => void;
   onFocus?: () => void;
@@ -228,11 +240,41 @@ export interface ShowProps {
 }
 
 export interface ForProps<T> {
+  deferMount?: boolean;
   each: readonly T[];
   key?: (item: T, index: number) => string | number;
   class?: ClassValue;
   style?: StyleInput;
   children: (item: Signal<T>, index: Signal<number>) => number;
+}
+
+export interface VirtualForProps<T> extends Omit<ForProps<T>, "children" | "deferMount"> {
+  itemHeight: number;
+  measureItems?: boolean;
+  heightFor?: (item: T, index: number) => number;
+  initialScrollY?: number;
+  viewportHeight?: number;
+  scrollStick?: "none" | "bottom";
+  overscan?: number;
+  onScroll?: (event: ScrollEvent) => void;
+  onResize?: (event: ResizeEvent) => void;
+  children: (item: Signal<T>, index: Signal<number>) => number;
+}
+
+export interface Resource<T> {
+  loading(): boolean;
+  data(): T | undefined;
+  error(): Error | null;
+  refetch(): Promise<T>;
+}
+
+export interface ResourceOptions {
+  source?: () => unknown;
+}
+
+export interface ErrorBoundaryProps extends Omit<ViewProps, "children"> {
+  fallback?: (error: Error) => ApusChild;
+  children?: ApusChild;
 }
 
 export interface Context<T> {
@@ -267,6 +309,12 @@ export declare function Image(props: ImageProps): number;
 export declare function Input(props?: InputProps): number;
 export declare function Show(props: ShowProps): number;
 export declare function For<T>(props: ForProps<T>): number;
+export declare function VirtualFor<T>(props: VirtualForProps<T>): number;
+export declare function ErrorBoundary(props: ErrorBoundaryProps): number;
+export declare function createResource<T>(
+  fetcher: (source: unknown) => Promise<T> | T,
+  options?: ResourceOptions
+): Resource<T>;
 
 export interface SSEEvent {
   event: string;
@@ -370,3 +418,39 @@ export declare class WebSocket {
 export declare function copyText(text: string): boolean;
 export declare function streamSSE(url: string, opts?: StreamSSEOptions): StreamHandle;
 export declare function mount(rootFn: () => number): () => void;
+
+export interface DesktopOptions { signal?: AbortSignal }
+export declare class DesktopError extends Error {
+  constructor(method: string, code: string, message: string);
+  readonly method: string;
+  readonly code: "ABORTED" | "UNSUPPORTED" | "INVALID_ARGUMENT" | "PLATFORM_ERROR" | "COMMAND_ERROR";
+}
+export declare const desktop: {
+  invoke(name: string, payload?: string, options?: DesktopOptions): Promise<string>;
+  appDataDir(options?: DesktopOptions): Promise<string>;
+  readText(path: string, options?: DesktopOptions): Promise<string>;
+  writeText(path: string, value: string, options?: DesktopOptions): Promise<void>;
+  readBytes(path: string, options?: DesktopOptions): Promise<Uint8Array>;
+  writeBytes(path: string, bytes: Uint8Array, options?: DesktopOptions): Promise<void>;
+  kvGet(key: string, options?: DesktopOptions): Promise<string | null>;
+  kvSet(key: string, value: string, options?: DesktopOptions): Promise<void>;
+  kvDelete(key: string, options?: DesktopOptions): Promise<void>;
+  locale(options?: DesktopOptions): Promise<string>;
+  reducedMotion(options?: DesktopOptions): Promise<boolean>;
+  isFullscreen(options?: DesktopOptions): Promise<boolean>;
+  openFile(options?: DesktopOptions & { title?: string; defaultName?: string }): Promise<string | null>;
+  saveFile(options?: DesktopOptions & { title?: string; defaultName?: string }): Promise<string | null>;
+  readClipboard(options?: DesktopOptions): Promise<string | null>;
+  writeClipboard(text: string, options?: DesktopOptions): Promise<void>;
+  theme(options?: DesktopOptions): Promise<"light" | "dark">;
+  setTitle(title: string, options?: DesktopOptions): Promise<void>;
+  minimize(options?: DesktopOptions): Promise<void>;
+  maximize(options?: DesktopOptions): Promise<void>;
+  restore(options?: DesktopOptions): Promise<void>;
+  toggleMaximize(options?: DesktopOptions): Promise<void>;
+  startDrag(options?: DesktopOptions): Promise<void>;
+  isMaximized(options?: DesktopOptions): Promise<boolean>;
+  clientSize(options?: DesktopOptions): Promise<{ width: number; height: number }>;
+  openExternal(url: string, options?: DesktopOptions): Promise<void>;
+  revealInFolder(path: string, options?: DesktopOptions): Promise<void>;
+};

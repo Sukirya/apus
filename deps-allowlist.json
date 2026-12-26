@@ -1,7 +1,6 @@
 {
   "$comment": "Approved direct external dependencies for Apus. Every entry must state the ADR or concrete reason. Unlisted dependencies fail `node scripts/check.mjs`.",
   "cargo": {
-    "cosmic-text": "Pure-Rust text shaping, CJK line breaking, font fallback, and anti-aliased glyph rasterization for apus-text.",
     "rquickjs": "Embedded QuickJS-NG JavaScript engine for apus-js.",
     "windows-sys": "Minimal Win32 FFI bindings for apus-platform windowing/DPI/input and apus-js WinHTTP TLS client."
   },

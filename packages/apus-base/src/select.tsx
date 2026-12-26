@@ -1,4 +1,5 @@
-import { Portal, Text, View, createContext, effect, onCleanup, signal, useContext } from "@apus/runtime";
+import { popupTrigger, type PopupState, type TriggerProps } from "./popup";
+import { Portal, Text, View, createContext, effect, signal, useContext } from "@apus/runtime";
 import type {
   AnchorPlacement,
   ElementRef,
@@ -9,7 +10,15 @@ import type {
   TextProps,
   ViewProps,
 } from "@apus/runtime";
-import { mergeRef } from "./utils";
+import {
+  disabledState,
+  listKeyHandling,
+  mergeRef,
+  moveListFocus,
+  pressHandlers,
+  registerEntry,
+  useControlled,
+} from "./utils";
 
 interface SelectItemEntry {
   value: () => string;
@@ -18,13 +27,9 @@ interface SelectItemEntry {
   disabled: () => boolean;
 }
 
-interface SelectContextValue {
-  open: () => boolean;
-  setOpen: (next: boolean) => void;
+interface SelectContextValue extends PopupState {
   value: () => string;
   setValue: (next: string) => void;
-  triggerEl: () => ElementRef | null;
-  triggerRef: Signal<ElementRef | null>;
   items: SelectItemEntry[];
   activeIndex: Signal<number>;
   itemsVersion: Signal<number>;
@@ -52,27 +57,19 @@ export function Select({
   onPointerDownOutside,
   ...rest
 }: SelectProps) {
-  const inner = signal(defaultValue);
+  const [current, setValue] = useControlled(() => value, defaultValue, onValueChange);
   const open = signal(false);
+  const setOpen = (next: boolean) => {
+    if (next !== open()) open.set(next);
+  };
   const triggerRef = signal<ElementRef | null>(null);
   const activeIndex = signal(0);
   const itemsVersion = signal(0);
-  const current = () => (value !== undefined ? value : inner());
-  const setOpen = (next: boolean) => {
-    if (next === open()) return;
-    open.set(next);
-  };
-  const setValue = (next: string) => {
-    if (next === current()) return;
-    if (value === undefined) inner.set(next);
-    onValueChange?.(next);
-  };
   const ctx: SelectContextValue = {
-    open: () => open(),
+    open,
     setOpen,
     value: current,
     setValue,
-    triggerEl: () => triggerRef(),
     triggerRef,
     items: [],
     activeIndex,
@@ -91,61 +88,19 @@ export function Select({
   );
 }
 
-export interface SelectTriggerProps extends Omit<ViewProps, "role" | "onClick" | "onKeyDown"> {
-  onClick?: (event: PointerEvent) => void;
-  onKeyDown?: (event: KeyEvent) => void;
-}
+export interface SelectTriggerProps extends TriggerProps {}
 
-export function SelectTrigger({
-  disabled = false,
-  onClick,
-  onKeyDown,
-  ref,
-  ...rest
-}: SelectTriggerProps) {
+export function SelectTrigger(props: SelectTriggerProps) {
   const ctx = useSelect();
-  const toggle = () => {
-    if (!disabled) ctx.setOpen(!ctx.open());
-  };
-  return (
-    <View
-      {...rest}
-      ref={mergeRef((handle) => ctx.triggerRef.set(handle), ref)}
-      role="combobox"
-      focusable={!disabled}
-      disabled={disabled}
-      aria-haspopup="listbox"
-      aria-expanded={ctx.open() ? "true" : "false"}
-      aria-disabled={disabled ? "true" : undefined}
-      data-state={ctx.open() ? "open" : "closed"}
-      data-disabled={disabled ? "" : undefined}
-      onClick={(event) => {
-        if (disabled) {
-          event.preventDefault();
-          return;
-        }
-        toggle();
-        onClick?.(event);
-      }}
-      onKeyDown={(event) => {
-        if (disabled) return;
-        if (event.key === "down" || event.key === "arrowdown") {
-          event.preventDefault();
-          if (!ctx.open()) ctx.setOpen(true);
-        } else if (event.key === "up" || event.key === "arrowup") {
-          event.preventDefault();
-          if (!ctx.open()) ctx.setOpen(true);
-        } else if (event.key === "escape" && ctx.open()) {
-          event.preventDefault();
-          ctx.setOpen(false);
-        } else if ((event.key === "enter" || event.key === "space" || event.key === " ") && !ctx.open()) {
-          event.preventDefault();
-          ctx.setOpen(true);
-        }
-        onKeyDown?.(event);
-      }}
-    />
-  );
+  return popupTrigger(props, ctx, "listbox", (event) => {
+    if (["down", "arrowdown", "up", "arrowup"].includes(event.key)) {
+      event.preventDefault();
+      ctx.setOpen(true);
+    } else if (event.key === "escape" && ctx.open()) {
+      event.preventDefault();
+      ctx.setOpen(false);
+    }
+  });
 }
 
 export interface SelectValueProps extends Omit<TextProps, "children"> {
@@ -185,49 +140,18 @@ export function SelectContent({
   ...rest
 }: SelectContentProps) {
   const ctx = useSelect();
-  const move = (event: KeyEvent) => {
-    const entries = ctx.items;
-    const enabled = entries.filter((entry) => !entry.disabled());
-    if (enabled.length === 0) return;
-    let direction = 0;
-    if (event.key === "down") direction = 1;
-    else if (event.key === "up") direction = -1;
-    else if (event.key === "home") direction = -2;
-    else if (event.key === "end") direction = 2;
-    else return;
-    event.preventDefault();
-    const currentIndex = enabled.findIndex((entry) => entry === entries[ctx.activeIndex()]);
-    let next = 0;
-    if (direction === 2) {
-      next = enabled.length - 1;
-    } else if (direction !== -2) {
-      if (currentIndex < 0) next = direction > 0 ? 0 : enabled.length - 1;
-      else next = (currentIndex + direction + enabled.length) % enabled.length;
-    }
-    const target = enabled[next];
-    const fullIndex = entries.indexOf(target);
-    if (fullIndex >= 0) ctx.activeIndex.set(fullIndex);
-    target.el()?.focus();
-  };
+  const move = (event: KeyEvent) => moveListFocus(event, ctx.items, ctx.activeIndex, "up", "down");
   const node = (
     <Portal
       {...rest}
-      anchor={ctx.triggerEl()}
+      anchor={ctx.triggerRef()}
       placement={placement}
       offset={offset}
       flip={flip}
       role="listbox"
       style={ctx.open() ? style : hiddenStyle(style)}
       onKeyDown={(event) => {
-        if (event.key === "escape") {
-          event.preventDefault();
-          ctx.setOpen(false);
-          ctx.triggerEl()?.focus();
-        } else if (event.key === "tab") {
-          ctx.setOpen(false);
-        } else {
-          move(event);
-        }
+        listKeyHandling(event, () => ctx.setOpen(false), move, () => ctx.triggerRef()?.focus());
         onKeyDown?.(event);
       }}
     />
@@ -269,19 +193,13 @@ export function SelectItem({
     el: () => el(),
     disabled: () => disabled,
   };
-  ctx.items.push(entry);
-  ctx.itemsVersion.update((n) => n + 1);
-  onCleanup(() => {
-    const index = ctx.items.indexOf(entry);
-    if (index >= 0) ctx.items.splice(index, 1);
-    ctx.itemsVersion.update((n) => n + 1);
-  });
+  registerEntry(ctx.items, entry, () => ctx.itemsVersion.update((n) => n + 1));
   const selected = () => ctx.value() === value;
   const select = () => {
     if (disabled) return;
     ctx.setValue(value);
     ctx.setOpen(false);
-    ctx.triggerEl()?.focus();
+    ctx.triggerRef()?.focus();
     onSelect?.();
   };
   return (
@@ -289,31 +207,17 @@ export function SelectItem({
       {...rest}
       ref={mergeRef((handle) => el.set(handle), ref)}
       role="option"
-      focusable={!disabled}
-      disabled={disabled}
       aria-selected={selected() ? "true" : "false"}
       data-state={selected() ? "selected" : "unselected"}
       data-highlighted={ctx.activeIndex() === ctx.items.indexOf(entry) ? "" : undefined}
+      focusable={!disabled}
+      disabled={disabled}
       data-disabled={disabled ? "" : undefined}
-      onClick={(event) => {
-        if (disabled) {
-          event.preventDefault();
-          return;
-        }
-        select();
-        onClick?.(event);
-      }}
+      {...pressHandlers(() => disabled, select, onClick, onKeyDown)}
       onFocus={() => {
         const index = ctx.items.indexOf(entry);
         if (index >= 0) ctx.activeIndex.set(index);
         onFocus?.();
-      }}
-      onKeyDown={(event) => {
-        if (event.key === "enter" || event.key === "space" || event.key === " ") {
-          event.preventDefault();
-          select();
-        }
-        onKeyDown?.(event);
       }}
     />
   );

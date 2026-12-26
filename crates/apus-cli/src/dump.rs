@@ -1,8 +1,9 @@
-use apus_gpu::{DrawCmd, FontFamily, FontWeight, ObjectFit, TextAlign};
-use apus_runtime::{EventKind, NodeKind, NodeSnapshot};
-use apus_style::{GridTrack, Style};
+use apus_gpu::{DrawCmd, Rect};
+use apus_runtime::NodeSnapshot;
+use apus_style::{Color, GridTrack, Style};
 
-pub(crate) struct LayoutDumpNode {
+pub(crate) struct LayoutDumpNode<'a> {
+    pub source: Option<&'a str>,
     pub id: u32,
     pub kind: &'static str,
     pub rect: [f32; 4],
@@ -11,49 +12,16 @@ pub(crate) struct LayoutDumpNode {
     pub text: Option<String>,
 }
 
-pub(crate) fn node_kind_name(kind: NodeKind) -> &'static str {
-    match kind {
-        NodeKind::View => "view",
-        NodeKind::Text => "text",
-        NodeKind::Input => "input",
-        NodeKind::Image => "image",
-    }
-}
-
-fn event_name(event: EventKind) -> &'static str {
-    match event {
-        EventKind::Click => "click",
-        EventKind::Input => "input",
-        EventKind::Submit => "submit",
-        EventKind::PointerDown => "pointerdown",
-        EventKind::PointerDownOutside => "pointerdownoutside",
-        EventKind::KeyDown => "keydown",
-        EventKind::Focus => "focus",
-        EventKind::Blur => "blur",
-        EventKind::Scroll => "scroll",
-        EventKind::Resize => "resize",
-    }
-}
-
-fn grid_track_string(track: &GridTrack) -> String {
-    match track {
-        GridTrack::Px(v) => format!("{v}px"),
-        GridTrack::Percent(v) => format!("{v}%"),
-        GridTrack::Fr(v) => format!("{v}fr"),
-        GridTrack::Auto => "auto".into(),
-    }
-}
-
 fn css_keyword(debug: &str) -> String {
-    let debug = match debug {
-        "NoWrap" => "nowrap",
-        "SansSerif" => "sans-serif",
-        other => other,
-    };
+    match debug {
+        "NoWrap" => return "nowrap".into(),
+        "SansSerif" => return "sans-serif".into(),
+        _ => {}
+    }
     let mut out = String::new();
-    for (index, ch) in debug.chars().enumerate() {
+    for (i, ch) in debug.chars().enumerate() {
         if ch.is_ascii_uppercase() {
-            if index > 0 {
+            if i > 0 {
                 out.push('-');
             }
             out.push(ch.to_ascii_lowercase());
@@ -64,127 +32,124 @@ fn css_keyword(debug: &str) -> String {
     out
 }
 
-struct Json {
-    out: String,
-    first: bool,
-}
+struct Json(String);
 
 impl Json {
     fn new() -> Self {
-        Self { out: String::new(), first: true }
+        Self(String::new())
     }
 
-    fn raw(&mut self, value: &str) -> &mut Self {
-        self.out.push_str(value);
+    fn open(&mut self, bracket: char, f: impl FnOnce(&mut Self)) {
+        self.0.push(bracket);
+        f(self);
+        self.0.push(if bracket == '{' { '}' } else { ']' });
+    }
+
+    fn key(&mut self, name: &str) {
+        if !self.0.ends_with(['{', '[']) {
+            self.0.push(',');
+        }
+        self.0.push('"');
+        self.0.push_str(name);
+        self.0.push_str("\":");
+    }
+
+    fn raw(&mut self, v: &str) -> &mut Self {
+        self.0.push_str(v);
         self
     }
 
-    fn sep(&mut self) -> &mut Self {
-        if self.first {
-            self.first = false;
-        } else {
-            self.out.push(',');
+    fn s(&mut self, name: &str, v: &str) -> &mut Self {
+        self.key(name);
+        write_json_string(&mut self.0, v);
+        self
+    }
+
+    fn kw(&mut self, name: &str, v: impl std::fmt::Debug) -> &mut Self {
+        self.s(name, &css_keyword(&format!("{v:?}")))
+    }
+
+    fn f(&mut self, name: &str, v: f32) -> &mut Self {
+        self.key(name);
+        self.num(v)
+    }
+
+    fn num(&mut self, v: f32) -> &mut Self {
+        let text = if v.is_finite() { v.to_string() } else { "null".into() };
+        self.raw(&text)
+    }
+
+    fn scalar(&mut self, name: &str, value: impl std::fmt::Display) -> &mut Self {
+        self.key(name);
+        self.raw(&value.to_string())
+    }
+
+    fn col(&mut self, name: &str, c: [u8; 4]) -> &mut Self {
+        self.key(name);
+        self.color(c)
+    }
+
+    fn color(&mut self, c: [u8; 4]) -> &mut Self {
+        self.raw(&format!("[{},{},{},{}]", c[0], c[1], c[2], c[3]))
+    }
+
+    fn opt<T>(&mut self, name: &str, v: Option<T>, f: impl FnOnce(&mut Self, T)) -> &mut Self {
+        self.key(name);
+        match v {
+            Some(v) => f(self, v),
+            None => {
+                self.raw("null");
+            }
         }
         self
     }
 
-    fn object(&mut self, f: impl FnOnce(&mut Self)) -> &mut Self {
-        self.out.push('{');
-        let outer_first = std::mem::replace(&mut self.first, true);
-        f(self);
-        self.first = outer_first;
-        self.out.push('}');
+    fn optf(&mut self, name: &str, v: Option<f32>) -> &mut Self {
+        self.opt(name, v, |j, x| {
+            j.num(x);
+        })
+    }
+
+    fn optstr(&mut self, name: &str, v: Option<&str>) -> &mut Self {
+        if let Some(s) = v {
+            self.s(name, s);
+        }
         self
     }
 
-    fn array<T>(&mut self, items: &[T], mut f: impl FnMut(&mut Self, &T)) -> &mut Self {
-        self.out.push('[');
-        let outer_first = std::mem::replace(&mut self.first, true);
-        for item in items {
-            self.sep();
+    fn s_val(&mut self, v: &str) -> &mut Self {
+        write_json_string(&mut self.0, v);
+        self
+    }
+
+    fn arr<T>(&mut self, name: &str, items: &[T], mut f: impl FnMut(&mut Self, &T)) -> &mut Self {
+        if !name.is_empty() {
+            self.key(name);
+        }
+        self.0.push('[');
+        for (i, item) in items.iter().enumerate() {
+            if i > 0 {
+                self.0.push(',');
+            }
             f(self, item);
         }
-        self.first = outer_first;
-        self.out.push(']');
+        self.0.push(']');
         self
     }
 
-    fn key(&mut self, name: &str) -> &mut Self {
-        self.sep();
-        self.out.push('"');
-        self.out.push_str(name);
-        self.out.push_str("\":");
-        self
-    }
-
-    fn string(&mut self, value: &str) -> &mut Self {
-        write_json_string(&mut self.out, value);
-        self
-    }
-
-    fn f32(&mut self, value: f32) -> &mut Self {
-        if value.is_finite() {
-            self.out.push_str(&value.to_string());
-        } else {
-            self.out.push_str("null");
-        }
-        self
-    }
-
-    fn opt<T>(&mut self, value: Option<T>, f: impl FnOnce(&mut Self, T) -> &mut Self) -> &mut Self {
-        match value {
-            Some(value) => f(self, value),
-            None => self.raw("null"),
-        }
-    }
-
-    fn u32(&mut self, value: u32) -> &mut Self {
-        self.out.push_str(&value.to_string());
-        self
-    }
-
-    fn i32(&mut self, value: i32) -> &mut Self {
-        self.out.push_str(&value.to_string());
-        self
-    }
-
-    fn bool(&mut self, value: bool) -> &mut Self {
-        self.raw(if value { "true" } else { "false" })
-    }
-
-    fn color(&mut self, color: [u8; 4]) -> &mut Self {
-        self.raw(&format!("[{},{},{},{}]", color[0], color[1], color[2], color[3]))
-    }
-
-    fn rect(&mut self, rect: [f32; 4]) -> &mut Self {
-        self.object(|j| {
-            j.key("x").f32(rect[0]);
-            j.key("y").f32(rect[1]);
-            j.key("w").f32(rect[2]);
-            j.key("h").f32(rect[3]);
-        })
-    }
-
-    fn edges(&mut self, edges: [f32; 4]) -> &mut Self {
-        self.object(|j| {
-            j.key("top").f32(edges[0]);
-            j.key("right").f32(edges[1]);
-            j.key("bottom").f32(edges[2]);
-            j.key("left").f32(edges[3]);
-        })
-    }
-}
-
-pub(crate) fn print_style_manifest() {
-    let mut j = Json::new();
-    j.array(apus_style::STYLE_PROPERTIES, |j, prop| {
-        j.object(|j| {
-            j.key("name").string(prop.name);
-            j.key("syntax").string(prop.syntax);
-            j.key("example").string(prop.example);
+    fn rect(&mut self, name: &str, r: [f32; 4]) -> &mut Self {
+        self.key(name);
+        self.open('{', |j| {
+            for (k, v) in ["x", "y", "w", "h"].into_iter().zip(r) {
+                j.f(k, v);
+            }
         });
-    });
-    println!("{}", j.out);
+        self
+    }
+
+    fn done(self) -> String {
+        self.0 + "\n"
+    }
 }
 
 fn write_json_string(out: &mut String, value: &str) {
@@ -205,196 +170,213 @@ fn write_json_string(out: &mut String, value: &str) {
     out.push('"');
 }
 
+macro_rules! fields {
+    ($j:expr; $($m:ident $name:literal = $v:expr),* $(,)?) => {{
+        $( $j.$m($name, $v); )*
+    }};
+}
+
+pub(crate) fn print_style_manifest() {
+    let mut j = Json::new();
+    j.arr("", apus_style::STYLE_PROPERTIES, |j, prop| {
+        j.open('{', |j| {
+            j.s("name", prop.name).s("syntax", prop.syntax).s("example", prop.example);
+        });
+    });
+    println!("{}", j.0);
+}
+
 fn write_style_json(j: &mut Json, style: &Style) {
-    j.object(|j| {
-        j.key("display").string(&css_keyword(&format!("{:?}", style.display)));
-        j.key("position").string(&css_keyword(&format!("{:?}", style.position)));
-        j.key("flex_direction").string(&css_keyword(&format!("{:?}", style.flex_direction)));
-        j.key("flex_wrap").string(&css_keyword(&format!("{:?}", style.flex_wrap)));
-        j.key("align_items").string(&css_keyword(&format!("{:?}", style.align_items)));
-        j.key("justify_content").string(&css_keyword(&format!("{:?}", style.justify_content)));
-        j.key("overflow").string(&css_keyword(&format!("{:?}", style.overflow)));
-        j.key("gap").f32(style.gap);
-        j.key("flex_grow").f32(style.flex_grow);
-        j.key("flex_shrink").f32(style.flex_shrink);
-        j.key("opacity").f32(style.opacity);
-        j.key("border_radius").f32(style.border_radius);
-        j.key("padding").edges([style.padding.top, style.padding.right, style.padding.bottom, style.padding.left]);
-        j.key("margin").edges([style.margin.top, style.margin.right, style.margin.bottom, style.margin.left]);
-        j.key("top").opt(style.top, Json::f32);
-        j.key("left").opt(style.left, Json::f32);
-        j.key("right").opt(style.right, Json::f32);
-        j.key("bottom").opt(style.bottom, Json::f32);
-        j.key("font_size").opt(style.font_size, Json::f32);
-        j.key("font_family").string(&css_keyword(&format!("{:?}", style.font_family)));
-        j.key("font_weight").string(&css_keyword(&format!("{:?}", style.font_weight)));
-        j.key("text_align").string(&css_keyword(&format!("{:?}", style.text_align)));
-        j.key("object_fit").string(&css_keyword(&format!("{:?}", style.object_fit)));
-        j.key("cursor").string(&css_keyword(&format!("{:?}", style.cursor)));
-        j.key("user_select").string(&css_keyword(&format!("{:?}", style.user_select)));
-        j.key("grid_template_columns").array(&style.grid_template_columns, |j, track| {
-            j.string(&grid_track_string(track));
-        });
-        j.key("grid_template_rows").array(&style.grid_template_rows, |j, track| {
-            j.string(&grid_track_string(track));
-        });
-        j.key("grid_column_span").u32(style.grid_column_span);
-        j.key("grid_row_span").u32(style.grid_row_span);
-        j.key("outline_width").f32(style.outline_width);
-        j.key("outline_color").opt(style.outline_color.map(|c| c.to_array()), Json::color);
-        j.key("z_index").i32(style.z_index);
+    let (l, p) = (&style.layout, &style.paint);
+    j.open('{', |j| {
+        fields!(j;
+            kw "display" = l.display,
+            kw "position" = l.position,
+            kw "flex_direction" = l.flex_direction,
+            kw "flex_wrap" = l.flex_wrap,
+            kw "align_items" = l.align_items,
+            kw "justify_content" = l.justify_content,
+            kw "overflow" = l.overflow,
+            f "gap" = l.gap,
+            f "flex_grow" = l.flex_grow,
+            f "flex_shrink" = l.flex_shrink,
+            f "opacity" = p.opacity,
+            f "border_radius" = l.border_radius,
+        );
+        for (name, e) in [
+            ("padding", [l.padding.top, l.padding.right, l.padding.bottom, l.padding.left]),
+            ("margin", [l.margin.top, l.margin.right, l.margin.bottom, l.margin.left]),
+        ] {
+            j.key(name);
+            j.open('{', |j| {
+                for (side, v) in ["top", "right", "bottom", "left"].into_iter().zip(e) {
+                    j.f(side, v);
+                }
+            });
+        }
+        fields!(j;
+            optf "top" = l.top,
+            optf "left" = l.left,
+            optf "right" = l.right,
+            optf "bottom" = l.bottom,
+            optf "font_size" = l.font_size,
+            optf "line_height" = l.line_height,
+            f "letter_spacing" = l.letter_spacing,
+            kw "font_family" = l.font_family,
+            kw "font_weight" = l.font_weight,
+            kw "text_align" = p.text_align,
+            kw "object_fit" = p.object_fit,
+            kw "cursor" = p.cursor,
+            kw "user_select" = p.user_select,
+        );
+        j.s("text_overflow", if l.truncate { "ellipsis" } else { "clip" });
+        let track = |j: &mut Json, t: &GridTrack| {
+            let s = match t {
+                GridTrack::Px(v) => format!("{v}px"),
+                GridTrack::Percent(v) => format!("{v}%"),
+                GridTrack::Fr(v) => format!("{v}fr"),
+                GridTrack::Auto => "auto".into(),
+            };
+            j.s_val(&s);
+        };
+        j.arr("grid_template_columns", &l.grid_template_columns, track);
+        j.arr("grid_template_rows", &l.grid_template_rows, track);
+        fields!(j; scalar "grid_column_span" = l.grid_column_span, scalar "grid_row_span" = l.grid_row_span, f "outline_width" = p.outline_width);
+        j.opt("outline_color", p.outline_color.map(Color::to_array), |j, c| { j.color(c); });
+        j.scalar("z_index", l.z_index);
     });
 }
 
-pub(crate) fn layout_dump_json(nodes: &[LayoutDumpNode]) -> String {
+pub(crate) fn layout_dump_json(nodes: &[LayoutDumpNode<'_>]) -> String {
     let mut j = Json::new();
-    j.array(nodes, |j, node| {
-        j.object(|j| {
-            j.key("id").u32(node.id);
-            j.key("kind").string(node.kind);
-            j.key("rect").rect(node.rect);
-            j.key("clip").opt(node.clip, Json::rect);
-            j.key("scroll_y").f32(node.scroll_y);
-            if let Some(text) = &node.text {
-                j.key("text").string(text);
-            }
+    j.arr("", nodes, |j, node| {
+        j.open('{', |j| {
+            fields!(j; scalar "id" = node.id, s "kind" = node.kind);
+            j.optstr("source", node.source);
+            j.rect("rect", node.rect);
+            j.opt("clip", node.clip, |j, r| {
+                j.open('{', |j| {
+                    for (k, v) in ["x", "y", "w", "h"].into_iter().zip(r) {
+                        j.f(k, v);
+                    }
+                });
+            });
+            j.f("scroll_y", node.scroll_y);
+            j.optstr("text", node.text.as_deref());
         });
     });
-    j.raw("\n");
-    j.out
+    j.done()
 }
 
 pub(crate) fn tree_dump_json(snapshots: &[NodeSnapshot]) -> String {
     let mut j = Json::new();
-    j.array(snapshots, |j, node| {
-        j.object(|j| {
-            j.key("id").u32(node.id.0);
-            j.key("kind").string(node_kind_name(node.kind));
-            j.key("parent").opt(node.parent.map(|parent| parent.0), Json::u32);
-            j.key("children").array(&node.children, |j, child| {
-                j.u32(child.0);
+    j.arr("", snapshots, |j, node| {
+        j.open('{', |j| {
+            fields!(j; scalar "id" = node.id.0, s "kind" = node.kind.as_str());
+            j.opt("parent", node.parent.map(|p| p.0), |j, v| {
+                j.raw(&v.to_string());
             });
-            if let Some(text) = &node.text {
-                j.key("text").string(text);
-            }
-            if let Some(placeholder) = &node.placeholder {
-                j.key("placeholder").string(placeholder);
-            }
-            if let Some(src) = &node.src {
-                j.key("src").string(src);
-            }
-            j.key("multiline").bool(node.multiline);
-            j.key("scroll_y").f32(node.scroll_y);
-            j.key("disabled").bool(node.disabled);
-            if let Some(role) = &node.role {
-                j.key("role").string(role);
-            }
-            if !node.aria.is_empty() {
-                j.key("aria").object(|j| {
-                    for (k, v) in &node.aria {
-                        j.key(k).string(v);
+            j.arr("children", &node.children, |j, c| {
+                j.raw(&c.0.to_string());
+            });
+            fields!(j;
+                optstr "text" = node.text.as_deref(),
+                optstr "placeholder" = node.placeholder.as_deref(),
+                optstr "src" = node.src.as_deref(),
+                scalar "multiline" = node.multiline,
+                f "scroll_y" = node.scroll_y,
+                scalar "disabled" = node.disabled,
+                optstr "role" = node.role.as_deref(),
+            );
+            for (name, attrs) in [("aria", &node.aria), ("data", &node.data)] {
+                if attrs.is_empty() {
+                    continue;
+                }
+                j.key(name);
+                j.open('{', |j| {
+                    for (k, v) in attrs {
+                        j.s(k, v);
                     }
                 });
             }
-            j.key("events").array(&node.events, |j, (event, _)| {
-                j.string(event_name(*event));
+            j.arr("events", &node.events, |j, (event, _)| {
+                j.s_val(event.as_str());
             });
             j.key("style");
             write_style_json(j, &node.style);
         });
     });
-    j.raw("\n");
-    j.out
+    j.done()
 }
 
 pub(crate) fn commands_dump_json(cmds: &[DrawCmd]) -> String {
     let mut j = Json::new();
-    j.array(cmds, write_command_json);
-    j.raw("\n");
-    j.out
+    j.arr("", cmds, |j, cmd| {
+        j.open('{', |j| write_command_json(j, cmd));
+    });
+    j.done()
 }
 
 fn write_command_json(j: &mut Json, cmd: &DrawCmd) {
-    j.object(|j| match cmd {
-        DrawCmd::Clear(color) => {
-            j.key("type").string("Clear");
-            j.key("color").color(*color);
+    let rect = |j: &mut Json, r: &Rect| {
+        j.rect("rect", [r.x, r.y, r.w, r.h]);
+    };
+    fn named<'a>(j: &'a mut Json, s: &str) -> &'a mut Json {
+        j.s("type", s)
+    }
+    match cmd {
+        DrawCmd::Clear(c) => {
+            named(j, "Clear").col("color", *c);
         }
-        DrawCmd::PushClip(rect) => {
-            j.key("type").string("PushClip");
-            j.key("rect").rect([rect.x, rect.y, rect.w, rect.h]);
+        DrawCmd::PushClip(r) => {
+            named(j, "PushClip");
+            rect(j, r);
         }
-        DrawCmd::PushClipRounded { rect, radius } => {
-            j.key("type").string("PushClipRounded");
-            j.key("rect").rect([rect.x, rect.y, rect.w, rect.h]);
-            j.key("radius").f32(*radius);
+        DrawCmd::PushClipRounded { rect: r, radius } => {
+            named(j, "PushClipRounded");
+            rect(j, r);
+            j.f("radius", *radius);
         }
         DrawCmd::PopClip => {
-            j.key("type").string("PopClip");
+            named(j, "PopClip");
         }
-        DrawCmd::FillRect { rect, color, radius } => {
-            j.key("type").string("FillRect");
-            j.key("rect").rect([rect.x, rect.y, rect.w, rect.h]);
-            j.key("color").color(*color);
-            j.key("radius").f32(*radius);
+        DrawCmd::FillRect { rect: r, color, radius } => {
+            named(j, "FillRect");
+            rect(j, r);
+            j.col("color", *color).f("radius", *radius);
         }
-        DrawCmd::FillGradientRect { rect, start_color, end_color, angle_deg, radius } => {
-            j.key("type").string("FillGradientRect");
-            j.key("rect").rect([rect.x, rect.y, rect.w, rect.h]);
-            j.key("start_color").color(*start_color);
-            j.key("end_color").color(*end_color);
-            j.key("angle_deg").f32(*angle_deg);
-            j.key("radius").f32(*radius);
+        DrawCmd::FillGradientRect { rect: r, start_color, end_color, angle_deg, radius } => {
+            named(j, "FillGradientRect");
+            rect(j, r);
+            j.col("start_color", *start_color).col("end_color", *end_color);
+            j.f("angle_deg", *angle_deg).f("radius", *radius);
         }
-        DrawCmd::StrokeRect { rect, color, width, radius } => {
-            j.key("type").string("StrokeRect");
-            j.key("rect").rect([rect.x, rect.y, rect.w, rect.h]);
-            j.key("color").color(*color);
-            j.key("width").f32(*width);
-            j.key("radius").f32(*radius);
+        DrawCmd::StrokeRect { rect: r, color, width, radius } => {
+            named(j, "StrokeRect");
+            rect(j, r);
+            j.col("color", *color).f("width", *width).f("radius", *radius);
         }
-        DrawCmd::BoxShadow { rect, offset_x, offset_y, blur, color, radius } => {
-            j.key("type").string("BoxShadow");
-            j.key("rect").rect([rect.x, rect.y, rect.w, rect.h]);
-            j.key("offset_x").f32(*offset_x);
-            j.key("offset_y").f32(*offset_y);
-            j.key("blur").f32(*blur);
-            j.key("color").color(*color);
-            j.key("radius").f32(*radius);
+        DrawCmd::BoxShadow { rect: r, offset_x, offset_y, blur, color, radius } => {
+            named(j, "BoxShadow");
+            rect(j, r);
+            j.f("offset_x", *offset_x).f("offset_y", *offset_y).f("blur", *blur);
+            j.col("color", *color).f("radius", *radius);
         }
-        DrawCmd::Image { rect, src, radius, object_fit, opacity } => {
-            j.key("type").string("Image");
-            j.key("rect").rect([rect.x, rect.y, rect.w, rect.h]);
-            j.key("src").string(src);
-            j.key("radius").f32(*radius);
-            j.key("object_fit").string(match object_fit {
-                ObjectFit::Cover => "cover",
-                ObjectFit::Contain => "contain",
-                ObjectFit::Fill => "fill",
-            });
-            j.key("opacity").f32(*opacity);
+        DrawCmd::Image { rect: r, src, radius, object_fit, opacity } => {
+            named(j, "Image");
+            rect(j, r);
+            j.s("src", src).f("radius", *radius);
+            j.kw("object_fit", object_fit);
+            j.f("opacity", *opacity);
         }
         DrawCmd::Text(run) => {
-            j.key("type").string("Text");
-            j.key("x").f32(run.x);
-            j.key("y").f32(run.y);
-            j.key("text").string(&run.text);
-            j.key("font_size").f32(run.font_size);
-            j.key("font_family").string(match run.font_family {
-                FontFamily::SansSerif => "sans-serif",
-                FontFamily::Monospace => "monospace",
-            });
-            j.key("font_weight").string(match run.font_weight {
-                FontWeight::Normal => "normal",
-                FontWeight::Bold => "bold",
-            });
-            j.key("color").color(run.color);
-            j.key("max_width").opt(run.max_width, Json::f32);
-            j.key("align").string(match run.align {
-                TextAlign::Start => "start",
-                TextAlign::Center => "center",
-                TextAlign::End => "end",
-            });
+            named(j, "Text");
+            j.f("x", run.x).f("y", run.y).s("text", &run.text).f("font_size", run.font_size);
+            j.kw("font_family", run.font_family);
+            j.kw("font_weight", run.font_weight);
+            j.col("color", run.color);
+            j.optf("max_width", run.max_width);
+            j.kw("align", run.align);
         }
-    });
+    }
 }
